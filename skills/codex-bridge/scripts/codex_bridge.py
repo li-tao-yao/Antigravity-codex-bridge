@@ -1,0 +1,1071 @@
+#!/usr/bin/env python3
+"""Antigravity <-> Codex CLI bridge for structured, multi-turn task execution.
+
+Cross-platform (Windows / macOS / Linux), zero third-party dependencies.
+Wraps local `codex exec` / `codex exec resume` / `codex exec fork` with:
+- Configurable defaults via CLI flags > environment variables (`CODEX_BRIDGE_*`) >
+  optional user-local `~/.codex-bridge.json` > Codex `~/.codex/config.toml`
+- Strict JSON Schema output enforcement to strip defensive fluff and boilerplate
+- Concurrent-safe session aliases and full run archival (`--state-dir` supported)
+- Disk-cache controls: `--ephemeral` (no session rollout written to `$CODEX_HOME/sessions/`),
+  `--prune-generated-images` (remove intermediate raw images from `$CODEX_HOME/generated_images/<id>`
+  after final deliverables land in `--workdir`), and a safe `cleanup` subcommand
+- UTF-8 stdin prompt passing to avoid shell quoting and length pitfalls across OSes
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+# Ensure clean UTF-8 output on Windows consoles
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+DEFAULT_SANDBOX = "workspace-write"
+DEFAULT_APPROVAL = "never"
+
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+STATE_DIR_NAME = ".codex-bridge"
+USER_CONFIG_FILENAME = ".codex-bridge.json"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SCHEMA_PATH = SCRIPT_DIR.parent / "schemas" / "codex_report.schema.json"
+
+EXECUTION_CONTRACT_HEADER = """[EXECUTION CONTRACT — ORCHESTRATOR-TO-EXECUTOR]
+You are executing a delegated technical/scientific task inside a local workspace.
+Rules:
+1. Execute directly using workspace tools/scripts when authorized by the sandbox; prefer empirical execution and real measurements over speculation.
+2. Output strictly factual engineering/scientific findings: numbers, equations, file paths, verification outcomes, and material assumptions only.
+3. Do NOT include conversational filler, greetings, meta-commentary, generic disclaimers, defensive caveats, or unsolicited lectures.
+4. Distinguish clearly between actually executed/verified results and unverified estimates.
+5. If a concrete blocker or missing input prevents completion, stop cleanly and report the exact blocker in `blockers`.
+6. Follow the required JSON output schema strictly when provided.
+[TASK SPECIFICATION]
+"""
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def slugify(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip()).strip("-_").lower()
+    return cleaned[:48] or f"task-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+
+def parse_env_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def get_codex_home() -> Path:
+    env_home = os.environ.get("CODEX_HOME")
+    if env_home and env_home.strip():
+        return Path(env_home).expanduser().resolve()
+    return (Path.home() / ".codex").resolve()
+
+
+def load_user_config() -> dict[str, Any]:
+    """Load optional machine-local defaults from `~/.codex-bridge.json` (never committed to git)."""
+    cfg_path = Path.home() / USER_CONFIG_FILENAME
+    if not cfg_path.exists():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def resolve_defaults() -> dict[str, Any]:
+    """Resolve effective defaults with precedence: env (`CODEX_BRIDGE_*`) > `~/.codex-bridge.json` > built-in."""
+    user_cfg = load_user_config()
+
+    def pick_str(env_key: str, cfg_key: str, builtin: str | None) -> str | None:
+        env_val = os.environ.get(env_key)
+        if env_val is not None and env_val.strip():
+            return env_val.strip()
+        cfg_val = user_cfg.get(cfg_key)
+        if isinstance(cfg_val, str) and cfg_val.strip():
+            return cfg_val.strip()
+        return builtin
+
+    def pick_bool(env_key: str, cfg_key: str, builtin: bool) -> bool:
+        env_val = parse_env_bool(env_key)
+        if env_val is not None:
+            return env_val
+        cfg_val = user_cfg.get(cfg_key)
+        if isinstance(cfg_val, bool):
+            return cfg_val
+        return builtin
+
+    return {
+        "model": pick_str("CODEX_BRIDGE_MODEL", "model", None),
+        "effort": pick_str("CODEX_BRIDGE_EFFORT", "effort", None),
+        "sandbox": pick_str("CODEX_BRIDGE_SANDBOX", "sandbox", DEFAULT_SANDBOX),
+        "approval": pick_str("CODEX_BRIDGE_APPROVAL", "approval", DEFAULT_APPROVAL),
+        "state_dir": pick_str("CODEX_BRIDGE_STATE_DIR", "state_dir", None),
+        "codex_bin": pick_str("CODEX_BRIDGE_CODEX_BIN", "codex_bin", None),
+        "ephemeral": pick_bool("CODEX_BRIDGE_EPHEMERAL", "ephemeral", False),
+        "prune_generated_images": pick_bool(
+            "CODEX_BRIDGE_PRUNE_GENERATED_IMAGES", "prune_generated_images", False
+        ),
+        "no_inherit_path": pick_bool("CODEX_BRIDGE_NO_INHERIT_PATH", "no_inherit_path", False),
+    }
+
+
+def find_codex_binary(explicit: str | None = None) -> str:
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.exists():
+            return str(p)
+        raise FileNotFoundError(f"Specified codex binary not found: {explicit}")
+
+    found = shutil.which("codex")
+    if found:
+        return found
+
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
+        user_profile = os.environ.get("USERPROFILE")
+        if user_profile:
+            candidates.append(Path(user_profile) / ".local" / "bin" / "codex.exe")
+    else:
+        home = Path.home()
+        candidates.extend(
+            [
+                Path("/opt/homebrew/bin/codex"),
+                Path("/usr/local/bin/codex"),
+                home / ".local" / "bin" / "codex",
+                home / ".npm-global" / "bin" / "codex",
+            ]
+        )
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
+    raise FileNotFoundError(
+        "Could not locate `codex` CLI in PATH or standard installation locations. "
+        "Install Codex CLI or pass --codex-bin / CODEX_BRIDGE_CODEX_BIN."
+    )
+
+
+def state_paths(workdir: Path, state_dir: str | None = None) -> tuple[Path, Path, Path]:
+    if state_dir:
+        base = Path(state_dir).expanduser().resolve()
+        ws_hash = hashlib.sha1(str(workdir.resolve()).encode("utf-8")).hexdigest()[:10]
+        ws_label = slugify(workdir.name or "workspace")[:24]
+        root = base / f"{ws_label}-{ws_hash}"
+    else:
+        root = workdir / STATE_DIR_NAME
+    sessions_file = root / "sessions.json"
+    runs_dir = root / "runs"
+    return root, sessions_file, runs_dir
+
+
+def load_sessions(workdir: Path, state_dir: str | None = None) -> dict[str, Any]:
+    _, sessions_file, _ = state_paths(workdir, state_dir)
+    if not sessions_file.exists():
+        return {"version": 1, "last_alias": None, "sessions": {}}
+    try:
+        data = json.loads(sessions_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+            return data
+    except (json.JSONDecodeError, OSError):
+        pass
+    return {"version": 1, "last_alias": None, "sessions": {}}
+
+
+@contextmanager
+def sessions_lock(workdir: Path, state_dir: str | None = None, timeout_sec: float = 15.0) -> Iterator[None]:
+    """Cross-platform lockfile preventing races when multiple Codex turns run in parallel."""
+    root, _, _ = state_paths(workdir, state_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_file = root / "sessions.lock"
+    deadline = time.monotonic() + timeout_sec
+    acquired = False
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_file.stat().st_mtime > 30.0:
+                    lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if acquired:
+            lock_file.unlink(missing_ok=True)
+
+
+def save_sessions(workdir: Path, data: dict[str, Any], state_dir: str | None = None) -> None:
+    root, sessions_file, _ = state_paths(workdir, state_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_file = sessions_file.with_suffix(f".{os.getpid()}.json.tmp")
+    tmp_file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_file.replace(sessions_file)
+
+
+def resolve_session(
+    workdir: Path, selector: str | None, use_last: bool, state_dir: str | None = None
+) -> tuple[str | None, str]:
+    """Return (alias_or_none, codex_session_id)."""
+    store = load_sessions(workdir, state_dir)
+    sessions: dict[str, Any] = store.get("sessions", {})
+
+    if use_last:
+        last_alias = store.get("last_alias")
+        if last_alias and last_alias in sessions and sessions[last_alias].get("session_id"):
+            if sessions[last_alias].get("resumable") is False:
+                raise ValueError(
+                    f"Most recent session '{last_alias}' was ephemeral and cannot be resumed."
+                )
+            return last_alias, sessions[last_alias]["session_id"]
+        raise ValueError("No saved resumable session found for --last in this workspace.")
+
+    if not selector:
+        raise ValueError("Must specify --session <alias_or_uuid> or --last.")
+
+    if selector in sessions and sessions[selector].get("session_id"):
+        if sessions[selector].get("resumable") is False:
+            raise ValueError(f"Session '{selector}' was ephemeral and cannot be resumed.")
+        return selector, sessions[selector]["session_id"]
+
+    for alias, meta in sessions.items():
+        if meta.get("session_id") == selector:
+            if meta.get("resumable") is False:
+                raise ValueError(f"Session '{alias}' ({selector}) was ephemeral and cannot be resumed.")
+            return alias, selector
+
+    return None, selector
+
+
+def read_prompt_text(args: argparse.Namespace) -> str:
+    sources = [bool(args.prompt), bool(args.prompt_file), bool(args.stdin)]
+    if sum(sources) != 1:
+        raise ValueError("Provide exactly one of --prompt, --prompt-file, or --stdin.")
+
+    if args.prompt is not None:
+        text = args.prompt
+    elif args.prompt_file is not None:
+        text = Path(args.prompt_file).read_text(encoding="utf-8")
+    else:
+        text = sys.stdin.read()
+
+    text = text.strip()
+    if not text:
+        raise ValueError("Prompt text is empty.")
+    return text
+
+
+def wrap_prompt(raw_prompt: str, raw_mode: bool) -> str:
+    if raw_mode:
+        return raw_prompt
+    return EXECUTION_CONTRACT_HEADER + raw_prompt + "\n"
+
+
+def _extract_id_from_obj(obj: Any) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    for key in ("thread_id", "session_id", "conversation_id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for nested_key in ("thread", "session", "data", "payload"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            nested_id = _extract_id_from_obj(nested)
+            if nested_id:
+                return nested_id
+            val = nested.get("id")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
+    """Extract session_id, usage, last agent message fallback, and errors from `codex exec --json` output."""
+    session_id: str | None = None
+    usage: dict[str, Any] | None = None
+    errors: list[str] = []
+    agent_messages: list[str] = []
+    event_count = 0
+
+    for line in raw_stdout.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            evt = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+
+        event_count += 1
+        evt_type = str(evt.get("type", ""))
+
+        if session_id is None:
+            candidate = _extract_id_from_obj(evt)
+            if candidate:
+                session_id = candidate
+
+        if "usage" in evt and isinstance(evt["usage"], dict):
+            usage = evt["usage"]
+
+        if evt_type in ("error", "turn.failed", "stream_error"):
+            msg = evt.get("message") or evt.get("error")
+            if isinstance(msg, dict):
+                msg = msg.get("message") or json.dumps(msg, ensure_ascii=False)
+            if msg:
+                errors.append(str(msg))
+
+        item = evt.get("item")
+        if isinstance(item, dict):
+            item_type = str(item.get("type", ""))
+            if item_type in ("agent_message", "assistant_message", "message"):
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    agent_messages.append(text.strip())
+                elif isinstance(item.get("content"), list):
+                    parts = [
+                        p.get("text", "")
+                        for p in item["content"]
+                        if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    ]
+                    joined = "\n".join(p for p in parts if p).strip()
+                    if joined:
+                        agent_messages.append(joined)
+
+    return {
+        "session_id": session_id,
+        "usage": usage,
+        "errors": errors,
+        "last_agent_message": agent_messages[-1] if agent_messages else None,
+        "event_count": event_count,
+    }
+
+
+def _is_safe_session_segment(session_id: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{3,127}", session_id))
+
+
+def prune_session_generated_images(session_id: str | None, codex_home: Path | None = None) -> dict[str, int]:
+    """Remove only this session's raw intermediate image cache under `$CODEX_HOME/generated_images/<session_id>`."""
+    if not session_id or not _is_safe_session_segment(session_id):
+        return {"files": 0, "bytes": 0}
+    home = codex_home or get_codex_home()
+    target_dir = home / "generated_images" / session_id
+    if not target_dir.exists() or not target_dir.is_dir():
+        return {"files": 0, "bytes": 0}
+
+    files_count = 0
+    bytes_count = 0
+    for p in target_dir.rglob("*"):
+        if p.is_file():
+            files_count += 1
+            try:
+                bytes_count += p.stat().st_size
+            except OSError:
+                pass
+    shutil.rmtree(target_dir, ignore_errors=True)
+    return {"files": files_count, "bytes": bytes_count}
+
+
+def build_codex_command(
+    *,
+    codex_bin: str,
+    mode: str,
+    workdir: Path,
+    model: str | None,
+    effort: str | None,
+    sandbox: str,
+    approval: str,
+    output_file: Path,
+    schema_file: Path | None,
+    images: list[str],
+    add_dirs: list[str],
+    worktree: bool,
+    skip_git_repo_check: bool,
+    ephemeral: bool = False,
+    inherit_path: str | None = None,
+    platform_name: str | None = None,
+    session_id: str | None = None,
+    extra_configs: list[str] | None = None,
+) -> list[str]:
+    if effort is not None and effort not in VALID_EFFORTS:
+        raise ValueError(f"Unsupported reasoning effort '{effort}'. Valid: {', '.join(VALID_EFFORTS)}")
+    if sandbox not in VALID_SANDBOXES:
+        raise ValueError(f"Unsupported sandbox '{sandbox}'. Valid: {', '.join(VALID_SANDBOXES)}")
+
+    config_overrides: list[str] = [
+        f'sandbox_mode="{sandbox}"',
+        f'approval_policy="{approval}"',
+    ]
+    if effort:
+        config_overrides.insert(0, f'model_reasoning_effort="{effort}"')
+    if inherit_path:
+        # Forward only PATH (never secret env vars). Windows uses `Path`, POSIX uses `PATH`.
+        is_windows = (platform_name or os.name) == "nt"
+        path_key = "Path" if is_windows else "PATH"
+        config_overrides.append(f"shell_environment_policy.set.{path_key}={json.dumps(inherit_path)}")
+    if extra_configs:
+        config_overrides.extend(extra_configs)
+
+    cmd: list[str] = [codex_bin, "exec"]
+
+    if mode == "run":
+        cmd.extend(["-C", str(workdir), "-s", sandbox])
+        for d in add_dirs:
+            cmd.extend(["--add-dir", str(Path(d).resolve())])
+    elif mode == "resume":
+        if not session_id:
+            raise ValueError("session_id is required for resume mode.")
+        cmd.append("resume")
+    elif mode == "fork":
+        if not session_id:
+            raise ValueError("session_id is required for fork mode.")
+        cmd.append("fork")
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+    if model:
+        cmd.extend(["-m", model])
+    for ov in config_overrides:
+        cmd.extend(["-c", ov])
+
+    if skip_git_repo_check:
+        cmd.append("--skip-git-repo-check")
+    if ephemeral:
+        cmd.append("--ephemeral")
+    if worktree:
+        cmd.append("--worktree")
+    for img in images:
+        cmd.extend(["-i", str(Path(img).resolve())])
+    if schema_file is not None:
+        cmd.extend(["--output-schema", str(schema_file.resolve())])
+
+    cmd.extend(["--json", "-o", str(output_file)])
+
+    if mode in ("resume", "fork") and session_id:
+        cmd.append(session_id)
+
+    # Always read prompt from stdin via `-` to avoid shell quoting/length limits
+    cmd.append("-")
+    return cmd
+
+
+def execute_codex_turn(
+    *,
+    mode: str,
+    args: argparse.Namespace,
+    alias: str,
+    target_session_id: str | None,
+) -> dict[str, Any]:
+    defaults = resolve_defaults()
+    workdir = Path(args.workdir).resolve()
+    if not workdir.exists() or not workdir.is_dir():
+        raise FileNotFoundError(f"Working directory does not exist: {workdir}")
+
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    codex_bin = find_codex_binary(args.codex_bin or defaults["codex_bin"])
+    raw_prompt = read_prompt_text(args)
+    final_prompt = wrap_prompt(raw_prompt, raw_mode=args.raw_prompt)
+
+    schema_file: Path | None = None
+    if not args.no_schema:
+        schema_file = Path(args.schema).resolve() if args.schema else DEFAULT_SCHEMA_PATH
+        if not schema_file.exists():
+            raise FileNotFoundError(f"Output schema not found: {schema_file}")
+
+    store = load_sessions(workdir, state_dir)
+    sessions = store.setdefault("sessions", {})
+    existing = sessions.get(alias, {})
+    parent_meta: dict[str, Any] = {}
+    if mode in ("resume", "fork") and target_session_id:
+        for meta in sessions.values():
+            if meta.get("session_id") == target_session_id:
+                parent_meta = meta
+                break
+
+    if mode in ("resume", "fork"):
+        effective_model = args.model or existing.get("model") or parent_meta.get("model") or defaults["model"]
+        effective_effort = args.effort or existing.get("effort") or parent_meta.get("effort") or defaults["effort"]
+        effective_sandbox = (
+            args.sandbox or existing.get("sandbox") or parent_meta.get("sandbox") or defaults["sandbox"]
+        )
+    else:
+        effective_model = args.model if args.model is not None else defaults["model"]
+        effective_effort = args.effort if args.effort is not None else defaults["effort"]
+        effective_sandbox = args.sandbox if args.sandbox is not None else defaults["sandbox"]
+
+    effective_approval = args.approval if args.approval is not None else defaults["approval"]
+    effective_ephemeral = bool(args.ephemeral) if args.ephemeral is not None else bool(defaults["ephemeral"])
+    effective_prune_images = (
+        bool(args.prune_generated_images)
+        if args.prune_generated_images is not None
+        else bool(defaults["prune_generated_images"])
+    )
+    effective_inherit_path = (
+        bool(args.inherit_path) if args.inherit_path is not None else (not bool(defaults["no_inherit_path"]))
+    )
+
+    turn_num = len(existing.get("turns", [])) + 1
+    _, _, runs_dir = state_paths(workdir, state_dir)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = runs_dir / f"{stamp}_{alias}_t{turn_num}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    prompt_log = run_dir / "prompt.md"
+    events_log = run_dir / "events.jsonl"
+    stderr_log = run_dir / "stderr.log"
+    last_msg_file = run_dir / ("last_message.json" if schema_file else "last_message.txt")
+    result_file = run_dir / "result.json"
+
+    prompt_log.write_text(final_prompt, encoding="utf-8")
+
+    forwarded_path = os.environ.get("PATH") if effective_inherit_path else None
+    cmd = build_codex_command(
+        codex_bin=codex_bin,
+        mode=mode,
+        workdir=workdir,
+        model=effective_model,
+        effort=effective_effort,
+        sandbox=effective_sandbox,
+        approval=effective_approval,
+        output_file=last_msg_file,
+        schema_file=schema_file,
+        images=args.image or [],
+        add_dirs=getattr(args, "add_dir", None) or [],
+        worktree=bool(args.worktree),
+        skip_git_repo_check=not bool(args.require_git),
+        ephemeral=effective_ephemeral,
+        inherit_path=forwarded_path,
+        session_id=target_session_id,
+        extra_configs=args.config or [],
+    )
+
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+
+    t0 = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=final_prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(workdir),
+            env=env,
+            timeout=args.timeout if args.timeout and args.timeout > 0 else None,
+        )
+        stdout_text = proc.stdout or ""
+        stderr_text = proc.stderr or ""
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        stderr_text = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+        exit_code = 124
+
+    duration_sec = round(time.monotonic() - t0, 2)
+    events_log.write_text(stdout_text, encoding="utf-8")
+    stderr_log.write_text(stderr_text, encoding="utf-8")
+
+    parsed = parse_jsonl_events(stdout_text)
+    resolved_session_id = parsed["session_id"] or target_session_id
+
+    raw_last_message = ""
+    if last_msg_file.exists():
+        raw_last_message = last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
+    elif parsed["last_agent_message"]:
+        raw_last_message = parsed["last_agent_message"]
+
+    report_obj: dict[str, Any] | None = None
+    parse_warning: str | None = None
+    if raw_last_message and schema_file is not None:
+        try:
+            loaded = json.loads(raw_last_message)
+            if isinstance(loaded, dict):
+                report_obj = loaded
+            else:
+                parse_warning = "Expected JSON object matching schema, got non-object JSON."
+        except json.JSONDecodeError as exc:
+            parse_warning = f"Could not parse last message as JSON: {exc}"
+
+    ok = (exit_code == 0) and (not timed_out) and bool(raw_last_message)
+    error_parts: list[str] = []
+    if timed_out:
+        error_parts.append(f"Codex execution timed out after {args.timeout}s.")
+    if exit_code != 0:
+        error_parts.append(f"Codex exited with code {exit_code}.")
+    if parsed["errors"]:
+        error_parts.extend(parsed["errors"])
+    if parse_warning:
+        error_parts.append(parse_warning)
+    if not ok and stderr_text.strip():
+        tail = "\n".join(stderr_text.strip().splitlines()[-12:])
+        error_parts.append(f"stderr tail:\n{tail}")
+
+    pruned_images: dict[str, int] | None = None
+    if ok and effective_prune_images and resolved_session_id:
+        pruned_images = prune_session_generated_images(resolved_session_id)
+
+    envelope: dict[str, Any] = {
+        "ok": ok,
+        "mode": mode,
+        "exit_code": exit_code,
+        "session_alias": alias,
+        "session_id": resolved_session_id,
+        "ephemeral": effective_ephemeral,
+        "resumable": not effective_ephemeral,
+        "turn": turn_num,
+        "timestamp": now_iso(),
+        "duration_sec": duration_sec,
+        "workdir": str(workdir),
+        "model": effective_model or "(codex config default)",
+        "effort": effective_effort or "(codex config default)",
+        "sandbox": effective_sandbox,
+        "usage": parsed["usage"],
+        "event_count": parsed["event_count"],
+        "pruned_generated_images": pruned_images,
+        "report": report_obj,
+        "raw_last_message": raw_last_message if report_obj is None else None,
+        "error": "\n".join(error_parts) if error_parts else None,
+        "run_dir": str(run_dir),
+    }
+    result_file.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    with sessions_lock(workdir, state_dir):
+        store = load_sessions(workdir, state_dir)
+        sessions = store.setdefault("sessions", {})
+        session_entry = sessions.get(alias) or {
+            "alias": alias,
+            "session_id": resolved_session_id,
+            "created_at": now_iso(),
+            "parent_session_id": target_session_id if mode == "fork" else None,
+            "resumable": not effective_ephemeral,
+            "turns": [],
+        }
+        if resolved_session_id:
+            session_entry["session_id"] = resolved_session_id
+        session_entry["updated_at"] = now_iso()
+        session_entry["model"] = effective_model
+        session_entry["effort"] = effective_effort
+        session_entry["sandbox"] = effective_sandbox
+        session_entry["ephemeral"] = effective_ephemeral
+        session_entry["resumable"] = not effective_ephemeral
+        session_entry["last_status"] = (
+            report_obj.get("status") if isinstance(report_obj, dict) else ("ok" if ok else "failed")
+        )
+        session_entry["last_conclusion"] = (
+            report_obj.get("core_conclusion") if isinstance(report_obj, dict) else raw_last_message[:200]
+        )
+        session_entry["turns"].append(
+            {
+                "turn": turn_num,
+                "mode": mode,
+                "timestamp": envelope["timestamp"],
+                "ok": ok,
+                "ephemeral": effective_ephemeral,
+                "duration_sec": duration_sec,
+                "run_dir": str(run_dir),
+                "status": session_entry["last_status"],
+            }
+        )
+        sessions[alias] = session_entry
+        if not effective_ephemeral:
+            store["last_alias"] = alias
+        save_sessions(workdir, store, state_dir)
+
+    return envelope
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    alias = slugify(args.name) if args.name else slugify(f"task-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    store = load_sessions(Path(args.workdir).resolve(), state_dir)
+    if alias in store.get("sessions", {}) and not args.overwrite_alias:
+        alias = f"{alias}-{dt.datetime.now().strftime('%H%M%S')}"
+    res = execute_codex_turn(mode="run", args=args, alias=alias, target_session_id=None)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    alias, session_id = resolve_session(workdir, args.session, args.last, state_dir)
+    effective_alias = alias or slugify(f"resumed-{session_id[:8]}")
+    res = execute_codex_turn(mode="resume", args=args, alias=effective_alias, target_session_id=session_id)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def cmd_fork(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    parent_alias, parent_id = resolve_session(workdir, args.session, args.last, state_dir)
+    base_name = args.new_name or f"{parent_alias or 'fork'}-{dt.datetime.now().strftime('%H%M%S')}"
+    alias = slugify(base_name)
+    res = execute_codex_turn(mode="fork", args=args, alias=alias, target_session_id=parent_id)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    store = load_sessions(workdir, state_dir)
+    sessions = store.get("sessions", {})
+    summary = []
+    for alias, meta in sessions.items():
+        summary.append(
+            {
+                "alias": alias,
+                "session_id": meta.get("session_id"),
+                "turns": len(meta.get("turns", [])),
+                "model": meta.get("model") or "(codex config default)",
+                "effort": meta.get("effort") or "(codex config default)",
+                "sandbox": meta.get("sandbox"),
+                "resumable": meta.get("resumable", True),
+                "last_status": meta.get("last_status"),
+                "updated_at": meta.get("updated_at"),
+                "last_conclusion": meta.get("last_conclusion"),
+                "is_last": alias == store.get("last_alias"),
+            }
+        )
+    print(json.dumps({"workdir": str(workdir), "sessions": summary}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    store = load_sessions(workdir, state_dir)
+    alias = args.session or store.get("last_alias")
+    if not alias or alias not in store.get("sessions", {}):
+        print(json.dumps({"ok": False, "error": f"Session not found: {alias}"}, ensure_ascii=False, indent=2))
+        return 1
+    meta = store["sessions"][alias]
+    turns = meta.get("turns", [])
+    latest_result = None
+    if turns:
+        idx = (args.turn - 1) if args.turn else -1
+        if -len(turns) <= idx < len(turns):
+            rf = Path(turns[idx]["run_dir"]) / "result.json"
+            if rf.exists():
+                latest_result = json.loads(rf.read_text(encoding="utf-8"))
+    print(json.dumps({"ok": True, "session": meta, "result": latest_result}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    """Inspect or clean `$CODEX_HOME` caches (`generated_images` and optionally `sessions`) for bridge-tracked sessions."""
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    store = load_sessions(workdir, state_dir)
+    sessions = store.get("sessions", {})
+
+    if args.session:
+        if args.session not in sessions:
+            print(json.dumps({"ok": False, "error": f"Session alias not found: {args.session}"}, ensure_ascii=False, indent=2))
+            return 1
+        target_entries = {args.session: sessions[args.session]}
+    else:
+        target_entries = sessions
+
+    codex_home = get_codex_home()
+    candidates: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    for alias, meta in target_entries.items():
+        sid = meta.get("session_id")
+        if not sid or not _is_safe_session_segment(sid):
+            continue
+
+        gen_dir = codex_home / "generated_images" / sid
+        if gen_dir.exists() and gen_dir.is_dir():
+            sz = sum(p.stat().st_size for p in gen_dir.rglob("*") if p.is_file())
+            candidates.append({"alias": alias, "session_id": sid, "kind": "generated_images", "path": str(gen_dir), "bytes": sz})
+            total_bytes += sz
+
+        if args.include_sessions:
+            sess_root = codex_home / "sessions"
+            if sess_root.exists():
+                for p in sess_root.rglob(f"*{sid}*.jsonl"):
+                    if p.is_file():
+                        sz = p.stat().st_size
+                        candidates.append({"alias": alias, "session_id": sid, "kind": "session_rollout", "path": str(p), "bytes": sz})
+                        total_bytes += sz
+
+    deleted = 0
+    if args.apply:
+        for item in candidates:
+            target = Path(item["path"])
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                deleted += 1
+            elif target.is_file():
+                target.unlink(missing_ok=True)
+                deleted += 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "dry_run": not args.apply,
+                "codex_home": str(codex_home),
+                "matched_count": len(candidates),
+                "deleted_count": deleted,
+                "total_bytes": total_bytes,
+                "items": candidates,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    eff_model = args.model if args.model is not None else defaults["model"]
+    eff_effort = args.effort if args.effort is not None else defaults["effort"]
+    eff_sandbox = args.sandbox if args.sandbox is not None else defaults["sandbox"]
+    eff_approval = args.approval if args.approval is not None else defaults["approval"]
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "platform": sys.platform,
+        "codex_home": str(get_codex_home()),
+        "user_config_file": str(Path.home() / USER_CONFIG_FILENAME),
+        "user_config_exists": (Path.home() / USER_CONFIG_FILENAME).exists(),
+        "effective_defaults": {
+            "model": eff_model or "(codex config default)",
+            "effort": eff_effort or "(codex config default)",
+            "sandbox": eff_sandbox,
+            "approval": eff_approval,
+            "ephemeral": defaults["ephemeral"],
+            "prune_generated_images": defaults["prune_generated_images"],
+            "state_dir": defaults["state_dir"] or f"<workdir>/{STATE_DIR_NAME}",
+            "schema": str(DEFAULT_SCHEMA_PATH),
+            "schema_exists": DEFAULT_SCHEMA_PATH.exists(),
+        },
+        "checks": {},
+    }
+    try:
+        codex_bin = find_codex_binary(args.codex_bin or defaults["codex_bin"])
+        report["checks"]["codex_binary"] = codex_bin
+    except FileNotFoundError as exc:
+        report["ok"] = False
+        report["checks"]["codex_binary"] = str(exc)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1
+
+    def run_check(cmd: list[str]) -> dict[str, Any]:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return {"exit_code": p.returncode, "stdout": p.stdout.strip(), "stderr": p.stderr.strip()}
+
+    ver = run_check([codex_bin, "--version"])
+    login = run_check([codex_bin, "login", "status"])
+
+    strict_cmd = [
+        codex_bin,
+        "app-server",
+        "--strict-config",
+        "--print-startup-config",
+        "-c",
+        f'sandbox_mode="{eff_sandbox}"',
+        "-c",
+        f'approval_policy="{eff_approval}"',
+    ]
+    if eff_model:
+        strict_cmd.extend(["-c", f'model="{eff_model}"'])
+    if eff_effort:
+        strict_cmd.extend(["-c", f'model_reasoning_effort="{eff_effort}"'])
+
+    cfg = run_check(strict_cmd)
+    report["checks"]["version"] = ver
+    report["checks"]["login_status"] = login
+    report["checks"]["strict_config"] = cfg
+    if ver["exit_code"] != 0 or login["exit_code"] != 0 or cfg["exit_code"] != 0 or not DEFAULT_SCHEMA_PATH.exists():
+        report["ok"] = False
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["ok"] else 1
+
+
+def add_common_exec_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--workdir", default=".", help="Workspace directory for Codex execution (default: .)")
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help="Optional directory for bridge sessions/logs outside workdir (env: CODEX_BRIDGE_STATE_DIR)",
+    )
+    parser.add_argument("--prompt", default=None, help="Prompt string (for short prompts)")
+    parser.add_argument("--prompt-file", default=None, help="UTF-8 file containing the prompt (recommended for long specs)")
+    parser.add_argument("--stdin", action="store_true", help="Read prompt from stdin")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Codex model slug (env: CODEX_BRIDGE_MODEL; default: inherit session or Codex config.toml)",
+    )
+    parser.add_argument(
+        "--effort",
+        default=None,
+        choices=VALID_EFFORTS,
+        help="Reasoning effort level (env: CODEX_BRIDGE_EFFORT; default: inherit session or Codex config.toml)",
+    )
+    parser.add_argument(
+        "--sandbox",
+        default=None,
+        choices=VALID_SANDBOXES,
+        help=f"Sandbox policy (env: CODEX_BRIDGE_SANDBOX; default: {DEFAULT_SANDBOX})",
+    )
+    parser.add_argument(
+        "--approval",
+        default=None,
+        help=f"Approval policy (env: CODEX_BRIDGE_APPROVAL; default: {DEFAULT_APPROVAL})",
+    )
+    parser.add_argument("--image", action="append", default=[], help="Attach image path(s) for visual analysis")
+    parser.add_argument("--schema", default=None, help="Custom JSON schema path (default: bundled codex_report.schema.json)")
+    parser.add_argument("--no-schema", action="store_true", help="Disable --output-schema structured JSON constraint")
+    parser.add_argument("--raw-prompt", action="store_true", help="Send prompt without orchestrator execution contract header")
+    parser.add_argument("--worktree", action="store_true", help="Run Codex inside a managed Git worktree")
+    parser.add_argument("--require-git", action="store_true", help="Do not pass --skip-git-repo-check")
+    parser.add_argument(
+        "--ephemeral",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Do not persist Codex session rollout to $CODEX_HOME/sessions/ (env: CODEX_BRIDGE_EPHEMERAL)",
+    )
+    parser.add_argument(
+        "--prune-generated-images",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="After a successful turn, remove this session's intermediate cache under $CODEX_HOME/generated_images/ (env: CODEX_BRIDGE_PRUNE_GENERATED_IMAGES)",
+    )
+    parser.add_argument(
+        "--inherit-path",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Forward host PATH (only PATH, no secret env vars) into Codex sandbox (default: enabled; disable via --no-inherit-path or CODEX_BRIDGE_NO_INHERIT_PATH=1)",
+    )
+    parser.add_argument("--timeout", type=int, default=0, help="Optional timeout in seconds (0 = no timeout)")
+    parser.add_argument("-c", "--config", action="append", default=[], help="Extra Codex -c key=value overrides")
+    parser.add_argument("--codex-bin", default=None, help="Explicit path to codex executable (env: CODEX_BRIDGE_CODEX_BIN)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="codex_bridge.py",
+        description="Structured multi-turn bridge from Antigravity (Gemini) to local Codex CLI (GPT).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Start a new Codex session")
+    add_common_exec_args(p_run)
+    p_run.add_argument("--name", default=None, help="Human-friendly alias for this Codex session")
+    p_run.add_argument("--overwrite-alias", action="store_true", help="Reuse alias name if it already exists")
+    p_run.add_argument("--add-dir", action="append", default=[], help="Additional writable directories")
+    p_run.set_defaults(func=cmd_run)
+
+    p_resume = sub.add_parser("resume", help="Continue an existing Codex session with follow-up instructions")
+    add_common_exec_args(p_resume)
+    p_resume.add_argument("--session", default=None, help="Session alias or Codex UUID")
+    p_resume.add_argument("--last", action="store_true", help="Resume the most recent resumable session in this workspace")
+    p_resume.set_defaults(func=cmd_resume)
+
+    p_fork = sub.add_parser("fork", help="Fork an existing Codex session into a parallel branch")
+    add_common_exec_args(p_fork)
+    p_fork.add_argument("--session", default=None, help="Parent session alias or Codex UUID")
+    p_fork.add_argument("--last", action="store_true", help="Fork the most recent resumable session in this workspace")
+    p_fork.add_argument("--new-name", default=None, help="Alias for the forked session")
+    p_fork.set_defaults(func=cmd_fork)
+
+    p_list = sub.add_parser("list", help="List saved Codex sessions in workspace")
+    p_list.add_argument("--workdir", default=".", help="Workspace directory")
+    p_list.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_list.set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="Inspect a saved Codex session and its structured result")
+    p_show.add_argument("--workdir", default=".", help="Workspace directory")
+    p_show.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_show.add_argument("--session", default=None, help="Session alias (default: most recent)")
+    p_show.add_argument("--turn", type=int, default=None, help="Specific 1-based turn index to inspect")
+    p_show.set_defaults(func=cmd_show)
+
+    p_clean = sub.add_parser("cleanup", help="Inspect or clean $CODEX_HOME caches for bridge-tracked sessions")
+    p_clean.add_argument("--workdir", default=".", help="Workspace directory")
+    p_clean.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_clean.add_argument("--session", default=None, help="Limit cleanup to a single session alias")
+    p_clean.add_argument("--include-sessions", action="store_true", help="Also include $CODEX_HOME/sessions rollout JSONL files")
+    p_clean.add_argument("--apply", action="store_true", help="Actually delete matched cache items (default is dry-run)")
+    p_clean.set_defaults(func=cmd_cleanup)
+
+    p_doc = sub.add_parser("doctor", help="Verify local Codex CLI, login status, effective defaults, and strict config")
+    p_doc.add_argument("--model", default=None)
+    p_doc.add_argument("--effort", default=None, choices=VALID_EFFORTS)
+    p_doc.add_argument("--sandbox", default=None, choices=VALID_SANDBOXES)
+    p_doc.add_argument("--approval", default=None)
+    p_doc.add_argument("--codex-bin", default=None)
+    p_doc.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

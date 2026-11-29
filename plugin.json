@@ -1,0 +1,18 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "description": "Orchestrate local Codex CLI (GPT) from Antigravity (Gemini) with strict JSON outputs, multi-turn resume/fork, cross-platform support, and disk-cache controls.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "li-tao-yao",
+    "url": "https://github.com/li-tao-yao"
+  },
+  "homepage": "https://github.com/li-tao-yao/Antigravity-codex-bridge",
+  "repository": "https://github.com/li-tao-yao/Antigravity-codex-bridge",
+  "suggestedPrompts": [
+    "Use codex-bridge to run a numerical simulation in this workspace and summarize the verified results in plain language",
+    "Resume the last codex-bridge session with updated parameters and compare key metrics",
+    "Run a one-off ephemeral codex-bridge task without keeping session cache on disk"
+  ]
+}

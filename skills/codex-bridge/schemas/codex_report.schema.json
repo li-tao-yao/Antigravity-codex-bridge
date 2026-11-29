@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodexBridgeReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "core_conclusion",
+    "actions_taken",
+    "key_metrics",
+    "artifacts",
+    "verification",
+    "assumptions_and_limits",
+    "blockers",
+    "next_options"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "partial", "blocked", "failed"],
+      "description": "Overall execution outcome of this turn."
+    },
+    "core_conclusion": {
+      "type": "string",
+      "description": "Direct, plain-language technical conclusion in 1-4 sentences. No filler, no boilerplate disclaimers."
+    },
+    "actions_taken": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Concrete commands, calculations, analyses, or code edits actually executed in this turn."
+    },
+    "key_metrics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value", "unit", "note"],
+        "properties": {
+          "name": { "type": "string" },
+          "value": { "type": "string" },
+          "unit": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      },
+      "description": "Measured quantitative results, residuals, errors, fit parameters, or runtime figures."
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "kind", "description"],
+        "properties": {
+          "path": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["script", "data", "figure", "report", "config", "other"]
+          },
+          "description": { "type": "string" }
+        }
+      },
+      "description": "Files created or updated during this turn."
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verified", "method", "outcome"],
+      "properties": {
+        "verified": { "type": "boolean" },
+        "method": { "type": "string" },
+        "outcome": { "type": "string" }
+      },
+      "description": "How the result was actually verified by running code/tests, or why it was not executed."
+    },
+    "assumptions_and_limits": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Only material modeling, numerical, or data assumptions that change interpretation or decisions. Omit generic caveats."
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Concrete unresolved blockers, missing inputs, or decisions needed from the orchestrator/user. Empty array if none."
+    },
+    "next_options": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "action", "tradeoff"],
+        "properties": {
+          "label": { "type": "string" },
+          "action": { "type": "string" },
+          "tradeoff": { "type": "string" }
+        }
+      },
+      "description": "Concrete, actionable next steps if further iteration is useful."
+    }
+  }
+}
