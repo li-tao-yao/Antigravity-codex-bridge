@@ -1,0 +1,861 @@
+#!/usr/bin/env python3
+"""Core runtime helpers for Antigravity Codex Bridge (zero third-party dependencies).
+
+Provides:
+- Cross-platform Codex binary discovery (CLI + Windows Store / macOS Desktop)
+- Subscription-first subprocess environment guard (strips OPENAI_API_KEY / CODEX_API_KEY by default)
+- Local Codex model catalog & config.toml default reader
+- Short-lived official `account/rateLimits/read` subscription quota query
+- Objective workspace file-change audit (Git SHA-1 + diff_stat, and non-Git filesystem snapshot)
+- Live execution & history telemetry store (shared between CLI runs and optional MCP Apps UI)
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+USER_CONFIG_FILENAME = ".codex-bridge.json"
+_MAX_HASH_BYTES = 2 * 1024 * 1024
+_MAX_NON_GIT_SCAN_FILES = 2500
+_IGNORED_SCAN_DIRS = {".git", ".codex-bridge", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"}
+_WINDOWS_APPX_RE = re.compile(r"(C:\\Program Files\\WindowsApps\\OpenAI\.Codex_[^\\\"\'\s]+)", re.IGNORECASE)
+_VERSION_RE = re.compile(r"OpenAI\.Codex_(\d+(?:\.\d+)*)", re.IGNORECASE)
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def get_codex_home() -> Path:
+    env_home = os.environ.get("CODEX_HOME")
+    if env_home and env_home.strip():
+        return Path(env_home).expanduser().resolve()
+    return (Path.home() / ".codex").resolve()
+
+
+def build_codex_env(*, allow_api_key: bool = False, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess env for Codex; strip API keys by default to prevent accidental API billing."""
+    src = dict(os.environ if base_env is None else base_env)
+    if not allow_api_key:
+        for key in list(src.keys()):
+            if key.upper() in {"OPENAI_API_KEY", "CODEX_API_KEY"}:
+                src.pop(key, None)
+    src.setdefault("PYTHONUTF8", "1")
+    return src
+
+
+def _parse_appx_version(path_str: str) -> tuple[int, ...]:
+    m = _VERSION_RE.search(path_str)
+    if not m:
+        return (0,)
+    try:
+        return tuple(int(p) for p in m.group(1).split("."))
+    except ValueError:
+        return (0,)
+
+
+def _extract_windowsapps_root(config_path: Path) -> str | None:
+    if not config_path.is_file():
+        return None
+    try:
+        raw = config_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = _WINDOWS_APPX_RE.search(raw)
+    return os.path.normpath(m.group(1)) if m else None
+
+
+def find_codex_binary(explicit: str | None = None, *, codex_home: Path | None = None) -> str:
+    """Locate official OpenAI Codex CLI across Windows, macOS, and Linux (CLI + Desktop bundles)."""
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return str(p)
+        raise FileNotFoundError(f"Specified codex binary not found: {explicit}")
+
+    env_bin = (os.environ.get("CODEX_BRIDGE_CODEX_BIN") or os.environ.get("CODEX_BIN") or "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_file():
+            return str(p)
+
+    # Prefer PATH first so standalone CLI (`codex-cli`) wins over older bundled binaries when installed
+    found = shutil.which("codex")
+    if found and os.path.isfile(found):
+        return os.path.normpath(found)
+
+    home = Path.home()
+    c_home = codex_home or get_codex_home()
+    candidates: list[str] = []
+
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(str(Path(local_app_data) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"))
+        user_profile = os.environ.get("USERPROFILE")
+        if user_profile:
+            candidates.append(str(Path(user_profile) / ".local" / "bin" / "codex.exe"))
+
+        cfg_root = _extract_windowsapps_root(c_home / "config.toml")
+        if cfg_root:
+            candidates.append(str(Path(cfg_root) / "app" / "resources" / "codex.exe"))
+
+        glob_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe")
+        candidates.extend(sorted(glob_hits, key=_parse_appx_version, reverse=True))
+        candidates.append(str(c_home / ".sandbox-bin" / "codex.exe"))
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/opt/homebrew/bin/codex",
+                "/usr/local/bin/codex",
+                "/Applications/Codex.app/Contents/Resources/codex",
+                str(home / ".local" / "bin" / "codex"),
+                str(home / ".npm-global" / "bin" / "codex"),
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                str(home / ".local" / "bin" / "codex"),
+                "/usr/local/bin/codex",
+                str(home / ".npm-global" / "bin" / "codex"),
+            ]
+        )
+
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return os.path.normpath(candidate)
+
+    raise FileNotFoundError(
+        "Could not locate `codex` CLI in PATH or standard installation locations. "
+        "Install OpenAI Codex CLI or pass --codex-bin / CODEX_BRIDGE_CODEX_BIN."
+    )
+
+
+def _read_config_toml_defaults(config_path: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {"default_model": None, "default_reasoning_effort": None, "service_tier": None}
+    if not config_path.is_file():
+        return out
+    try:
+        raw = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(raw)
+            if isinstance(parsed, dict):
+                out["default_model"] = parsed.get("model")
+                out["default_reasoning_effort"] = parsed.get("model_reasoning_effort")
+                out["service_tier"] = parsed.get("service_tier")
+                return out
+        except Exception:
+            pass
+
+    for key, out_key in (
+        ("model", "default_model"),
+        ("model_reasoning_effort", "default_reasoning_effort"),
+        ("service_tier", "service_tier"),
+    ):
+        m = re.search(rf'^\s*{key}\s*=\s*"([^"]+)"', raw, flags=re.MULTILINE)
+        if m:
+            out[out_key] = m.group(1)
+    return out
+
+
+def read_codex_models_catalog(
+    codex_home: Path | None = None,
+    *,
+    codex_bin: str | None = None,
+    allow_cli_fallback: bool = True,
+) -> dict[str, Any]:
+    """Read local Codex default model/effort and available models catalog without any network call."""
+    base = codex_home or get_codex_home()
+    defaults = _read_config_toml_defaults(base / "config.toml")
+
+    raw_models: list[dict[str, Any]] = []
+    cache_path = base / "models_cache.json"
+    source = "none"
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("models"), list):
+                raw_models = data["models"]
+                source = str(cache_path)
+        except (OSError, ValueError):
+            pass
+
+    if not raw_models and allow_cli_fallback:
+        try:
+            exe = find_codex_binary(codex_bin, codex_home=base)
+            proc = subprocess.run(
+                [exe, "debug", "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict) and isinstance(data.get("models"), list):
+                    raw_models = data["models"]
+                    source = "codex debug models"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    models: list[dict[str, Any]] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug")
+        if not slug:
+            continue
+        visibility = item.get("visibility", "list")
+        if visibility not in ("list", None, ""):
+            continue
+        efforts = [
+            lvl.get("effort")
+            for lvl in (item.get("supported_reasoning_levels") or [])
+            if isinstance(lvl, dict) and lvl.get("effort")
+        ]
+        models.append(
+            {
+                "slug": slug,
+                "display_name": item.get("display_name") or slug,
+                "description": item.get("description") or "",
+                "default_reasoning_level": item.get("default_reasoning_level"),
+                "supported_reasoning_levels": efforts,
+                "priority": item.get("priority", 999),
+            }
+        )
+    models.sort(key=lambda m: (m.get("priority", 999), m["slug"]))
+
+    return {
+        "codex_home": str(base),
+        "source": source,
+        "configured_default_model": defaults["default_model"],
+        "configured_default_effort": defaults["default_reasoning_effort"],
+        "service_tier": defaults["service_tier"],
+        "models": models,
+    }
+
+
+def format_window_label(window_minutes: int) -> str:
+    if window_minutes <= 0:
+        return "Usage window"
+    if window_minutes % (60 * 24) == 0:
+        days = window_minutes // (60 * 24)
+        return "Weekly (7d)" if days == 7 else f"{days}d window"
+    if window_minutes % 60 == 0:
+        hours = window_minutes // 60
+        return f"{hours}h window"
+    return f"{window_minutes}m window"
+
+
+def _format_quota_window(win: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(win, dict):
+        return None
+    used = max(0, min(100, int(win.get("usedPercent") or 0)))
+    mins = int(win.get("windowDurationMins") or 0)
+    resets_at = win.get("resetsAt")
+    resets_iso = None
+    if isinstance(resets_at, (int, float)) and resets_at > 0:
+        try:
+            resets_iso = dt.datetime.fromtimestamp(resets_at).astimezone().isoformat(timespec="seconds")
+        except (OSError, OverflowError, ValueError):
+            resets_iso = None
+    return {
+        "label": format_window_label(mins),
+        "used_percent": used,
+        "remaining_percent": 100 - used,
+        "window_minutes": mins,
+        "resets_at": resets_at,
+        "resets_at_local": resets_iso,
+    }
+
+
+def query_codex_quota(
+    *,
+    codex_bin: str | None = None,
+    allow_api_key: bool = False,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    """Fetch official ChatGPT subscription rate limits via short-lived `codex app-server --stdio`."""
+    if allow_api_key:
+        return {
+            "ok": True,
+            "available": False,
+            "mode": "api_key",
+            "reason": "API key billing mode does not use ChatGPT subscription rate-limit windows.",
+            "plan_type": None,
+            "ordinary_usage_allowed": None,
+            "windows": [],
+            "primary": None,
+            "secondary": None,
+            "reset_credits_available": 0,
+            "fetched_at": int(time.time()),
+        }
+
+    try:
+        exe = find_codex_binary(codex_bin)
+    except FileNotFoundError as exc:
+        return {
+            "ok": False,
+            "available": False,
+            "mode": "unavailable",
+            "reason": str(exc),
+            "plan_type": None,
+            "windows": [],
+            "primary": None,
+            "secondary": None,
+            "reset_credits_available": 0,
+            "fetched_at": int(time.time()),
+        }
+
+    env = build_codex_env(allow_api_key=False)
+    proc = subprocess.Popen(
+        [exe, "app-server", "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+
+    result_box: dict[str, Any] = {}
+    err_box: list[str] = []
+
+    def _worker() -> None:
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+
+            def send(obj: dict[str, Any]) -> None:
+                proc.stdin.write(json.dumps(obj, ensure_ascii=True) + "\n")
+                proc.stdin.flush()
+
+            def recv(target_id: int) -> dict[str, Any]:
+                for line in proc.stdout:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        msg = json.loads(s)
+                    except ValueError:
+                        continue
+                    if isinstance(msg, dict) and msg.get("id") == target_id:
+                        return msg
+                raise RuntimeError("Codex app-server closed stdout before responding.")
+
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "codex-bridge", "version": "2.0.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            init_resp = recv(1)
+            if "error" in init_resp:
+                raise RuntimeError(str(init_resp["error"]))
+
+            send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
+            rl_resp = recv(2)
+            if "error" in rl_resp:
+                raise RuntimeError(str(rl_resp["error"]))
+            result_box["data"] = rl_resp.get("result") or {}
+        except Exception as exc:
+            err_box.append(str(exc))
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_sec)
+
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    if thread.is_alive():
+        return {
+            "ok": False,
+            "available": False,
+            "mode": "timeout",
+            "reason": f"Timed out reading Codex rate limits after {timeout_sec}s.",
+            "plan_type": None,
+            "windows": [],
+            "primary": None,
+            "secondary": None,
+            "reset_credits_available": 0,
+            "fetched_at": int(time.time()),
+        }
+
+    if err_box or "data" not in result_box:
+        return {
+            "ok": False,
+            "available": False,
+            "mode": "unavailable",
+            "reason": err_box[0] if err_box else "No response from account/rateLimits/read.",
+            "plan_type": None,
+            "windows": [],
+            "primary": None,
+            "secondary": None,
+            "reset_credits_available": 0,
+            "fetched_at": int(time.time()),
+        }
+
+    raw = result_box["data"]
+    rl = raw.get("rateLimits") or {}
+    primary = _format_quota_window(rl.get("primary"))
+    secondary = _format_quota_window(rl.get("secondary"))
+    windows = [w for w in (primary, secondary) if w is not None]
+    reset_credits = raw.get("rateLimitResetCredits") or {}
+
+    return {
+        "ok": True,
+        "available": bool(windows),
+        "mode": "chatgpt_official",
+        "plan_type": rl.get("planType"),
+        "ordinary_usage_allowed": bool(raw.get("ordinaryUsageAllowed", True)),
+        "spend_control_reached": bool(rl.get("spendControlReached", False)),
+        "windows": windows,
+        "primary": primary,
+        "secondary": secondary,
+        "reset_credits_available": int(reset_credits.get("availableCount") or 0),
+        "fetched_at": int(time.time()),
+        "fetched_at_local": now_iso(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Workspace File-Change Audit (Git SHA-1 + diff_stat, and Non-Git Snapshot)
+# ---------------------------------------------------------------------------
+
+def _run_git(cwd: Path, args: list[str], timeout_sec: float = 10.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int, str | None] | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return None
+    digest = None
+    if stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_HASH_BYTES:
+        try:
+            with path.open("rb") as fh:
+                blob = fh.read(_MAX_HASH_BYTES + 1)
+            if len(blob) <= _MAX_HASH_BYTES:
+                digest = hashlib.sha1(blob, usedforsecurity=False).hexdigest()
+        except OSError:
+            pass
+    return info.st_mtime_ns, info.st_size, digest
+
+
+def _git_root(cwd: Path) -> Path | None:
+    proc = _run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if proc and proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip())
+    return None
+
+
+def _snapshot_git(cwd: Path) -> dict[str, Any] | None:
+    root = _git_root(cwd)
+    if root is None:
+        return None
+    proc = _run_git(root, ["status", "--porcelain", "-uall", "-z"])
+    if proc is None or proc.returncode != 0:
+        return None
+    status_map: dict[str, tuple[str, tuple[int, int, str | None] | None]] = {}
+    entries = iter(proc.stdout.split("\0"))
+    for line in entries:
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        rel = line[3:]
+        if "R" in code or "C" in code:
+            next(entries, None)
+        status_map[rel] = (code, _file_fingerprint(root / rel))
+    return {"mode": "git", "root": str(root), "entries": status_map}
+
+
+def _snapshot_filesystem(cwd: Path) -> dict[str, Any]:
+    entries: dict[str, tuple[int, int]] = {}
+    truncated = False
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(cwd):
+        dirnames[:] = [d for d in dirnames if d not in _IGNORED_SCAN_DIRS]
+        for fname in filenames:
+            count += 1
+            if count > _MAX_NON_GIT_SCAN_FILES:
+                truncated = True
+                break
+            full = Path(dirpath) / fname
+            try:
+                st = full.stat()
+                rel = full.relative_to(cwd).as_posix()
+                entries[rel] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+        if truncated:
+            break
+    return {"mode": "filesystem", "root": str(cwd), "entries": entries, "truncated": truncated}
+
+
+def snapshot_workspace(cwd: Path) -> dict[str, Any]:
+    """Capture workspace fingerprint before Codex runs (Git-aware, with non-Git fallback)."""
+    git_snap = _snapshot_git(cwd)
+    if git_snap is not None:
+        return git_snap
+    return _snapshot_filesystem(cwd)
+
+
+def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[str, Any]:
+    """Compute objective changed files and (if Git) `git diff --stat` after Codex finishes."""
+    if not before:
+        return {"mode": "none", "is_git_repo": False, "changed_files": [], "diff_stat": ""}
+
+    if before.get("mode") == "git":
+        after = _snapshot_git(cwd)
+        if after is None:
+            return {"mode": "git", "is_git_repo": False, "changed_files": [], "diff_stat": ""}
+        b_map = before["entries"]
+        a_map = after["entries"]
+        changed: list[dict[str, str]] = []
+        for path, a_val in sorted(a_map.items()):
+            if b_map.get(path) != a_val:
+                code = a_val[0].strip() or a_val[0]
+                changed.append({"path": path, "status": code})
+        for path in sorted(b_map):
+            if path not in a_map:
+                changed.append({"path": path, "status": "reverted_or_committed"})
+
+        tracked_paths = [c["path"] for c in changed if c["status"] != "??"]
+        diff_stat = ""
+        if tracked_paths:
+            root = Path(after["root"])
+            dp = _run_git(root, ["--literal-pathspecs", "diff", "--stat", "--", *tracked_paths])
+            if dp and dp.returncode == 0:
+                diff_stat = dp.stdout.strip()
+        return {"mode": "git", "is_git_repo": True, "changed_files": changed, "diff_stat": diff_stat}
+
+    # Non-Git filesystem diff
+    after_fs = _snapshot_filesystem(cwd)
+    b_entries: dict[str, tuple[int, int]] = before.get("entries") or {}
+    a_entries: dict[str, tuple[int, int]] = after_fs.get("entries") or {}
+    changed_fs: list[dict[str, str]] = []
+    for path, meta in sorted(a_entries.items()):
+        if path not in b_entries:
+            changed_fs.append({"path": path, "status": "added"})
+        elif b_entries[path] != meta:
+            changed_fs.append({"path": path, "status": "modified"})
+    for path in sorted(b_entries):
+        if path not in a_entries:
+            changed_fs.append({"path": path, "status": "deleted"})
+    return {
+        "mode": "filesystem",
+        "is_git_repo": False,
+        "truncated": bool(before.get("truncated") or after_fs.get("truncated")),
+        "changed_files": changed_fs,
+        "diff_stat": "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live Telemetry Store (Shared Between CLI Runs & MCP Apps Monitor)
+# ---------------------------------------------------------------------------
+
+def resolve_telemetry_dir(state_dir: str | None = None) -> Path:
+    if state_dir and str(state_dir).strip():
+        return Path(state_dir).expanduser().resolve()
+    env_dir = os.environ.get("CODEX_BRIDGE_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    cfg_path = Path.home() / USER_CONFIG_FILENAME
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and isinstance(cfg.get("state_dir"), str) and cfg["state_dir"].strip():
+                return Path(cfg["state_dir"]).expanduser().resolve()
+        except (OSError, ValueError):
+            pass
+    return (Path.home() / ".codex-bridge-state").resolve()
+
+
+@contextmanager
+def _file_lock(lock_path: Path, timeout_sec: float = 10.0) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_sec
+    acquired = False
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 30.0:
+                    lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            time.sleep(0.03)
+    try:
+        yield
+    finally:
+        if acquired:
+            lock_path.unlink(missing_ok=True)
+
+
+class BridgeTelemetryStore:
+    """File-backed live status + JSONL call history store (safe across concurrent CLI processes)."""
+
+    def __init__(self, base_dir: Path | None = None) -> None:
+        self.base_dir = (base_dir or resolve_telemetry_dir()).resolve()
+        self.active_file = self.base_dir / "active_calls.json"
+        self.history_file = self.base_dir / "telemetry.jsonl"
+        self.lock_file = self.base_dir / "telemetry.lock"
+
+    def _read_active_unlocked(self) -> dict[str, Any]:
+        if not self.active_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.active_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_active_unlocked(self, data: dict[str, Any]) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.active_file.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.active_file)
+
+    def _prune_stale_active_unlocked(self, active: dict[str, Any], stale_sec: float = 3600.0) -> dict[str, Any]:
+        now = time.time()
+        cleaned: dict[str, Any] = {}
+        for cid, entry in active.items():
+            if not isinstance(entry, dict):
+                continue
+            updated = float(entry.get("updated_at_ts") or entry.get("started_at_ts") or 0)
+            if updated > 0 and (now - updated) > stale_sec:
+                continue
+            cleaned[cid] = entry
+        return cleaned
+
+    def start_call(
+        self,
+        *,
+        call_id: str,
+        mode: str,
+        alias: str,
+        workdir: str,
+        model: str | None,
+        effort: str | None,
+        sandbox: str,
+        ephemeral: bool,
+        prompt_preview: str,
+    ) -> None:
+        now = time.time()
+        entry = {
+            "call_id": call_id,
+            "pid": os.getpid(),
+            "mode": mode,
+            "alias": alias,
+            "workdir": workdir,
+            "model": model or "(codex config default)",
+            "effort": effort or "(codex config default)",
+            "sandbox": sandbox,
+            "ephemeral": ephemeral,
+            "status": "running",
+            "started_at": now_iso(),
+            "started_at_ts": now,
+            "updated_at_ts": now,
+            "session_id": None,
+            "current_step": "Starting Codex...",
+            "steps": [{"ts": now_iso(), "kind": "start", "label": "Dispatched to local Codex"}],
+            "prompt_preview": prompt_preview[:240],
+        }
+        with _file_lock(self.lock_file):
+            active = self._prune_stale_active_unlocked(self._read_active_unlocked())
+            active[call_id] = entry
+            self._write_active_unlocked(active)
+
+    def update_call(
+        self,
+        call_id: str,
+        *,
+        session_id: str | None = None,
+        step_kind: str | None = None,
+        step_label: str | None = None,
+    ) -> None:
+        with _file_lock(self.lock_file):
+            active = self._read_active_unlocked()
+            entry = active.get(call_id)
+            if not isinstance(entry, dict):
+                return
+            entry["updated_at_ts"] = time.time()
+            if session_id:
+                entry["session_id"] = session_id
+            if step_label:
+                entry["current_step"] = step_label
+                steps = entry.setdefault("steps", [])
+                if not steps or steps[-1].get("label") != step_label:
+                    steps.append({"ts": now_iso(), "kind": step_kind or "step", "label": step_label})
+                    if len(steps) > 40:
+                        del steps[:-40]
+            self._write_active_unlocked(active)
+
+    def finish_call(
+        self,
+        call_id: str,
+        *,
+        ok: bool,
+        status: str,
+        session_id: str | None,
+        duration_sec: float,
+        usage: dict[str, Any] | None,
+        changed_files: list[dict[str, str]],
+        conclusion: str | None,
+        error: str | None,
+        run_dir: str,
+    ) -> None:
+        with _file_lock(self.lock_file):
+            active = self._read_active_unlocked()
+            entry = active.pop(call_id, None) or {"call_id": call_id}
+            self._write_active_unlocked(active)
+
+            record = {
+                "call_id": call_id,
+                "mode": entry.get("mode"),
+                "alias": entry.get("alias"),
+                "workdir": entry.get("workdir"),
+                "model": entry.get("model"),
+                "effort": entry.get("effort"),
+                "sandbox": entry.get("sandbox"),
+                "ephemeral": entry.get("ephemeral"),
+                "session_id": session_id or entry.get("session_id"),
+                "ok": ok,
+                "status": status,
+                "started_at": entry.get("started_at"),
+                "finished_at": now_iso(),
+                "finished_at_ts": time.time(),
+                "duration_sec": duration_sec,
+                "usage": usage,
+                "changed_files": changed_files[:50],
+                "steps": (entry.get("steps") or [])[-20:],
+                "conclusion": (conclusion or "")[:400],
+                "error": (error or "")[:400] if error else None,
+                "run_dir": run_dir,
+            }
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            with self.history_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def read_snapshot(self, limit: int = 50) -> dict[str, Any]:
+        with _file_lock(self.lock_file):
+            active_map = self._prune_stale_active_unlocked(self._read_active_unlocked())
+            history: list[dict[str, Any]] = []
+            if self.history_file.is_file():
+                try:
+                    for line in self.history_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            rec = json.loads(s)
+                            if isinstance(rec, dict):
+                                history.append(rec)
+                        except ValueError:
+                            continue
+                except OSError:
+                    pass
+
+        now = time.time()
+        active_list = []
+        for entry in sorted(active_map.values(), key=lambda x: float(x.get("started_at_ts") or 0), reverse=True):
+            item = dict(entry)
+            item["elapsed_sec"] = round(max(0.0, now - float(item.get("started_at_ts") or now)), 1)
+            active_list.append(item)
+
+        recent = list(reversed(history[-max(1, limit) :]))
+        total_calls = len(history)
+        succeeded = sum(1 for r in history if r.get("ok"))
+        total_input = 0
+        total_cached = 0
+        total_output = 0
+        by_model: dict[str, int] = {}
+        for r in history:
+            m = str(r.get("model") or "unknown")
+            by_model[m] = by_model.get(m, 0) + 1
+            u = r.get("usage")
+            if isinstance(u, dict):
+                total_input += int(u.get("input_tokens") or 0)
+                total_cached += int(u.get("cached_input_tokens") or 0)
+                total_output += int(u.get("output_tokens") or 0)
+
+        return {
+            "telemetry_dir": str(self.base_dir),
+            "active_calls": active_list,
+            "recent_calls": recent,
+            "summary": {
+                "total_calls": total_calls,
+                "succeeded": succeeded,
+                "failed": total_calls - succeeded,
+                "active_count": len(active_list),
+                "total_input_tokens": total_input,
+                "total_cached_input_tokens": total_cached,
+                "total_output_tokens": total_output,
+                "by_model": by_model,
+            },
+        }
+
+    def clear_history(self) -> dict[str, Any]:
+        with _file_lock(self.lock_file):
+            existed = self.history_file.exists()
+            self.history_file.unlink(missing_ok=True)
+        return {"ok": True, "cleared": existed, "history_file": str(self.history_file)}

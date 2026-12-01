@@ -5,12 +5,11 @@ Cross-platform (Windows / macOS / Linux), zero third-party dependencies.
 Wraps local `codex exec` / `codex exec resume` / `codex exec fork` with:
 - Configurable defaults via CLI flags > environment variables (`CODEX_BRIDGE_*`) >
   optional user-local `~/.codex-bridge.json` > Codex `~/.codex/config.toml`
+- Subscription-first API-key guard (strips OPENAI_API_KEY / CODEX_API_KEY unless opted in)
 - Strict JSON Schema output enforcement to strip defensive fluff and boilerplate
-- Concurrent-safe session aliases and full run archival (`--state-dir` supported)
-- Disk-cache controls: `--ephemeral` (no session rollout written to `$CODEX_HOME/sessions/`),
-  `--prune-generated-images` (remove intermediate raw images from `$CODEX_HOME/generated_images/<id>`
-  after final deliverables land in `--workdir`), and a safe `cleanup` subcommand
-- UTF-8 stdin prompt passing to avoid shell quoting and length pitfalls across OSes
+- Streaming JSONL execution with live progress telemetry & objective workspace file-change audit
+- Official subscription quota (`quota`), local model catalog (`models`), and cache cleanup (`cleanup`)
+- Disk-cache controls: `--ephemeral`, `--prune-generated-images`, `--state-dir`
 """
 
 from __future__ import annotations
@@ -24,10 +23,30 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from bridge_core import (  # noqa: E402
+    USER_CONFIG_FILENAME,
+    BridgeTelemetryStore,
+    build_codex_env,
+    diff_workspace_snapshot,
+    find_codex_binary,
+    get_codex_home,
+    now_iso,
+    query_codex_quota,
+    read_codex_models_catalog,
+    resolve_telemetry_dir,
+    snapshot_workspace,
+)
 
 # Ensure clean UTF-8 output on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
@@ -41,9 +60,7 @@ DEFAULT_APPROVAL = "never"
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 STATE_DIR_NAME = ".codex-bridge"
-USER_CONFIG_FILENAME = ".codex-bridge.json"
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_SCHEMA_PATH = SCRIPT_DIR.parent / "schemas" / "codex_report.schema.json"
 
 EXECUTION_CONTRACT_HEADER = """[EXECUTION CONTRACT — ORCHESTRATOR-TO-EXECUTOR]
@@ -57,10 +74,6 @@ Rules:
 6. Follow the required JSON output schema strictly when provided.
 [TASK SPECIFICATION]
 """
-
-
-def now_iso() -> str:
-    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def slugify(text: str) -> str:
@@ -78,13 +91,6 @@ def parse_env_bool(name: str) -> bool | None:
     if val in ("0", "false", "no", "off"):
         return False
     return None
-
-
-def get_codex_home() -> Path:
-    env_home = os.environ.get("CODEX_HOME")
-    if env_home and env_home.strip():
-        return Path(env_home).expanduser().resolve()
-    return (Path.home() / ".codex").resolve()
 
 
 def load_user_config() -> dict[str, Any]:
@@ -133,47 +139,8 @@ def resolve_defaults() -> dict[str, Any]:
             "CODEX_BRIDGE_PRUNE_GENERATED_IMAGES", "prune_generated_images", False
         ),
         "no_inherit_path": pick_bool("CODEX_BRIDGE_NO_INHERIT_PATH", "no_inherit_path", False),
+        "allow_api_key": pick_bool("CODEX_BRIDGE_ALLOW_API_KEY", "allow_api_key", False),
     }
-
-
-def find_codex_binary(explicit: str | None = None) -> str:
-    if explicit:
-        p = Path(explicit).expanduser()
-        if p.exists():
-            return str(p)
-        raise FileNotFoundError(f"Specified codex binary not found: {explicit}")
-
-    found = shutil.which("codex")
-    if found:
-        return found
-
-    candidates: list[Path] = []
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            candidates.append(Path(local_app_data) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
-        user_profile = os.environ.get("USERPROFILE")
-        if user_profile:
-            candidates.append(Path(user_profile) / ".local" / "bin" / "codex.exe")
-    else:
-        home = Path.home()
-        candidates.extend(
-            [
-                Path("/opt/homebrew/bin/codex"),
-                Path("/usr/local/bin/codex"),
-                home / ".local" / "bin" / "codex",
-                home / ".npm-global" / "bin" / "codex",
-            ]
-        )
-
-    for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
-
-    raise FileNotFoundError(
-        "Could not locate `codex` CLI in PATH or standard installation locations. "
-        "Install Codex CLI or pass --codex-bin / CODEX_BRIDGE_CODEX_BIN."
-    )
 
 
 def state_paths(workdir: Path, state_dir: str | None = None) -> tuple[Path, Path, Path]:
@@ -316,6 +283,48 @@ def _extract_id_from_obj(obj: Any) -> str | None:
     return None
 
 
+def describe_jsonl_milestone(evt: dict[str, Any]) -> tuple[str, str] | None:
+    """Convert a `codex exec --json` event into a concise human-readable progress milestone."""
+    evt_type = str(evt.get("type", ""))
+    if evt_type == "thread.started":
+        return "session", "Session initialized"
+    if evt_type == "turn.started":
+        return "thinking", "Codex reasoning started"
+    if evt_type == "turn.completed":
+        return "done", "Turn completed"
+    if evt_type in ("error", "turn.failed", "stream_error"):
+        return "error", "Error reported by Codex"
+
+    item = evt.get("item")
+    if not isinstance(item, dict):
+        return None
+    itype = str(item.get("type", ""))
+    if evt_type == "item.started":
+        if itype == "command_execution":
+            cmd_txt = str(item.get("command") or "").strip().replace("\n", " ")
+            return "command", f"Running command: {cmd_txt[:80]}" if cmd_txt else "Running shell command"
+        if itype == "file_change":
+            return "file", "Modifying workspace files"
+        if itype in ("image_generation", "image_generation_call"):
+            return "image", "Generating image"
+        if itype == "mcp_tool_call":
+            tool_name = item.get("tool") or item.get("name") or "tool"
+            return "tool", f"Calling tool: {tool_name}"
+    elif evt_type == "item.completed":
+        if itype == "reasoning":
+            return "thinking", "Reasoning step completed"
+        if itype == "file_change":
+            changes = item.get("changes")
+            if isinstance(changes, list) and changes:
+                paths = [str(c.get("path", "")) for c in changes[:3] if isinstance(c, dict) and c.get("path")]
+                if paths:
+                    return "file", f"Updated {', '.join(paths)}"
+            return "file", "File changes applied"
+        if itype == "agent_message":
+            return "message", "Preparing structured report"
+    return None
+
+
 def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
     """Extract session_id, usage, last agent message fallback, and errors from `codex exec --json` output."""
     session_id: str | None = None
@@ -438,7 +447,6 @@ def build_codex_command(
     if effort:
         config_overrides.insert(0, f'model_reasoning_effort="{effort}"')
     if inherit_path:
-        # Forward only PATH (never secret env vars). Windows uses `Path`, POSIX uses `PATH`.
         is_windows = (platform_name or os.name) == "nt"
         path_key = "Path" if is_windows else "PATH"
         config_overrides.append(f"shell_environment_policy.set.{path_key}={json.dumps(inherit_path)}")
@@ -483,9 +491,96 @@ def build_codex_command(
     if mode in ("resume", "fork") and session_id:
         cmd.append(session_id)
 
-    # Always read prompt from stdin via `-` to avoid shell quoting/length limits
     cmd.append("-")
     return cmd
+
+
+def _run_codex_streaming(
+    cmd: list[str],
+    *,
+    prompt_text: str,
+    workdir: Path,
+    env: dict[str, str],
+    timeout_sec: int,
+    on_event: Any = None,
+) -> tuple[int, str, str, bool]:
+    """Execute Codex via Popen, streaming JSONL events to `on_event` while safely draining stderr."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(workdir),
+        env=env,
+    )
+
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    timed_out = False
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        with proc.stderr:
+            for line in proc.stderr:
+                stderr_lines.append(line)
+
+    def _feed_stdin() -> None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(prompt_text)
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    in_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    err_thread.start()
+    in_thread.start()
+
+    timer: threading.Timer | None = None
+    if timeout_sec and timeout_sec > 0:
+        def _kill_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        timer = threading.Timer(float(timeout_sec), _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+
+    try:
+        assert proc.stdout is not None
+        with proc.stdout:
+            for line in proc.stdout:
+                stdout_lines.append(line)
+                if on_event is not None:
+                    s = line.strip()
+                    if s:
+                        try:
+                            evt = json.loads(s)
+                            if isinstance(evt, dict):
+                                on_event(evt)
+                        except ValueError:
+                            pass
+        proc.wait()
+    finally:
+        if timer is not None:
+            timer.cancel()
+        in_thread.join(timeout=2.0)
+        err_thread.join(timeout=2.0)
+
+    exit_code = 124 if timed_out else int(proc.returncode or 0)
+    return exit_code, "".join(stdout_lines), "".join(stderr_lines), timed_out
 
 
 def execute_codex_turn(
@@ -542,6 +637,9 @@ def execute_codex_turn(
     effective_inherit_path = (
         bool(args.inherit_path) if args.inherit_path is not None else (not bool(defaults["no_inherit_path"]))
     )
+    effective_allow_api_key = (
+        bool(args.allow_api_key) if args.allow_api_key is not None else bool(defaults["allow_api_key"])
+    )
 
     turn_num = len(existing.get("turns", [])) + 1
     _, _, runs_dir = state_paths(workdir, state_dir)
@@ -578,33 +676,46 @@ def execute_codex_turn(
         extra_configs=args.config or [],
     )
 
-    env = os.environ.copy()
-    env.setdefault("PYTHONUTF8", "1")
+    env = build_codex_env(allow_api_key=effective_allow_api_key)
+    telemetry = BridgeTelemetryStore(resolve_telemetry_dir(state_dir))
+    call_id = f"{alias}-{uuid.uuid4().hex[:8]}"
+    telemetry.start_call(
+        call_id=call_id,
+        mode=mode,
+        alias=alias,
+        workdir=str(workdir),
+        model=effective_model,
+        effort=effective_effort,
+        sandbox=effective_sandbox,
+        ephemeral=effective_ephemeral,
+        prompt_preview=raw_prompt,
+    )
+
+    before_snap = snapshot_workspace(workdir)
+
+    def _on_live_event(evt: dict[str, Any]) -> None:
+        sid = _extract_id_from_obj(evt)
+        milestone = describe_jsonl_milestone(evt)
+        if sid or milestone:
+            telemetry.update_call(
+                call_id,
+                session_id=sid,
+                step_kind=milestone[0] if milestone else None,
+                step_label=milestone[1] if milestone else None,
+            )
 
     t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=final_prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=str(workdir),
-            env=env,
-            timeout=args.timeout if args.timeout and args.timeout > 0 else None,
-        )
-        stdout_text = proc.stdout or ""
-        stderr_text = proc.stderr or ""
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        stderr_text = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-        exit_code = 124
-
+    exit_code, stdout_text, stderr_text, timed_out = _run_codex_streaming(
+        cmd,
+        prompt_text=final_prompt,
+        workdir=workdir,
+        env=env,
+        timeout_sec=int(args.timeout or 0),
+        on_event=_on_live_event,
+    )
     duration_sec = round(time.monotonic() - t0, 2)
+    workspace_audit = diff_workspace_snapshot(workdir, before_snap)
+
     events_log.write_text(stdout_text, encoding="utf-8")
     stderr_log.write_text(stderr_text, encoding="utf-8")
 
@@ -647,14 +758,35 @@ def execute_codex_turn(
     if ok and effective_prune_images and resolved_session_id:
         pruned_images = prune_session_generated_images(resolved_session_id)
 
+    final_status = report_obj.get("status") if isinstance(report_obj, dict) else ("completed" if ok else "failed")
+    final_conclusion = (
+        report_obj.get("core_conclusion") if isinstance(report_obj, dict) else raw_last_message[:240]
+    )
+    error_str = "\n".join(error_parts) if error_parts else None
+
+    telemetry.finish_call(
+        call_id,
+        ok=ok,
+        status=str(final_status or ("completed" if ok else "failed")),
+        session_id=resolved_session_id,
+        duration_sec=duration_sec,
+        usage=parsed["usage"],
+        changed_files=workspace_audit.get("changed_files") or [],
+        conclusion=final_conclusion,
+        error=error_str,
+        run_dir=str(run_dir),
+    )
+
     envelope: dict[str, Any] = {
         "ok": ok,
+        "call_id": call_id,
         "mode": mode,
         "exit_code": exit_code,
         "session_alias": alias,
         "session_id": resolved_session_id,
         "ephemeral": effective_ephemeral,
         "resumable": not effective_ephemeral,
+        "auth_guard": "api_key_allowed" if effective_allow_api_key else "subscription_only",
         "turn": turn_num,
         "timestamp": now_iso(),
         "duration_sec": duration_sec,
@@ -665,9 +797,10 @@ def execute_codex_turn(
         "usage": parsed["usage"],
         "event_count": parsed["event_count"],
         "pruned_generated_images": pruned_images,
+        "workspace_audit": workspace_audit,
         "report": report_obj,
         "raw_last_message": raw_last_message if report_obj is None else None,
-        "error": "\n".join(error_parts) if error_parts else None,
+        "error": error_str,
         "run_dir": str(run_dir),
     }
     result_file.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -691,12 +824,8 @@ def execute_codex_turn(
         session_entry["sandbox"] = effective_sandbox
         session_entry["ephemeral"] = effective_ephemeral
         session_entry["resumable"] = not effective_ephemeral
-        session_entry["last_status"] = (
-            report_obj.get("status") if isinstance(report_obj, dict) else ("ok" if ok else "failed")
-        )
-        session_entry["last_conclusion"] = (
-            report_obj.get("core_conclusion") if isinstance(report_obj, dict) else raw_last_message[:200]
-        )
+        session_entry["last_status"] = final_status
+        session_entry["last_conclusion"] = final_conclusion
         session_entry["turns"].append(
             {
                 "turn": turn_num,
@@ -801,6 +930,44 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_models(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    catalog = read_codex_models_catalog(codex_bin=args.codex_bin or defaults["codex_bin"])
+    catalog["bridge_defaults"] = {
+        "model": defaults["model"] or "(codex config default)",
+        "effort": defaults["effort"] or "(codex config default)",
+        "sandbox": defaults["sandbox"],
+    }
+    catalog["ok"] = True
+    print(json.dumps(catalog, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    allow_api = bool(args.allow_api_key) if args.allow_api_key is not None else bool(defaults["allow_api_key"])
+    res = query_codex_quota(
+        codex_bin=args.codex_bin or defaults["codex_bin"],
+        allow_api_key=allow_api,
+        timeout_sec=float(args.timeout or 15.0),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_telemetry(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    store = BridgeTelemetryStore(resolve_telemetry_dir(state_dir))
+    if args.clear:
+        print(json.dumps(store.clear_history(), ensure_ascii=False, indent=2))
+        return 0
+    snap = store.read_snapshot(limit=args.limit)
+    snap["ok"] = True
+    print(json.dumps(snap, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     """Inspect or clean `$CODEX_HOME` caches (`generated_images` and optionally `sessions`) for bridge-tracked sessions."""
     defaults = resolve_defaults()
@@ -876,6 +1043,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     eff_effort = args.effort if args.effort is not None else defaults["effort"]
     eff_sandbox = args.sandbox if args.sandbox is not None else defaults["sandbox"]
     eff_approval = args.approval if args.approval is not None else defaults["approval"]
+    eff_allow_api = bool(defaults["allow_api_key"])
 
     report: dict[str, Any] = {
         "ok": True,
@@ -883,6 +1051,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "codex_home": str(get_codex_home()),
         "user_config_file": str(Path.home() / USER_CONFIG_FILENAME),
         "user_config_exists": (Path.home() / USER_CONFIG_FILENAME).exists(),
+        "telemetry_dir": str(resolve_telemetry_dir(defaults["state_dir"])),
+        "auth_guard": "api_key_allowed" if eff_allow_api else "subscription_only",
         "effective_defaults": {
             "model": eff_model or "(codex config default)",
             "effort": eff_effort or "(codex config default)",
@@ -905,8 +1075,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1
 
+    env = build_codex_env(allow_api_key=eff_allow_api)
+
     def run_check(cmd: list[str]) -> dict[str, Any]:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         return {"exit_code": p.returncode, "stdout": p.stdout.strip(), "stderr": p.stderr.strip()}
 
     ver = run_check([codex_bin, "--version"])
@@ -994,6 +1166,12 @@ def add_common_exec_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Forward host PATH (only PATH, no secret env vars) into Codex sandbox (default: enabled; disable via --no-inherit-path or CODEX_BRIDGE_NO_INHERIT_PATH=1)",
     )
+    parser.add_argument(
+        "--allow-api-key",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow OPENAI_API_KEY / CODEX_API_KEY passthrough (default: stripped to enforce ChatGPT subscription billing; env: CODEX_BRIDGE_ALLOW_API_KEY)",
+    )
     parser.add_argument("--timeout", type=int, default=0, help="Optional timeout in seconds (0 = no timeout)")
     parser.add_argument("-c", "--config", action="append", default=[], help="Extra Codex -c key=value overrides")
     parser.add_argument("--codex-bin", default=None, help="Explicit path to codex executable (env: CODEX_BRIDGE_CODEX_BIN)")
@@ -1037,6 +1215,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--session", default=None, help="Session alias (default: most recent)")
     p_show.add_argument("--turn", type=int, default=None, help="Specific 1-based turn index to inspect")
     p_show.set_defaults(func=cmd_show)
+
+    p_models = sub.add_parser("models", help="List locally available Codex models and reasoning levels")
+    p_models.add_argument("--codex-bin", default=None)
+    p_models.set_defaults(func=cmd_models)
+
+    p_quota = sub.add_parser("quota", help="Read official ChatGPT subscription rate-limit windows via Codex")
+    p_quota.add_argument("--codex-bin", default=None)
+    p_quota.add_argument("--allow-api-key", action=argparse.BooleanOptionalAction, default=None)
+    p_quota.add_argument("--timeout", type=float, default=15.0)
+    p_quota.set_defaults(func=cmd_quota)
+
+    p_tel = sub.add_parser("telemetry", help="Show or clear local bridge telemetry history")
+    p_tel.add_argument("--state-dir", default=None)
+    p_tel.add_argument("--limit", type=int, default=50)
+    p_tel.add_argument("--clear", action="store_true", help="Clear stored telemetry history")
+    p_tel.set_defaults(func=cmd_telemetry)
 
     p_clean = sub.add_parser("cleanup", help="Inspect or clean $CODEX_HOME caches for bridge-tracked sessions")
     p_clean.add_argument("--workdir", default=".", help="Workspace directory")

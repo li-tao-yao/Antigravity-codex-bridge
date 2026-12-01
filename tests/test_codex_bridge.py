@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_report.
 PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
+import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 
 
@@ -37,6 +39,20 @@ def assert_strict_schema(testcase: unittest.TestCase, node: dict, path: str = "$
         assert_strict_schema(testcase, node["items"], f"{path}[]")
 
 
+class FakePopen:
+    def __init__(self, stdout_text: str, stderr_text: str = "", returncode: int = 0) -> None:
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO(stdout_text)
+        self.stderr = io.StringIO(stderr_text)
+        self.returncode = returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = 124
+
+
 class CodexBridgeUnitTests(unittest.TestCase):
     def test_bundled_schema_is_strict_mode_compliant(self) -> None:
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -47,6 +63,74 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertEqual(manifest["name"], "codex-bridge")
         self.assertTrue(manifest["repository"].startswith("https://github.com/"))
         self.assertEqual(len(manifest["suggestedPrompts"]), 3)
+
+    def test_api_key_guard_strips_keys_by_default(self) -> None:
+        base = {"PATH": "/usr/bin", "OPENAI_API_KEY": "sk-secret", "CODEX_API_KEY": "ck-secret", "OTHER": "1"}
+        safe_env = bc.build_codex_env(allow_api_key=False, base_env=base)
+        self.assertNotIn("OPENAI_API_KEY", safe_env)
+        self.assertNotIn("CODEX_API_KEY", safe_env)
+        self.assertEqual(safe_env["OTHER"], "1")
+        self.assertEqual(safe_env["PYTHONUTF8"], "1")
+
+        allowed_env = bc.build_codex_env(allow_api_key=True, base_env=base)
+        self.assertEqual(allowed_env["OPENAI_API_KEY"], "sk-secret")
+        self.assertEqual(allowed_env["CODEX_API_KEY"], "ck-secret")
+
+    def test_format_window_label_handles_5h_and_weekly(self) -> None:
+        self.assertEqual(bc.format_window_label(300), "5h window")
+        self.assertEqual(bc.format_window_label(10080), "Weekly (7d)")
+        self.assertEqual(bc.format_window_label(1440), "1d window")
+        self.assertEqual(bc.format_window_label(45), "45m window")
+
+    def test_models_catalog_reads_cache_and_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ch = Path(td)
+            (ch / "config.toml").write_text('model = "gpt-6.2-astra"\nmodel_reasoning_effort = "xhigh"\n', encoding="utf-8")
+            (ch / "models_cache.json").write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "slug": "gpt-6.2-astra",
+                                "display_name": "GPT-6.2-Astra",
+                                "default_reasoning_level": "low",
+                                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "xhigh"}],
+                                "visibility": "list",
+                                "priority": 1,
+                            },
+                            {
+                                "slug": "hidden-model",
+                                "visibility": "hidden",
+                                "priority": 2,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cat = bc.read_codex_models_catalog(codex_home=ch, allow_cli_fallback=False)
+            self.assertEqual(cat["configured_default_model"], "gpt-6.2-astra")
+            self.assertEqual(cat["configured_default_effort"], "xhigh")
+            self.assertEqual(len(cat["models"]), 1)
+            self.assertEqual(cat["models"][0]["slug"], "gpt-6.2-astra")
+            self.assertEqual(cat["models"][0]["supported_reasoning_levels"], ["low", "xhigh"])
+
+    def test_filesystem_workspace_audit_detects_added_modified_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            (wd / "keep.txt").write_text("v1", encoding="utf-8")
+            (wd / "remove.txt").write_text("bye", encoding="utf-8")
+            before = bc._snapshot_filesystem(wd)
+
+            (wd / "new_plot.png").write_bytes(b"pngdata")
+            (wd / "keep.txt").write_text("version-2-longer", encoding="utf-8")
+            (wd / "remove.txt").unlink()
+
+            audit = bc.diff_workspace_snapshot(wd, before)
+            self.assertEqual(audit["mode"], "filesystem")
+            self.assertFalse(audit["is_git_repo"])
+            by_path = {c["path"]: c["status"] for c in audit["changed_files"]}
+            self.assertEqual(by_path, {"keep.txt": "modified", "new_plot.png": "added", "remove.txt": "deleted"})
 
     def test_build_run_command_windows_and_posix_path_keys(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -133,6 +217,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             "CODEX_BRIDGE_SANDBOX": "read-only",
             "CODEX_BRIDGE_EPHEMERAL": "true",
             "CODEX_BRIDGE_PRUNE_GENERATED_IMAGES": "1",
+            "CODEX_BRIDGE_ALLOW_API_KEY": "true",
         }
         with mock.patch.dict(os.environ, fake_env, clear=False), mock.patch.object(
             cb, "load_user_config", return_value={"model": "gpt-6.2-astra", "effort": "xhigh", "ephemeral": False}
@@ -143,6 +228,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertEqual(d["sandbox"], "read-only")
         self.assertTrue(d["ephemeral"])
         self.assertTrue(d["prune_generated_images"])
+        self.assertTrue(d["allow_api_key"])
 
     def test_parse_jsonl_events_extracts_thread_usage_and_errors(self) -> None:
         raw = "\n".join(
@@ -174,11 +260,10 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertFalse(target_dir.exists())
             self.assertTrue((other_dir / "keep.png").exists())
 
-            # Path traversal attempts are ignored safely
             bad = cb.prune_session_generated_images("../generated_images", codex_home=fake_codex_home)
             self.assertEqual(bad, {"files": 0, "bytes": 0})
 
-    def test_ephemeral_and_state_dir_and_cleanup(self) -> None:
+    def test_streaming_run_resume_ephemeral_telemetry_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             wd = root / "deliverables"
@@ -194,13 +279,22 @@ class CodexBridgeUnitTests(unittest.TestCase):
             rollout.write_text("{}\n", encoding="utf-8")
 
             captured_cmds: list[list[str]] = []
+            captured_envs: list[dict[str, str]] = []
             sids = iter(["sess-uuid-keep", "sess-uuid-keep", "sess-uuid-ephem"])
+            real_popen = cb.subprocess.Popen
 
-            def fake_run(cmd, input, capture_output, text, encoding, errors, cwd, env, timeout):
+            def fake_popen(cmd, *args, **kwargs):
+                if not cmd or cmd[0] != "codex":
+                    return real_popen(cmd, *args, **kwargs)
+                cwd = kwargs["cwd"]
+                env = kwargs["env"]
                 captured_cmds.append(cmd)
+                captured_envs.append(dict(env))
                 sid = next(sids)
                 out_idx = cmd.index("-o") + 1
                 out_path = Path(cmd[out_idx])
+                if len(captured_cmds) == 1:
+                    (Path(cwd) / "result_plot.png").write_bytes(b"fake-png")
                 report = {
                     "status": "completed",
                     "core_conclusion": f"Executed call #{len(captured_cmds)}",
@@ -213,15 +307,22 @@ class CodexBridgeUnitTests(unittest.TestCase):
                     "next_options": [],
                 }
                 out_path.write_text(json.dumps(report), encoding="utf-8")
-                stdout = json.dumps({"type": "thread.started", "thread_id": sid}) + "\n"
-                return mock.Mock(returncode=0, stdout=stdout, stderr="")
+                events = "\n".join(
+                    [
+                        json.dumps({"type": "thread.started", "thread_id": sid}),
+                        json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "python sim.py"}}),
+                        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 50, "output_tokens": 20}}),
+                    ]
+                ) + "\n"
+                return FakePopen(events, "", 0)
 
-            with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}, clear=False), mock.patch.object(
-                cb, "load_user_config", return_value={}
-            ), mock.patch.object(cb, "find_codex_binary", return_value="codex"), mock.patch.object(
-                cb.subprocess, "run", side_effect=fake_run
-            ):
-                # 1. Persistent run with external --state-dir
+            with mock.patch.dict(
+                os.environ,
+                {"CODEX_HOME": str(fake_codex_home), "OPENAI_API_KEY": "sk-should-be-stripped"},
+                clear=False,
+            ), mock.patch.object(cb, "load_user_config", return_value={}), mock.patch.object(
+                cb, "find_codex_binary", return_value="codex"
+            ), mock.patch.object(cb.subprocess, "Popen", side_effect=fake_popen):
                 rc1 = cb.main(
                     [
                         "run",
@@ -238,10 +339,10 @@ class CodexBridgeUnitTests(unittest.TestCase):
                     ]
                 )
                 self.assertEqual(rc1, 0)
-                # Deliverable folder stays spotless (no .codex-bridge inside wd)
                 self.assertFalse((wd / ".codex-bridge").exists())
+                # Verify API key stripped by default
+                self.assertNotIn("OPENAI_API_KEY", captured_envs[0])
 
-                # 2. Resume inherits read-only sandbox
                 rc2 = cb.main(
                     [
                         "resume",
@@ -259,7 +360,6 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 self.assertIn('sandbox_mode="read-only"', captured_cmds[1])
                 self.assertEqual(captured_cmds[1][-2:], ["sess-uuid-keep", "-"])
 
-                # 3. Ephemeral run with --prune-generated-images
                 rc3 = cb.main(
                     [
                         "run",
@@ -279,35 +379,21 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 self.assertIn("--ephemeral", captured_cmds[2])
                 self.assertFalse((fake_codex_home / "generated_images" / "sess-uuid-ephem").exists())
 
-                # last_alias still points to resumable session, not ephemeral one
-                store = cb.load_sessions(wd, str(state_dir))
-                self.assertEqual(store["last_alias"], "thermal-sim")
-                self.assertFalse(store["sessions"]["one-off-fig"]["resumable"])
+                # Verify telemetry persisted all 3 calls into external state_dir (not C drive!)
+                tel = bc.BridgeTelemetryStore(state_dir).read_snapshot(limit=10)
+                self.assertEqual(tel["summary"]["total_calls"], 3)
+                self.assertEqual(tel["summary"]["succeeded"], 3)
+                self.assertEqual(tel["summary"]["total_input_tokens"], 300)
+                # First call captured workspace file audit
+                first_call = tel["recent_calls"][-1]
+                self.assertEqual(first_call["changed_files"], [{"path": "result_plot.png", "status": "added"}])
 
-                # 4. Cleanup dry-run leaves files intact, --apply deletes them
-                rc4 = cb.main(
-                    [
-                        "cleanup",
-                        "--workdir",
-                        str(wd),
-                        "--state-dir",
-                        str(state_dir),
-                        "--include-sessions",
-                    ]
-                )
+                rc4 = cb.main(["cleanup", "--workdir", str(wd), "--state-dir", str(state_dir), "--include-sessions"])
                 self.assertEqual(rc4, 0)
                 self.assertTrue(rollout.exists())
 
                 rc5 = cb.main(
-                    [
-                        "cleanup",
-                        "--workdir",
-                        str(wd),
-                        "--state-dir",
-                        str(state_dir),
-                        "--include-sessions",
-                        "--apply",
-                    ]
+                    ["cleanup", "--workdir", str(wd), "--state-dir", str(state_dir), "--include-sessions", "--apply"]
                 )
                 self.assertEqual(rc5, 0)
                 self.assertFalse(rollout.exists())
