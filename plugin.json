@@ -1,8 +1,8 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "description": "Orchestrate local Codex CLI (GPT) from Antigravity (Gemini) with strict JSON outputs, multi-turn resume/fork, cross-platform support, and disk-cache controls.",
-  "version": "1.0.0",
+  "description": "Orchestrate local Codex CLI (GPT) from Antigravity (Gemini) with strict JSON outputs, multi-turn resume/fork, subscription quota & live status dashboards, and disk-cache controls.",
+  "version": "2.0.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "li-tao-yao",

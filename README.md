@@ -8,12 +8,14 @@ An **Antigravity Plugin & Skill** that lets **Antigravity (Gemini)** act as your
 
 ## Why This Workflow Exists
 
-- **Best of both subscriptions, zero extra API keys**: Reuses your Gemini subscription (inside Antigravity) and your ChatGPT Plus/Pro subscription (via local `codex` CLI login).
-- **Eliminates robotic / defensive GPT output**: Every call combines an execution-contract prompt header with `codex exec --output-schema` strict JSON enforcement, forcing Codex to return factual metrics, artifacts, and verification status. Antigravity independently inspects deliverables and translates them into concise human language.
-- **Built for modern Codex CLI (`0.172.0+`)**: Older tutorials instruct configuring `codex mcp-server`, which has been removed in newer Codex CLI versions. This bridge uses the stable, non-interactive `codex exec` / `resume` / `fork` interface with `--json` and `-o`.
-- **Friendly to long-running scientific jobs**: Runs via Antigravity's backgroundable terminal execution (no synchronous MCP timeouts) and supports parallel execution via cross-platform lockfile synchronization.
+- **Best of both subscriptions, zero extra API keys**: Reuses your Gemini subscription (inside Antigravity) and your ChatGPT Plus/Pro subscription (via local `codex` CLI login). Strips `OPENAI_API_KEY` / `CODEX_API_KEY` from Codex subprocesses by default to prevent accidental pay-as-you-go billing.
+- **Eliminates robotic / defensive GPT output**: Every call combines an execution-contract prompt header with `codex exec --output-schema` strict JSON enforcement, forcing Codex to return factual metrics, artifacts, and verification status. Antigravity independently inspects deliverables (backed by objective Git / filesystem change audits) and translates them into concise human language.
+- **Built-in Clean MCP Apps Monitor (`v2.0`)**: Ships a zero-dependency Python stdio MCP server bundled directly in the plugin (`mcp_config.json`) exposing a minimalist right-pane **Codex Status** live progress bar (`aux_pane`) and a left-sidebar **Codex Monitor** global dashboard (`global`) showing official ChatGPT subscription rate-limit windows, token usage, call history, and Codex disk-cache footprint.
+- **Built for modern Codex CLI (`0.172.0+`)**: Uses the stable `codex exec` / `resume` / `fork` execution path for tasks (supporting `--image`, `--ephemeral`, `fork`, and long-running background wakeups without MCP timeouts) and short-lived `codex app-server --stdio` RPC only for official quota queries (`account/rateLimits/read`).
 - **Disk-cache hygiene (`--ephemeral`, `--prune-generated-images`, `--state-dir`, `cleanup`)**: Stops large session rollouts and intermediate image renders from silently filling up your system drive (`~/.codex/`).
-- **Cross-platform, zero third-party dependencies**: Pure Python 3.10+ standard library supporting Windows, macOS, and Linux.
+- **Cross-platform, zero third-party runtime dependencies**: Pure Python 3.10+ standard library supporting Windows, macOS, and Linux (including Windows Store / macOS Desktop Codex auto-discovery).
+
+> *Credit*: Official quota RPC (`account/rateLimits/read`), API-key guard, and Antigravity MCP Apps monitoring ideas were inspired by [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT).
 
 ---
 

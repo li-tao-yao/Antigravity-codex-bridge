@@ -50,6 +50,15 @@ def install_plugin(target_dir: Path, force: bool) -> None:
     assets_src = REPO_ROOT / "assets"
     if assets_src.exists():
         shutil.copytree(assets_src, target_dir / "assets", ignore=IGNORE_PATTERNS)
+    mcp_cfg = REPO_ROOT / "mcp_config.json"
+    if mcp_cfg.exists():
+        shutil.copy2(mcp_cfg, target_dir / "mcp_config.json")
+    mcp_srv = REPO_ROOT / "mcp_server"
+    if mcp_srv.exists():
+        shutil.copytree(mcp_srv, target_dir / "mcp_server", ignore=IGNORE_PATTERNS)
+    ui_dist = REPO_ROOT / "ui" / "dist"
+    if ui_dist.exists():
+        shutil.copytree(ui_dist, target_dir / "ui" / "dist", ignore=IGNORE_PATTERNS)
     print(f"Installed codex-bridge Antigravity plugin to: {target_dir}")
 
 

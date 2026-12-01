@@ -8,12 +8,14 @@
 
 ## 核心特性
 
-- **复用现有双订阅，无需额外 API Key**：直接复用 Gemini 订阅（Antigravity）与 ChatGPT Plus/Pro 订阅（本机 `codex` CLI 登录态）。
-- **根治“不说人话 + 防御性输出”**：输入端自动注入工程执行契约，输出端通过 `codex exec --output-schema` 强制 Codex 返回严格结构化 JSON（结论、关键数值、产物路径、实测验证、实质阻塞），再由 Antigravity 核查真实产物后用简洁人话汇报。
-- **适配新版 Codex CLI（实测 `0.172.0`）**：旧教程常用的 `codex mcp-server` 在新版 CLI 中已移除；本工具完全基于稳定的 `codex exec` / `resume` / `fork` 非交互接口。
-- **适配长耗时与并行任务**：借助终端后台执行避免同步 MCP 超时，并内置跨平台 `sessions.lock` 并发写锁，支持多路 Codex 同时跑对比实验。
-- **完善的系统盘（C 盘）缓存治理**：内置 `--ephemeral`、`--prune-generated-images`、`--state-dir` 与 `cleanup` 子命令，避免大体积会话日志和中间生图缓存不断侵占 `~/.codex/`。
-- **零第三方依赖、跨平台兼容**：纯 Python 3.10+ 标准库，原生支持 Windows、macOS 与 Linux。
+- **复用现有双订阅，默认防误扣 API 费**：直接复用 Gemini 订阅（Antigravity）与 ChatGPT Plus/Pro 订阅（本机 `codex` CLI）；子进程默认剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，避免误走按量计费（如需开启传 `--allow-api-key` 或 `CODEX_BRIDGE_ALLOW_API_KEY=1`）。
+- **根治“不说人话 + 防御性输出”**：输入端注入工程执行契约，输出端通过 `--output-schema` 强制 Codex 返回结构化 JSON，并结合执行前后客观文件改动审计（Git 仓库用 SHA-1 + `diff --stat`，非 Git 科研目录自动走文件系统快照），由 Antigravity 核查后用人话汇报。
+- **内置清爽版 MCP Apps 实时监控与官方配额看板（`v2.0`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时进度栏（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`），实时展示运行步骤、官方订阅额度剩余百分比与重置倒计时、Token 统计与 `$CODEX_HOME` 磁盘缓存占用。
+- **稳健双通道架构（适配 `codex-cli 0.172.0+`）**：核心任务走稳定的 `codex exec` / `resume` / `fork`（完整保留 `--image` 传图、长任务后台自动唤醒、并发安全与零 C 盘缓存），仅在查询官方订阅额度时按需短连 `codex app-server --stdio` 的 `account/rateLimits/read`。
+- **完善的系统盘（C 盘）缓存治理**：内置 `--ephemeral`、`--prune-generated-images`、`--state-dir` 与 `cleanup` 子命令。
+- **零第三方运行时依赖、跨平台兼容**：纯 Python 3.10+ 标准库，原生支持 Windows（含商店版/独立 CLI）、macOS（含 `Codex.app`）与 Linux。
+
+> *致谢*：官方订阅配额接口（`account/rateLimits/read`）、API Key 防误扣机制与 Antigravity MCP Apps 看板架构思路受 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)（MIT）启发。
 
 ---
 
