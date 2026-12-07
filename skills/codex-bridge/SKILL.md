@@ -24,7 +24,7 @@ Every execution parameter resolves in strict priority order:
 1. **CLI flags** (`--model`, `--effort`, `--sandbox`, `--ephemeral`, `--prune-generated-images`, `--state-dir`, ...)
 2. **Environment variables**:
    - `CODEX_BRIDGE_MODEL` (if unset, delegates to the user's `~/.codex/config.toml` default)
-   - `CODEX_BRIDGE_EFFORT` (`low` | `medium` | `high` | `xhigh` | `max` | `ultra`; unset -> Codex default)
+   - `CODEX_BRIDGE_EFFORT` (`low` | `medium` | `high` | `xhigh` | `max` | `ultra` | `persistent`; unset -> Codex default)
    - `CODEX_BRIDGE_SANDBOX` (`read-only` | `workspace-write` | `danger-full-access`; default `workspace-write`)
    - `CODEX_BRIDGE_APPROVAL` (default `never`)
    - `CODEX_BRIDGE_EPHEMERAL` (`1`/`true` -> pass `--ephemeral`, skip writing rollout JSONL to `$CODEX_HOME/sessions/`)

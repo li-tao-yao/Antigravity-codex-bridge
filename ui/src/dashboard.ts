@@ -36,6 +36,7 @@ const TEXT = {
     cacheHit: "输入缓存命中",
     codexCache: "C 盘 Codex 缓存",
     sessionsLbl: "会话",
+    sqliteLbl: "数据库",
     imagesLbl: "生图",
     activeTitle: "当前运行中",
     historyTitle: "最近调用记录",
@@ -67,6 +68,7 @@ const TEXT = {
     cacheHit: "Input Cache Hit",
     codexCache: "Codex Disk Cache",
     sessionsLbl: "sessions",
+    sqliteLbl: "sqlite",
     imagesLbl: "images",
     activeTitle: "Active Tasks",
     historyTitle: "Recent Runs",
@@ -184,7 +186,7 @@ function render(): void {
         <div class="stat-box">
           <div class="stat-lbl">${t.codexCache}</div>
           <div class="stat-val">${fmtBytes(cf?.total_bytes)}</div>
-          <div class="stat-sub">${t.sessionsLbl}: ${fmtBytes(cf?.sessions.bytes)} · ${t.imagesLbl}: ${fmtBytes(cf?.generated_images.bytes)}</div>
+          <div class="stat-sub">${t.sessionsLbl}: ${fmtBytes(cf?.sessions.bytes)} · ${t.sqliteLbl}: ${fmtBytes(cf?.sqlite?.bytes)} · ${t.imagesLbl}: ${fmtBytes(cf?.generated_images.bytes)}</div>
         </div>
       </div>
 

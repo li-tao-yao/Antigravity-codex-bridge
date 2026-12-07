@@ -184,6 +184,23 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertNotIn("--ephemeral", cmd_posix)
             self.assertIn('shell_environment_policy.set.PATH="/opt/homebrew/bin:/usr/bin"', cmd_posix)
 
+            cmd_persistent = cb.build_codex_command(
+                codex_bin="codex",
+                mode="run",
+                workdir=wd,
+                model="gpt-6.2-astra",
+                effort="persistent",
+                sandbox="workspace-write",
+                approval="never",
+                output_file=out_file,
+                schema_file=SCHEMA_PATH,
+                images=[],
+                add_dirs=[],
+                worktree=False,
+                skip_git_repo_check=True,
+            )
+            self.assertIn('model_reasoning_effort="persistent"', cmd_persistent)
+
     def test_build_resume_command_places_session_before_stdin_dash(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             wd = Path(td)

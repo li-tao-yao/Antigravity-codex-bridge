@@ -67,6 +67,7 @@ export interface Snapshot {
   };
   cache_footprint?: {
     sessions: { files: number; bytes: number };
+    sqlite?: { files: number; bytes: number };
     generated_images: { files: number; bytes: number };
     total_bytes: number;
   };
@@ -103,6 +104,7 @@ export function esc(text: unknown): string {
 
 export function fmtBytes(bytes: number | undefined): string {
   const b = Number(bytes || 0);
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
   if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
   return `${b} B`;

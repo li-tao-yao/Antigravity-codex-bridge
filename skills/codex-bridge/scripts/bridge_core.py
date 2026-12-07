@@ -121,6 +121,8 @@ def find_codex_binary(explicit: str | None = None, *, codex_home: Path | None = 
 
         glob_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe")
         candidates.extend(sorted(glob_hits, key=_parse_appx_version, reverse=True))
+        runtime_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime*\**\codex.exe", recursive=True)
+        candidates.extend(sorted(runtime_hits, reverse=True))
         candidates.append(str(c_home / ".sandbox-bin" / "codex.exe"))
     elif sys.platform == "darwin":
         candidates.extend(

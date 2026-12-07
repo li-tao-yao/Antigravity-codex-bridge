@@ -83,14 +83,25 @@ class McpServerUnitTests(unittest.TestCase):
                 "windows": [{"label": "Weekly (7d)", "used_percent": 40, "remaining_percent": 60, "window_minutes": 10080}],
                 "reset_credits_available": 3,
             }
+            codex_home = root / "codex_home"
+            (codex_home / "sessions").mkdir(parents=True)
+            (codex_home / "sessions" / "s1.jsonl").write_bytes(b"1234")
+            (codex_home / "thread_history_1.sqlite").write_bytes(b"abcdefghij")
+            (codex_home / "logs_2.sqlite-wal").write_bytes(b"12345")
+
             mcp = srv.StdioMcpServer()
             with mock.patch.object(bc, "resolve_telemetry_dir", return_value=root / "state"), mock.patch.object(
-                bc, "get_codex_home", return_value=root / "codex_home"
+                bc, "get_codex_home", return_value=codex_home
             ), mock.patch.object(bc, "query_codex_quota", return_value=fake_quota):
                 snap = mcp.handle_request(
                     {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "codex_bridge_app_snapshot", "arguments": {}}}
                 )
-                self.assertEqual(snap["result"]["structuredContent"]["summary"]["total_calls"], 1)
+                sc = snap["result"]["structuredContent"]
+                self.assertEqual(sc["summary"]["total_calls"], 1)
+                self.assertEqual(sc["cache_footprint"]["sessions"]["bytes"], 4)
+                self.assertEqual(sc["cache_footprint"]["sqlite"]["files"], 2)
+                self.assertEqual(sc["cache_footprint"]["sqlite"]["bytes"], 15)
+                self.assertEqual(sc["cache_footprint"]["total_bytes"], 19)
 
                 q = mcp.handle_request(
                     {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "codex_bridge_quota", "arguments": {"force": True}}}

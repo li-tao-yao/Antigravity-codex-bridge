@@ -57,7 +57,7 @@ if hasattr(sys.stderr, "reconfigure"):
 DEFAULT_SANDBOX = "workspace-write"
 DEFAULT_APPROVAL = "never"
 
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 STATE_DIR_NAME = ".codex-bridge"
 
@@ -1019,6 +1019,17 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 target.unlink(missing_ok=True)
                 deleted += 1
 
+    sqlite_files = 0
+    sqlite_bytes = 0
+    if codex_home.is_dir():
+        for p in codex_home.iterdir():
+            if p.is_file() and p.name.lower().endswith((".sqlite", ".sqlite-wal", ".sqlite-shm")):
+                sqlite_files += 1
+                try:
+                    sqlite_bytes += p.stat().st_size
+                except OSError:
+                    pass
+
     print(
         json.dumps(
             {
@@ -1028,6 +1039,11 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 "matched_count": len(candidates),
                 "deleted_count": deleted,
                 "total_bytes": total_bytes,
+                "sqlite_storage": {
+                    "files": sqlite_files,
+                    "bytes": sqlite_bytes,
+                    "note": "Managed by Codex runtime (read-only audit; not auto-deleted by cleanup).",
+                },
                 "items": candidates,
             },
             ensure_ascii=False,

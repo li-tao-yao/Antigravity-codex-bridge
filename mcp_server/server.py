@@ -171,6 +171,26 @@ class BridgeMonitorService:
             pass
         return {"files": files, "bytes": total}
 
+    def _sqlite_size(self, codex_home: Path) -> dict[str, int]:
+        if not codex_home.is_dir():
+            return {"files": 0, "bytes": 0}
+        files = 0
+        total = 0
+        try:
+            for p in codex_home.iterdir():
+                if not p.is_file():
+                    continue
+                name = p.name.lower()
+                if name.endswith((".sqlite", ".sqlite-wal", ".sqlite-shm")):
+                    files += 1
+                    try:
+                        total += p.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return {"files": files, "bytes": total}
+
     def get_snapshot(self, limit: int = 40) -> dict[str, Any]:
         defaults = cb.resolve_defaults()
         tel_dir = bc.resolve_telemetry_dir(defaults.get("state_dir"))
@@ -178,6 +198,7 @@ class BridgeMonitorService:
         codex_home = bc.get_codex_home()
         sessions_stat = self._dir_size(codex_home / "sessions")
         images_stat = self._dir_size(codex_home / "generated_images")
+        sqlite_stat = self._sqlite_size(codex_home)
         snap["config"] = {
             "model": defaults.get("model") or "(codex default)",
             "effort": defaults.get("effort") or "(codex default)",
@@ -190,8 +211,9 @@ class BridgeMonitorService:
         }
         snap["cache_footprint"] = {
             "sessions": sessions_stat,
+            "sqlite": sqlite_stat,
             "generated_images": images_stat,
-            "total_bytes": sessions_stat["bytes"] + images_stat["bytes"],
+            "total_bytes": sessions_stat["bytes"] + sqlite_stat["bytes"] + images_stat["bytes"],
         }
         return snap
 
