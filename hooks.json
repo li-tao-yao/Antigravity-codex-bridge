@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./hooks/quality_gate.py",
+            "command": "python ./hooks/quality_gate.py --event pre-tool-use",
             "timeout": 10
           }
         ]
@@ -15,7 +15,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python ./hooks/quality_gate.py",
+        "command": "python ./hooks/quality_gate.py --event stop",
         "timeout": 10
       }
     ]

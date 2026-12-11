@@ -377,7 +377,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "2.4.1"},
+                        "clientInfo": {"name": "codex-bridge", "version": "2.4.2"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }

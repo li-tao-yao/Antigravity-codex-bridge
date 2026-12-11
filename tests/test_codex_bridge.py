@@ -1089,7 +1089,19 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(trunc_res.get("decision"), "continue")
             self.assertIn("draft.md", trunc_res.get("reason", ""))
 
-        # 7. PreToolUse guard denies delegating rebuttal Word letter to Codex `run`, allows `review` & plotting
+        # 7. PreToolUse guard MUST explicitly return {"decision": "allow"} on every pass-through
+        # (Antigravity rejects {} with an empty-reason denial) and deny final persuasive prose delegation
+        allow_plain = qg.handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "python --version"},
+                },
+            }
+        )
+        self.assertEqual(allow_plain, {"decision": "allow"})
+
         deny_res = qg.handle_hook_payload(
             {
                 "hookEventName": "PreToolUse",
@@ -1114,7 +1126,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 },
             }
         )
-        self.assertEqual(allow_review, {})
+        self.assertEqual(allow_review, {"decision": "allow"})
 
         allow_plot = qg.handle_hook_payload(
             {
@@ -1127,7 +1139,22 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 },
             }
         )
-        self.assertEqual(allow_plot, {})
+        self.assertEqual(allow_plot, {"decision": "allow"})
+
+        # Malformed PreToolUse stdin must still fail open with explicit {"decision": "allow"}
+        buf_malformed = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO("{not-valid-json")), mock.patch("sys.stdout", buf_malformed):
+            rc_pre = qg.main(["--event", "pre-tool-use"])
+        self.assertEqual(rc_pre, 0)
+        self.assertEqual(json.loads(buf_malformed.getvalue()), {"decision": "allow"})
+
+        buf_malformed_auto = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO('{"hookEventName":"PreToolUse", broken')), mock.patch(
+            "sys.stdout", buf_malformed_auto
+        ):
+            rc_auto = qg.main([])
+        self.assertEqual(rc_auto, 0)
+        self.assertEqual(json.loads(buf_malformed_auto.getvalue()), {"decision": "allow"})
 
     def test_install_global_plugin_packages_rules_and_hooks(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

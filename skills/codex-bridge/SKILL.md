@@ -8,7 +8,7 @@ description: >-
   resume loops, forking experimental branches, or running two-tier read-only audits.
 ---
 
-# Codex Bridge — Quality-First Gemini × Codex Collaboration (v2.4.1)
+# Codex Bridge — Quality-First Gemini × Codex Collaboration (v2.4.2)
 
 This skill structures collaboration between **Antigravity (Gemini 4 Neon)** and **local Codex CLI (GPT)** with strict role boundaries and mechanical quality-gate enforcement:
 

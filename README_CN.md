@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **双机械门禁强约束的 Gemini 主控闭环（`v2.4.1`）**：插件内置常驻分工规则（`rules/AGENTS.md`）、`codex_bridge.py` 输出自带的 `orchestrator_gate` 强制清单，以及原生 Antigravity **`PreToolUse` + `Stop` 双生命周期钩子**（`hooks.json` → `hooks/quality_gate.py`）。`PreToolUse` 事前阻断把审稿回信等面向人的最终说服性文案直接派给 Codex 写入；`Stop` 事后结合 `transcript_full.jsonl` 与 `telemetry.jsonl` 零截断核查（内置三重防死循环保险），强制校验 Gemini 完成四维实质审核、目标人读文档终轮重写以及跨步回归复验后方可交付。
+- **双机械门禁强约束的 Gemini 主控闭环（`v2.4.2`）**：插件内置常驻分工规则（`rules/AGENTS.md`）、`codex_bridge.py` 输出自带的 `orchestrator_gate` 强制清单，以及原生 Antigravity **`PreToolUse` + `Stop` 双生命周期钩子**（`hooks.json` → `hooks/quality_gate.py`）。`PreToolUse` 事前阻断把审稿回信等面向人的最终说服性文案直接派给 Codex 写入；`Stop` 事后结合 `transcript_full.jsonl` 与 `telemetry.jsonl` 零截断核查（内置三重防死循环保险），强制校验 Gemini 完成四维实质审核、目标人读文档终轮重写以及跨步回归复验后方可交付。
 - **复用现有双订阅，默认防误扣 API 费**：直接复用 Gemini 订阅（Antigravity）与 ChatGPT Plus/Pro 订阅（本机 `codex` CLI）；子进程默认剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，避免误走按量计费（如需开启传 `--allow-api-key` 或 `CODEX_BRIDGE_ALLOW_API_KEY=1`）。
 - **根治“不说人话 + 防御性输出”**：按阶段自动注入执行/修改/只读审查契约，配合 `--output-schema` 强制 Codex 返回结构化 JSON，并结合执行前后客观文件改动审计（Git 仓库用 SHA-1 + `diff --stat`，非 Git 科研目录自动走文件系统快照）。
 - **内置面向用户视角的 MCP Apps 实时面板与额度看板（`v2.3`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时面板（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`）；用独立色块清晰区分模型信息、当前工作目录与完整日期时间（如 `12月11日 16:49`），优先呈现人话任务摘要、实时思路、结论与产出文件（底层命令明细默认折叠可按需展开），并内置假死看门狗（`--idle-timeout`）与 Windows 沙箱 UTF-8 自动透传。

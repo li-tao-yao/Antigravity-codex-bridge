@@ -35,6 +35,7 @@ from typing import Any
 
 GATE_MARKER = "[codex-bridge quality gate]"
 MAX_STOP_BLOCKS_PER_CODEX_CALL = 1
+PRE_TOOL_ALLOW: dict[str, str] = {"decision": "allow"}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
@@ -107,23 +108,17 @@ PROSE_EXEMPT_SIGNALS = (
     "only extract",
     "evidence table",
     "evidence json",
+    "evidence.json",
     "structured evidence",
     "仅提取证据",
+    "仅提取数据",
     "只做技术审计",
     "只读审查",
     "画图",
     "绘图",
     "出图",
-    "图表",
     "流程图",
-    "figure",
-    "plot",
-    "chart",
-    "diagram",
     "matplotlib",
-    "simulation",
-    "仿真",
-    "comsol",
 )
 
 PROSE_DOC_TARGET_RE = re.compile(
@@ -441,17 +436,21 @@ def _command_references_any(cmdline: str, targets: list[str]) -> bool:
 
 
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    """Upstream PreToolUse guard blocking direct delegation of final persuasive prose to Codex."""
+    """Upstream PreToolUse guard blocking direct delegation of final persuasive prose to Codex.
+
+    Antigravity's PreToolUse contract requires an explicit `decision` field (`allow`/`deny`/`ask`/`force_ask`);
+    omitting `decision` (`{}`) causes live Antigravity runtimes to deny the tool call with an empty reason.
+    """
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
-        return {}
+        return dict(PRE_TOOL_ALLOW)
     parsed = _extract_codex_write_subcmd(tool_call)
     if not parsed:
-        return {}
+        return dict(PRE_TOOL_ALLOW)
 
     opts = parsed.get("options") or {}
     if opts.get("--sandbox") == "read-only":
-        return {}
+        return dict(PRE_TOOL_ALLOW)
 
     prompt_text = opts.get("--prompt") or ""
     prompt_file = opts.get("--prompt-file")
@@ -468,16 +467,16 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 prompt_text = ""
 
     if not prompt_text:
-        return {}
+        return dict(PRE_TOOL_ALLOW)
 
     low = prompt_text.lower()
     matched_prose = [sig for sig in FORBIDDEN_PROSE_SIGNALS if sig in low]
     if not matched_prose:
-        return {}
+        return dict(PRE_TOOL_ALLOW)
     if any(ex in low for ex in PROSE_EXEMPT_SIGNALS):
-        return {}
+        return dict(PRE_TOOL_ALLOW)
     if not PROSE_DOC_TARGET_RE.search(prompt_text):
-        return {}
+        return dict(PRE_TOOL_ALLOW)
 
     return {
         "decision": "deny",
@@ -779,15 +778,29 @@ def handle_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    forced_event: str | None = None
+    if "--event" in args:
+        idx = args.index("--event")
+        if idx + 1 < len(args):
+            forced_event = args[idx + 1].strip().lower()
+
+    is_pre_tool = forced_event in ("pre-tool-use", "pretooluse")
     try:
         raw = sys.stdin.read().strip()
+        if not is_pre_tool and raw and ('"PreToolUse"' in raw or '"toolCall"' in raw) and '"terminationReason"' not in raw:
+            is_pre_tool = True
         payload = json.loads(raw) if raw else {}
         if not isinstance(payload, dict):
             payload = {}
+        if forced_event in ("pre-tool-use", "pretooluse") and "hookEventName" not in payload:
+            payload["hookEventName"] = "PreToolUse"
+        elif forced_event == "stop" and "hookEventName" not in payload:
+            payload["hookEventName"] = "Stop"
         out = handle_hook_payload(payload)
     except Exception:
-        out = {}
+        out = dict(PRE_TOOL_ALLOW) if is_pre_tool else {}
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
     sys.stdout.flush()
     return 0

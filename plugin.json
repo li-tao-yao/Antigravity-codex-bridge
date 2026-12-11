@@ -2,7 +2,7 @@
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
   "description": "Quality-first Antigravity (Gemini) x local Codex CLI (GPT) orchestration plugin with always-on role boundaries, PreToolUse + Stop mechanical quality gates, 5-stage review-and-revise loop, read-only two-tier audits, and live status/quota dashboards.",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "logo": "assets/logo.svg",
   "author": {
     "name": "li-tao-yao",

@@ -18,7 +18,7 @@ import {
   normalizePhase,
 } from "./shared";
 
-const app = new App({ name: "Codex Monitor", version: "2.4.1" }, {});
+const app = new App({ name: "Codex Monitor", version: "2.4.2" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let snapshotSyncedAt = Date.now();
