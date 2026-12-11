@@ -8,11 +8,12 @@ An **Antigravity Plugin & Skill** that lets **Antigravity (Gemini)** act as your
 
 ## Why This Workflow Exists
 
+- **Quality-first 5-stage Gemini × Codex loop (`v2.1`)**: Gemini leads planning, design, independent artifact review, directed revisions (`resume`, capped at 2 rounds), and the **Final Polish Pass** with mandatory regression re-check; Codex handles substantial rigorous execution blocks and optional read-only two-tier audits (`codex_bridge.py review`).
 - **Best of both subscriptions, zero extra API keys**: Reuses your Gemini subscription (inside Antigravity) and your ChatGPT Plus/Pro subscription (via local `codex` CLI login). Strips `OPENAI_API_KEY` / `CODEX_API_KEY` from Codex subprocesses by default to prevent accidental pay-as-you-go billing.
-- **Eliminates robotic / defensive GPT output**: Every call combines an execution-contract prompt header with `codex exec --output-schema` strict JSON enforcement, forcing Codex to return factual metrics, artifacts, and verification status. Antigravity independently inspects deliverables (backed by objective Git / filesystem change audits) and translates them into concise human language.
-- **Built-in Clean MCP Apps Monitor (`v2.0`)**: Ships a zero-dependency Python stdio MCP server bundled directly in the plugin (`mcp_config.json`) exposing a minimalist right-pane **Codex Status** live progress bar (`aux_pane`) and a left-sidebar **Codex Monitor** global dashboard (`global`) showing official ChatGPT subscription rate-limit windows, token usage, call history, and Codex disk-cache footprint.
-- **Built for modern Codex CLI (`0.172.0+`)**: Uses the stable `codex exec` / `resume` / `fork` execution path for tasks (supporting `--image`, `--ephemeral`, `fork`, and long-running background wakeups without MCP timeouts) and short-lived `codex app-server --stdio` RPC only for official quota queries (`account/rateLimits/read`).
-- **Disk-cache hygiene (`--ephemeral`, `--prune-generated-images`, `--state-dir`, `cleanup`)**: Stops large session rollouts and intermediate image renders from silently filling up your system drive (`~/.codex/`).
+- **Eliminates robotic / defensive GPT output**: Every call pairs phase-specific contracts (`run` / `resume` / `review`) with strict `--output-schema` JSON enforcement and objective workspace file-change audits (Git SHA-1 + `diff --stat`, or non-Git filesystem snapshots).
+- **Built-in Clean MCP Apps Monitor (`v2.1`)**: Ships a zero-dependency Python stdio MCP server bundled directly in the plugin (`mcp_config.json`) exposing a minimalist right-pane **Codex Status** live progress bar (`aux_pane`) and a left-sidebar **Codex Monitor** global dashboard (`global`) showing workflow phases, official ChatGPT subscription rate-limit windows, token usage, call history, and Codex cache footprint.
+- **Built for modern Codex CLI (`0.172.0+`)**: Uses the stable `codex exec` / `resume` / `fork` execution path for tasks (supporting `--image`, `fork`, and long-running background wakeups without MCP timeouts) and short-lived `codex app-server --stdio` RPC only for official quota queries (`account/rateLimits/read`).
+- **Workspace hygiene with quality-first caching**: Anchors `--workdir` to the active workspace and keeps sessions resumable by default (`ephemeral: false`) in `$CODEX_HOME`, with lossless `--prune-generated-images` and optional `--ephemeral` / `cleanup` on demand.
 - **Cross-platform, zero third-party runtime dependencies**: Pure Python 3.10+ standard library supporting Windows, macOS, and Linux (including Windows Store / macOS Desktop Codex auto-discovery).
 
 > *Credit*: Official quota RPC (`account/rateLimits/read`), API-key guard, and Antigravity MCP Apps monitoring ideas were inspired by [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT).
@@ -22,19 +23,21 @@ An **Antigravity Plugin & Skill** that lets **Antigravity (Gemini)** act as your
 ## Architecture
 
 ```text
-You (natural language goals, messy ideas, quick feedback)
+You (natural language goals, messy ideas, sign-off)
   │
   ▼
-Antigravity / Gemini  [Orchestrator, Prompt Compiler, Verifier, Translator]
-  ├─ 1. Compiles intent into structured engineering specs (--prompt-file)
-  ├─ 2. Dispatches `codex_bridge.py run | resume | fork` (supports parallel runs)
-  ├─ 3. Enforces strict JSON report via `--output-schema` (strips filler/hedging)
-  ├─ 4. Inspects real artifacts/plots & self-repairs minor script errors (<=2 turns)
-  └─ 5. Reports plain-language conclusions, metrics, files, and clear next options
+Antigravity / Gemini  [Lead Orchestrator, Designer, Reviewer, Final Polisher]
+  ├─ 1. Plan & Design: inspect context, design interfaces & acceptance criteria
+  │     (optional read-only `codex_bridge.py review` to challenge complex plans)
+  ├─ 2. Dispatch: send substantial blocks via `codex_bridge.py run` (resumable)
+  ├─ 3. Review & Revise Loop (max 2 rounds): inspect real diff/files/plots;
+  │     bounce Blocking defects back via `resume` (hold Polish items for Step 4)
+  ├─ 4. Final Polish Pass: Gemini refines copy/visuals/readability & re-verifies
+  └─ 5. Deliver: concise plain-language summary, metrics, and clickable paths
   │
   ▼
-Local Codex CLI / GPT  [Background Computation, Simulation, Coding & Image Gen]
-  └─ Runs inside sandbox (`workspace-write` / `read-only` / `--worktree`)
+Local Codex CLI / GPT  [Rigorous Executor & Read-Only Two-Tier Auditor]
+  └─ Runs anchored to active workspace (`workspace-write` / `read-only` / `--worktree`)
 ```
 
 ---
@@ -83,11 +86,14 @@ No personal model or hardware defaults are hardcoded in this repository. By defa
 
 | Variable | Description | Example |
 | :--- | :--- | :--- |
-| `CODEX_BRIDGE_MODEL` | Default Codex model slug | `gpt-6.2-astra` |
-| `CODEX_BRIDGE_EFFORT` | Default reasoning effort (`low`/`medium`/`high`/`xhigh`/`max`/`ultra`) | `xhigh` |
+| `CODEX_BRIDGE_MODEL` | Default Codex executor model slug | `gpt-6.2-astra` |
+| `CODEX_BRIDGE_EFFORT` | Default executor reasoning effort (`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`) | `xhigh` |
+| `CODEX_BRIDGE_REVIEW_MODEL` | Optional dedicated model for `review` audits (falls back to `MODEL`) | `gpt-6.2-sol` |
+| `CODEX_BRIDGE_REVIEW_EFFORT` | Optional reasoning effort for `review` audits (falls back to `EFFORT`) | `high` |
+| `CODEX_BRIDGE_MAX_REVIEW_ROUNDS` | Max revision rounds before warning to escalate (default `2`) | `2` |
 | `CODEX_BRIDGE_SANDBOX` | Default sandbox (`read-only`/`workspace-write`/`danger-full-access`) | `workspace-write` |
 | `CODEX_BRIDGE_APPROVAL` | Approval policy inside sandbox (default `never`) | `never` |
-| `CODEX_BRIDGE_EPHEMERAL` | Set `1`/`true` to skip writing session rollouts to `$CODEX_HOME/sessions/` | `1` |
+| `CODEX_BRIDGE_EPHEMERAL` | Set `1`/`true` only for throwaway one-shots (default `false` to preserve `resume` context) | `0` |
 | `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES` | Set `1`/`true` to auto-delete intermediate raw images in `$CODEX_HOME/generated_images/<id>` after successful turns | `1` |
 | `CODEX_BRIDGE_STATE_DIR` | Store `.codex-bridge` run logs outside clean deliverable folders | `/tmp/codex-bridge-state` |
 | `CODEX_BRIDGE_NO_INHERIT_PATH` | Set `1`/`true` to disable forwarding host `PATH` into Codex sandbox | `0` |
@@ -101,7 +107,11 @@ Create `~/.codex-bridge.json` (outside any git repo) to persist your personal de
 {
   "model": "gpt-6.2-astra",
   "effort": "xhigh",
+  "review_model": "gpt-6.2-sol",
+  "review_effort": "high",
+  "max_review_rounds": 2,
   "sandbox": "workspace-write",
+  "ephemeral": false,
   "prune_generated_images": true
 }
 ```
@@ -140,14 +150,11 @@ python skills/codex-bridge/scripts/codex_bridge.py fork \
   --new-name sim-01-huber \
   --prompt "Re-run using Huber robust loss and compare fitted decay constants."
 
-# 4. One-off task without writing Codex session cache or leaving intermediate images
-python skills/codex-bridge/scripts/codex_bridge.py run \
-  --workdir /path/to/output \
-  --name quick-fig \
-  --ephemeral \
-  --prune-generated-images \
-  --state-dir /tmp/codex-bridge-state \
-  --prompt-file task.md
+# 4. Read-only two-tier technical audit (blocking vs advisory)
+python skills/codex-bridge/scripts/codex_bridge.py review \
+  --workdir /path/to/project \
+  --name plan-audit \
+  --prompt "Audit the proposed API contract and recent git diff for provable blocking defects."
 ```
 
 **Windows (PowerShell 7):**
@@ -174,7 +181,7 @@ python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\project
 | :--- | :--- | :--- |
 | `<workdir>/` | Final scripts, datasets, and figures produced by Codex | Your deliverables |
 | `<workdir>/.codex-bridge/` (or `--state-dir`) | Lightweight text logs (`sessions.json`, `prompt.md`, `events.jsonl`, `result.json`) | Pass `--state-dir` to keep deliverable directories spotless |
-| `$CODEX_HOME/sessions/` (`~/.codex/sessions/`) | Full Codex rollout JSONL (can grow 10–30+ MB when inspecting images) | Pass `--ephemeral` for one-off tasks, or run `cleanup --include-sessions --apply` |
+| `$CODEX_HOME/sessions/` (`~/.codex/sessions/`) | Full Codex session rollouts (required for multi-turn `resume` quality) | Keep enabled by default (`ephemeral: false`); clean old sessions on demand via `cleanup --include-sessions --apply` |
 | `$CODEX_HOME/generated_images/<id>/` | Raw intermediate renders from Codex's native `image_generation` tool | Pass `--prune-generated-images` (or set `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES=1`) |
 
 ---

@@ -53,14 +53,16 @@ class McpServerUnitTests(unittest.TestCase):
             store = bc.BridgeTelemetryStore(root / "state")
             store.start_call(
                 call_id="c1",
-                mode="run",
+                mode="resume",
+                phase="revise",
+                revision_round=1,
                 alias="demo",
                 workdir=str(root),
                 model="gpt-6.2-astra",
                 effort="xhigh",
                 sandbox="workspace-write",
-                ephemeral=True,
-                prompt_preview="run sim",
+                ephemeral=False,
+                prompt_preview="apply review fixes",
             )
             store.finish_call(
                 "c1",
@@ -98,6 +100,10 @@ class McpServerUnitTests(unittest.TestCase):
                 )
                 sc = snap["result"]["structuredContent"]
                 self.assertEqual(sc["summary"]["total_calls"], 1)
+                self.assertEqual(sc["recent_calls"][0]["phase"], "revise")
+                self.assertEqual(sc["recent_calls"][0]["revision_round"], 1)
+                self.assertIn("max_review_rounds", sc["config"])
+                self.assertIn("review_model", sc["config"])
                 self.assertEqual(sc["cache_footprint"]["sessions"]["bytes"], 4)
                 self.assertEqual(sc["cache_footprint"]["sqlite"]["files"], 2)
                 self.assertEqual(sc["cache_footprint"]["sqlite"]["bytes"], 15)

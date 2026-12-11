@@ -16,6 +16,8 @@ export interface FileChange {
 export interface CallRecord {
   call_id: string;
   mode?: string;
+  phase?: string;
+  revision_round?: number | null;
   alias?: string;
   workdir?: string;
   model?: string;
@@ -58,6 +60,9 @@ export interface Snapshot {
   config?: {
     model: string;
     effort: string;
+    review_model?: string;
+    review_effort?: string;
+    max_review_rounds?: number;
     sandbox: string;
     ephemeral: boolean;
     prune_generated_images: boolean;
@@ -159,6 +164,25 @@ export function applyThemeFromContext(app: App): void {
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
   }
+}
+
+export function fmtPhaseLabel(
+  phase: string | undefined,
+  mode: string | undefined,
+  revisionRound: number | null | undefined,
+  lang: Lang
+): string {
+  const key = phase || (mode === "resume" ? "revise" : mode === "fork" ? "explore" : mode === "review" ? "review" : "implement");
+  if (lang === "zh") {
+    if (key === "revise") return revisionRound ? `修改 #${revisionRound}` : "修改";
+    if (key === "review") return "只读审查";
+    if (key === "explore") return "分支";
+    return "执行";
+  }
+  if (key === "revise") return revisionRound ? `Revise #${revisionRound}` : "Revise";
+  if (key === "review") return "Review";
+  if (key === "explore") return "Fork";
+  return "Run";
 }
 
 export function detectInitialLang(app: App): Lang {

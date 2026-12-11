@@ -12,6 +12,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
 SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_report.schema.json"
+REVIEW_SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_review.schema.json"
 PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -57,6 +58,8 @@ class CodexBridgeUnitTests(unittest.TestCase):
     def test_bundled_schema_is_strict_mode_compliant(self) -> None:
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         assert_strict_schema(self, schema)
+        review_schema = json.loads(REVIEW_SCHEMA_PATH.read_text(encoding="utf-8"))
+        assert_strict_schema(self, review_schema)
 
     def test_plugin_manifest_has_expected_fields(self) -> None:
         manifest = json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))
@@ -231,21 +234,166 @@ class CodexBridgeUnitTests(unittest.TestCase):
         fake_env = {
             "CODEX_BRIDGE_MODEL": "gpt-6.2-sol",
             "CODEX_BRIDGE_EFFORT": "high",
+            "CODEX_BRIDGE_REVIEW_MODEL": "gpt-6.2-astra",
+            "CODEX_BRIDGE_REVIEW_EFFORT": "medium",
+            "CODEX_BRIDGE_MAX_REVIEW_ROUNDS": "3",
             "CODEX_BRIDGE_SANDBOX": "read-only",
             "CODEX_BRIDGE_EPHEMERAL": "true",
             "CODEX_BRIDGE_PRUNE_GENERATED_IMAGES": "1",
             "CODEX_BRIDGE_ALLOW_API_KEY": "true",
         }
         with mock.patch.dict(os.environ, fake_env, clear=False), mock.patch.object(
-            cb, "load_user_config", return_value={"model": "gpt-6.2-astra", "effort": "xhigh", "ephemeral": False}
+            cb,
+            "load_user_config",
+            return_value={
+                "model": "gpt-6.2-astra",
+                "effort": "xhigh",
+                "review_model": "gpt-6.2-sol",
+                "max_review_rounds": 2,
+                "ephemeral": False,
+            },
         ):
             d = cb.resolve_defaults()
         self.assertEqual(d["model"], "gpt-6.2-sol")
         self.assertEqual(d["effort"], "high")
+        self.assertEqual(d["review_model"], "gpt-6.2-astra")
+        self.assertEqual(d["review_effort"], "medium")
+        self.assertEqual(d["max_review_rounds"], 3)
         self.assertEqual(d["sandbox"], "read-only")
         self.assertTrue(d["ephemeral"])
         self.assertTrue(d["prune_generated_images"])
         self.assertTrue(d["allow_api_key"])
+
+    def test_wrap_prompt_selects_phase_specific_contracts(self) -> None:
+        self.assertIn("[EXECUTION CONTRACT", cb.wrap_prompt("x", raw_mode=False, phase="implement"))
+        self.assertIn("[REVISION CONTRACT", cb.wrap_prompt("x", raw_mode=False, phase="revise"))
+        self.assertIn("[READ-ONLY AUDIT CONTRACT", cb.wrap_prompt("x", raw_mode=False, phase="review"))
+        self.assertEqual(cb.wrap_prompt("raw text", raw_mode=True, phase="review"), "raw text")
+
+    def test_review_subcommand_and_revision_loop_cap_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wd = root / "workspace"
+            state_dir = root / "state"
+            wd.mkdir()
+
+            captured_cmds: list[list[str]] = []
+            real_popen = cb.subprocess.Popen
+
+            def fake_popen(cmd, *args, **kwargs):
+                if not cmd or cmd[0] != "codex":
+                    return real_popen(cmd, *args, **kwargs)
+                captured_cmds.append(cmd)
+                out_path = Path(cmd[cmd.index("-o") + 1])
+                schema_path = Path(cmd[cmd.index("--output-schema") + 1])
+                if schema_path.name == "codex_review.schema.json":
+                    payload = {
+                        "verdict": "approve",
+                        "summary": "No blocking defects found.",
+                        "blocking_issues": [],
+                        "advisory_notes": [{"location": "app.py:10", "note": "Minor naming polish"}],
+                        "checked_items": ["app.py"],
+                    }
+                    sid = "sess-review-001"
+                else:
+                    payload = {
+                        "status": "completed",
+                        "core_conclusion": f"Turn #{len(captured_cmds)} ok",
+                        "actions_taken": ["edited code"],
+                        "key_metrics": [],
+                        "artifacts": [],
+                        "verification": {"verified": True, "method": "unit", "outcome": "pass"},
+                        "assumptions_and_limits": [],
+                        "blockers": [],
+                        "next_options": [],
+                    }
+                    sid = "sess-impl-001"
+                out_path.write_text(json.dumps(payload), encoding="utf-8")
+                events = "\n".join(
+                    [
+                        json.dumps({"type": "thread.started", "thread_id": sid}),
+                        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}}),
+                    ]
+                ) + "\n"
+                return FakePopen(events, "", 0)
+
+            user_cfg = {
+                "model": "gpt-6.2-astra",
+                "effort": "xhigh",
+                "review_model": "gpt-6.2-sol",
+                "review_effort": "high",
+                "max_review_rounds": 2,
+                "ephemeral": True,
+            }
+
+            with mock.patch.object(cb, "load_user_config", return_value=user_cfg), mock.patch.object(
+                cb, "find_codex_binary", return_value="codex"
+            ), mock.patch.object(cb.subprocess, "Popen", side_effect=fake_popen):
+                # 1. Read-only review uses review_model/effort + read-only sandbox + codex_review.schema.json
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc_rev = cb.main(
+                        ["review", "--workdir", str(wd), "--state-dir", str(state_dir), "--name", "audit-1", "--prompt", "Audit diff"]
+                    )
+                self.assertEqual(rc_rev, 0)
+                rev_env = json.loads(buf.getvalue())
+                self.assertEqual(rev_env["phase"], "review")
+                self.assertEqual(rev_env["sandbox"], "read-only")
+                self.assertEqual(rev_env["model"], "gpt-6.2-sol")
+                self.assertEqual(rev_env["effort"], "high")
+                self.assertEqual(rev_env["report"]["verdict"], "approve")
+                self.assertIn(str(REVIEW_SCHEMA_PATH.resolve()), captured_cmds[0])
+
+                # 2. Resumable run + 3 revision rounds: verify resume NEVER becomes ephemeral by config default
+                #    and triggers review_loop_warning on round 3 (> max_review_rounds=2)
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    rc_run = cb.main(
+                        [
+                            "run",
+                            "--workdir",
+                            str(wd),
+                            "--state-dir",
+                            str(state_dir),
+                            "--name",
+                            "feature-x",
+                            "--no-ephemeral",
+                            "--prompt",
+                            "Implement feature X",
+                        ]
+                    )
+                self.assertEqual(rc_run, 0)
+
+                warnings = []
+                for idx in (1, 2, 3):
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc = cb.main(
+                            [
+                                "resume",
+                                "--workdir",
+                                str(wd),
+                                "--state-dir",
+                                str(state_dir),
+                                "--session",
+                                "feature-x",
+                                "--prompt",
+                                f"Fix blocking issue #{idx}",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    env = json.loads(out_buf.getvalue())
+                    self.assertFalse(env["ephemeral"])
+                    self.assertEqual(env["phase"], "revise")
+                    self.assertEqual(env["revision_round"], idx)
+                    warnings.append(env["review_loop_warning"])
+
+                self.assertIsNone(warnings[0])
+                self.assertIsNone(warnings[1])
+                self.assertIsNotNone(warnings[2])
+                self.assertIn("Revision round 3 exceeds", warnings[2])
+                # Confirm none of the resume commands accidentally passed --ephemeral
+                for cmd in captured_cmds[2:]:
+                    self.assertNotIn("--ephemeral", cmd)
 
     def test_parse_jsonl_events_extracts_thread_usage_and_errors(self) -> None:
         raw = "\n".join(

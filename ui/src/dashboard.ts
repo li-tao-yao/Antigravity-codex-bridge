@@ -8,12 +8,13 @@ import {
   esc,
   fmtBytes,
   fmtDuration,
+  fmtPhaseLabel,
   fmtResetCountdown,
   fmtShortTime,
   fmtTokens,
 } from "./shared";
 
-const app = new App({ name: "Codex Monitor", version: "2.0.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "2.1.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let quota: QuotaPayload | null = null;
@@ -34,7 +35,7 @@ const TEXT = {
     successRate: "成功率",
     tokens: "累计 Token",
     cacheHit: "输入缓存命中",
-    codexCache: "C 盘 Codex 缓存",
+    codexCache: "Codex 本地缓存",
     sessionsLbl: "会话",
     sqliteLbl: "数据库",
     imagesLbl: "生图",
@@ -42,7 +43,7 @@ const TEXT = {
     historyTitle: "最近调用记录",
     emptyHistory: "暂无调用记录。使用 /codex-bridge 执行任务后会自动出现在这里。",
     colTime: "时间",
-    colAlias: "任务别名",
+    colAlias: "任务 / 阶段",
     colModel: "模型 / 强度",
     colDur: "耗时",
     colFiles: "变更文件",
@@ -51,6 +52,8 @@ const TEXT = {
     fail: "失败",
     running: "运行中",
     configTitle: "本机生效配置",
+    sessionResumable: "可续聊",
+    sessionEphemeral: "单次不留存",
   },
   en: {
     title: "Codex Monitor · Quota & Telemetry",
@@ -66,7 +69,7 @@ const TEXT = {
     successRate: "Success Rate",
     tokens: "Total Tokens",
     cacheHit: "Input Cache Hit",
-    codexCache: "Codex Disk Cache",
+    codexCache: "Codex Local Cache",
     sessionsLbl: "sessions",
     sqliteLbl: "sqlite",
     imagesLbl: "images",
@@ -74,7 +77,7 @@ const TEXT = {
     historyTitle: "Recent Runs",
     emptyHistory: "No recorded runs yet. Tasks launched via /codex-bridge will appear here.",
     colTime: "Time",
-    colAlias: "Alias",
+    colAlias: "Task / Phase",
     colModel: "Model / Effort",
     colDur: "Duration",
     colFiles: "Files",
@@ -83,6 +86,8 @@ const TEXT = {
     fail: "Failed",
     running: "Running",
     configTitle: "Effective Local Config",
+    sessionResumable: "Resumable",
+    sessionEphemeral: "Ephemeral",
   },
 };
 
@@ -202,7 +207,7 @@ function render(): void {
                    (c) => `
                    <div style="padding:6px 0;border-top:1px dashed var(--border);">
                      <div style="display:flex;justify-content:space-between;font-size:12px;">
-                       <strong>${esc(c.alias || c.call_id)}</strong>
+                       <span><strong>${esc(c.alias || c.call_id)}</strong> <span class="badge muted" style="margin-left:4px;">${esc(fmtPhaseLabel(c.phase, c.mode, c.revision_round, lang))}</span></span>
                        <span class="mono muted">${esc(c.model)} / ${esc(c.effort)} · ${fmtDuration(c.elapsed_sec)}</span>
                      </div>
                      <div class="muted" style="font-size:12px;margin:4px 0;">${esc(c.current_step || "")}</div>
@@ -240,7 +245,7 @@ function render(): void {
                          (r) => `
                          <tr>
                            <td class="mono muted">${esc(fmtShortTime(r.finished_at || r.started_at))}</td>
-                           <td><strong>${esc(r.alias || r.call_id)}</strong></td>
+                           <td><strong>${esc(r.alias || r.call_id)}</strong> <span class="badge muted" style="margin-left:4px;">${esc(fmtPhaseLabel(r.phase, r.mode, r.revision_round, lang))}</span></td>
                            <td class="mono">${esc(r.model)} / ${esc(r.effort)}</td>
                            <td class="mono">${fmtDuration(r.duration_sec)}</td>
                            <td class="mono">${(r.changed_files || []).length}</td>
@@ -259,10 +264,11 @@ function render(): void {
           ? `<div class="card">
                <div class="card-title" style="margin-bottom:6px;">${t.configTitle}</div>
                <div class="meta-row" style="margin-bottom:0;">
-                 <span class="mono">model=${esc(cfg.model)}</span>
-                 <span class="mono">effort=${esc(cfg.effort)}</span>
+                 <span class="mono">exec=${esc(cfg.model)}/${esc(cfg.effort)}</span>
+                 ${cfg.review_model ? `<span class="mono">review=${esc(cfg.review_model)}/${esc(cfg.review_effort || cfg.effort)}</span>` : ""}
+                 <span class="mono">max_rounds=${esc(cfg.max_review_rounds ?? 2)}</span>
                  <span class="mono">sandbox=${esc(cfg.sandbox)}</span>
-                 <span class="mono">ephemeral=${String(cfg.ephemeral)}</span>
+                 <span>${cfg.ephemeral ? t.sessionEphemeral : t.sessionResumable}</span>
                  <span class="mono">prune_images=${String(cfg.prune_generated_images)}</span>
                  <span class="mono">auth=${esc(cfg.auth_guard)}</span>
                </div>

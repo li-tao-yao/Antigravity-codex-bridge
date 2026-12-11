@@ -56,23 +56,51 @@ if hasattr(sys.stderr, "reconfigure"):
 
 DEFAULT_SANDBOX = "workspace-write"
 DEFAULT_APPROVAL = "never"
+DEFAULT_MAX_REVIEW_ROUNDS = 2
 
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+VALID_PHASES = ("implement", "revise", "review", "explore")
 STATE_DIR_NAME = ".codex-bridge"
 
 DEFAULT_SCHEMA_PATH = SCRIPT_DIR.parent / "schemas" / "codex_report.schema.json"
+DEFAULT_REVIEW_SCHEMA_PATH = SCRIPT_DIR.parent / "schemas" / "codex_review.schema.json"
 
 EXECUTION_CONTRACT_HEADER = """[EXECUTION CONTRACT — ORCHESTRATOR-TO-EXECUTOR]
 You are executing a delegated technical/scientific task inside a local workspace.
 Rules:
 1. Execute directly using workspace tools/scripts when authorized by the sandbox; prefer empirical execution and real measurements over speculation.
-2. Output strictly factual engineering/scientific findings: numbers, equations, file paths, verification outcomes, and material assumptions only.
-3. Do NOT include conversational filler, greetings, meta-commentary, generic disclaimers, defensive caveats, or unsolicited lectures.
-4. Distinguish clearly between actually executed/verified results and unverified estimates.
-5. If a concrete blocker or missing input prevents completion, stop cleanly and report the exact blocker in `blockers`.
-6. Follow the required JSON output schema strictly when provided.
+2. Be thorough: when updating a rule, symbol, parameter, or behavior, inspect sibling occurrences across the scoped files so edits are never half-done.
+3. Output strictly factual engineering/scientific findings: numbers, equations, file paths, verification outcomes, and material assumptions only.
+4. Do NOT include conversational filler, greetings, meta-commentary, generic disclaimers, defensive caveats, or unsolicited lectures.
+5. Distinguish clearly between actually executed/verified results and unverified estimates.
+6. If a concrete blocker or missing input prevents completion, stop cleanly and report the exact blocker in `blockers`.
+7. Follow the required JSON output schema strictly when provided.
 [TASK SPECIFICATION]
+"""
+
+REVISION_CONTRACT_HEADER = """[REVISION CONTRACT — ORCHESTRATOR REVIEW FEEDBACK]
+You are applying targeted revisions based on the orchestrator's independent inspection of your previous output.
+Rules:
+1. Fix EVERY blocking issue listed below with concrete code/data/artifact edits.
+2. Inspect sibling occurrences of each defect class across the allowed scope so the same omission does not remain elsewhere.
+3. Where mechanically checkable, add or update a test, assertion, or check so this defect class cannot silently recur.
+4. Keep all items listed under `Keep Unchanged` intact; do not introduce regressions or unrelated rewrites.
+5. Re-run verification empirically and report measured before/after outcomes.
+6. Output strictly factual results following the required JSON schema; omit apologies, meta-narration, and boilerplate disclaimers.
+[REVIEW FEEDBACK]
+"""
+
+REVIEW_CONTRACT_HEADER = """[READ-ONLY AUDIT CONTRACT — TWO-TIER TECHNICAL REVIEW]
+You are performing a read-only technical review of a plan, diff, codebase, or calculation inside the workspace.
+Rules:
+1. Do NOT modify workspace files. Inspect actual files, diffs, tests, and data before forming judgments.
+2. Enforce strict two-tier severity classification:
+   - `blocking_issues`: ONLY provable defects that cause wrong calculations/results, broken interfaces, data loss, crashes, security/permission bugs, missing sibling updates, or unfulfilled requirements. Each item MUST state exact location and concrete evidence/failure path.
+   - `advisory_notes`: Style preferences, minor polish, or speculative multi-coincidence edge cases. Never put these in `blocking_issues`.
+3. Return `verdict: "approve"` whenever `blocking_issues` is empty.
+4. Omit filler, pleasantries, and generic disclaimers; follow the required JSON output schema strictly.
+[AUDIT TARGET]
 """
 
 
@@ -127,9 +155,28 @@ def resolve_defaults() -> dict[str, Any]:
             return cfg_val
         return builtin
 
+    def pick_int(env_key: str, cfg_key: str, builtin: int, minimum: int = 1) -> int:
+        env_val = os.environ.get(env_key)
+        if env_val is not None and env_val.strip():
+            try:
+                parsed = int(env_val.strip())
+                if parsed >= minimum:
+                    return parsed
+            except ValueError:
+                pass
+        cfg_val = user_cfg.get(cfg_key)
+        if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val >= minimum:
+            return cfg_val
+        return builtin
+
     return {
         "model": pick_str("CODEX_BRIDGE_MODEL", "model", None),
         "effort": pick_str("CODEX_BRIDGE_EFFORT", "effort", None),
+        "review_model": pick_str("CODEX_BRIDGE_REVIEW_MODEL", "review_model", None),
+        "review_effort": pick_str("CODEX_BRIDGE_REVIEW_EFFORT", "review_effort", None),
+        "max_review_rounds": pick_int(
+            "CODEX_BRIDGE_MAX_REVIEW_ROUNDS", "max_review_rounds", DEFAULT_MAX_REVIEW_ROUNDS, minimum=1
+        ),
         "sandbox": pick_str("CODEX_BRIDGE_SANDBOX", "sandbox", DEFAULT_SANDBOX),
         "approval": pick_str("CODEX_BRIDGE_APPROVAL", "approval", DEFAULT_APPROVAL),
         "state_dir": pick_str("CODEX_BRIDGE_STATE_DIR", "state_dir", None),
@@ -258,10 +305,16 @@ def read_prompt_text(args: argparse.Namespace) -> str:
     return text
 
 
-def wrap_prompt(raw_prompt: str, raw_mode: bool) -> str:
+def wrap_prompt(raw_prompt: str, raw_mode: bool, *, phase: str = "implement") -> str:
     if raw_mode:
         return raw_prompt
-    return EXECUTION_CONTRACT_HEADER + raw_prompt + "\n"
+    if phase == "revise":
+        header = REVISION_CONTRACT_HEADER
+    elif phase == "review":
+        header = REVIEW_CONTRACT_HEADER
+    else:
+        header = EXECUTION_CONTRACT_HEADER
+    return header + raw_prompt + "\n"
 
 
 def _extract_id_from_obj(obj: Any) -> str | None:
@@ -455,7 +508,7 @@ def build_codex_command(
 
     cmd: list[str] = [codex_bin, "exec"]
 
-    if mode == "run":
+    if mode in ("run", "review"):
         cmd.extend(["-C", str(workdir), "-s", sandbox])
         for d in add_dirs:
             cmd.extend(["--add-dir", str(Path(d).resolve())])
@@ -598,11 +651,17 @@ def execute_codex_turn(
     state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
     codex_bin = find_codex_binary(args.codex_bin or defaults["codex_bin"])
     raw_prompt = read_prompt_text(args)
-    final_prompt = wrap_prompt(raw_prompt, raw_mode=args.raw_prompt)
+
+    default_phase_by_mode = {"run": "implement", "resume": "revise", "review": "review", "fork": "explore"}
+    effective_phase = getattr(args, "phase", None) or default_phase_by_mode.get(mode, "implement")
+    final_prompt = wrap_prompt(raw_prompt, raw_mode=args.raw_prompt, phase=effective_phase)
+
+    is_review_phase = mode == "review" or effective_phase == "review"
 
     schema_file: Path | None = None
     if not args.no_schema:
-        schema_file = Path(args.schema).resolve() if args.schema else DEFAULT_SCHEMA_PATH
+        default_schema = DEFAULT_REVIEW_SCHEMA_PATH if is_review_phase else DEFAULT_SCHEMA_PATH
+        schema_file = Path(args.schema).resolve() if args.schema else default_schema
         if not schema_file.exists():
             raise FileNotFoundError(f"Output schema not found: {schema_file}")
 
@@ -622,13 +681,27 @@ def execute_codex_turn(
         effective_sandbox = (
             args.sandbox or existing.get("sandbox") or parent_meta.get("sandbox") or defaults["sandbox"]
         )
+    elif mode == "review":
+        effective_model = (
+            args.model if args.model is not None else (defaults["review_model"] or defaults["model"])
+        )
+        effective_effort = (
+            args.effort if args.effort is not None else (defaults["review_effort"] or defaults["effort"])
+        )
+        effective_sandbox = args.sandbox if args.sandbox is not None else "read-only"
     else:
         effective_model = args.model if args.model is not None else defaults["model"]
         effective_effort = args.effort if args.effort is not None else defaults["effort"]
         effective_sandbox = args.sandbox if args.sandbox is not None else defaults["sandbox"]
 
     effective_approval = args.approval if args.approval is not None else defaults["approval"]
-    effective_ephemeral = bool(args.ephemeral) if args.ephemeral is not None else bool(defaults["ephemeral"])
+    # Quality-first guard: never let a global ephemeral default break an active resume/fork session
+    if args.ephemeral is not None:
+        effective_ephemeral = bool(args.ephemeral)
+    elif mode in ("resume", "fork"):
+        effective_ephemeral = False
+    else:
+        effective_ephemeral = bool(defaults["ephemeral"])
     effective_prune_images = (
         bool(args.prune_generated_images)
         if args.prune_generated_images is not None
@@ -641,7 +714,19 @@ def execute_codex_turn(
         bool(args.allow_api_key) if args.allow_api_key is not None else bool(defaults["allow_api_key"])
     )
 
-    turn_num = len(existing.get("turns", [])) + 1
+    prior_turns = existing.get("turns", [])
+    turn_num = len(prior_turns) + 1
+    prior_revisions = sum(
+        1 for t in prior_turns if (t.get("phase") == "revise" or (t.get("phase") is None and t.get("mode") == "resume"))
+    )
+    revision_round = (prior_revisions + 1) if effective_phase == "revise" else prior_revisions
+    max_review_rounds = int(defaults["max_review_rounds"])
+    review_loop_warning: str | None = None
+    if effective_phase == "revise" and revision_round > max_review_rounds:
+        review_loop_warning = (
+            f"Revision round {revision_round} exceeds the configured cap ({max_review_rounds}). "
+            "Avoid infinite loops: escalate any remaining blocking issues to the user with clear options."
+        )
     _, _, runs_dir = state_paths(workdir, state_dir)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = runs_dir / f"{stamp}_{alias}_t{turn_num}"
@@ -682,6 +767,8 @@ def execute_codex_turn(
     telemetry.start_call(
         call_id=call_id,
         mode=mode,
+        phase=effective_phase,
+        revision_round=revision_round if effective_phase == "revise" else None,
         alias=alias,
         workdir=str(workdir),
         model=effective_model,
@@ -758,10 +845,16 @@ def execute_codex_turn(
     if ok and effective_prune_images and resolved_session_id:
         pruned_images = prune_session_generated_images(resolved_session_id)
 
-    final_status = report_obj.get("status") if isinstance(report_obj, dict) else ("completed" if ok else "failed")
-    final_conclusion = (
-        report_obj.get("core_conclusion") if isinstance(report_obj, dict) else raw_last_message[:240]
-    )
+    if isinstance(report_obj, dict):
+        if is_review_phase:
+            final_status = report_obj.get("verdict") or ("completed" if ok else "failed")
+            final_conclusion = report_obj.get("summary") or raw_last_message[:240]
+        else:
+            final_status = report_obj.get("status") or ("completed" if ok else "failed")
+            final_conclusion = report_obj.get("core_conclusion") or raw_last_message[:240]
+    else:
+        final_status = "completed" if ok else "failed"
+        final_conclusion = raw_last_message[:240]
     error_str = "\n".join(error_parts) if error_parts else None
 
     telemetry.finish_call(
@@ -781,6 +874,7 @@ def execute_codex_turn(
         "ok": ok,
         "call_id": call_id,
         "mode": mode,
+        "phase": effective_phase,
         "exit_code": exit_code,
         "session_alias": alias,
         "session_id": resolved_session_id,
@@ -788,6 +882,9 @@ def execute_codex_turn(
         "resumable": not effective_ephemeral,
         "auth_guard": "api_key_allowed" if effective_allow_api_key else "subscription_only",
         "turn": turn_num,
+        "revision_round": revision_round,
+        "max_review_rounds": max_review_rounds,
+        "review_loop_warning": review_loop_warning,
         "timestamp": now_iso(),
         "duration_sec": duration_sec,
         "workdir": str(workdir),
@@ -830,6 +927,8 @@ def execute_codex_turn(
             {
                 "turn": turn_num,
                 "mode": mode,
+                "phase": effective_phase,
+                "revision_round": revision_round,
                 "timestamp": envelope["timestamp"],
                 "ok": ok,
                 "ephemeral": effective_ephemeral,
@@ -854,6 +953,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if alias in store.get("sessions", {}) and not args.overwrite_alias:
         alias = f"{alias}-{dt.datetime.now().strftime('%H%M%S')}"
     res = execute_codex_turn(mode="run", args=args, alias=alias, target_session_id=None)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    alias = slugify(args.name) if args.name else slugify(f"review-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    store = load_sessions(Path(args.workdir).resolve(), state_dir)
+    if alias in store.get("sessions", {}) and not args.overwrite_alias:
+        alias = f"{alias}-{dt.datetime.now().strftime('%H%M%S')}"
+    res = execute_codex_turn(mode="review", args=args, alias=alias, target_session_id=None)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 1
 
@@ -1072,6 +1183,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "effective_defaults": {
             "model": eff_model or "(codex config default)",
             "effort": eff_effort or "(codex config default)",
+            "review_model": defaults["review_model"] or eff_model or "(codex config default)",
+            "review_effort": defaults["review_effort"] or eff_effort or "(codex config default)",
+            "max_review_rounds": defaults["max_review_rounds"],
             "sandbox": eff_sandbox,
             "approval": eff_approval,
             "ephemeral": defaults["ephemeral"],
@@ -1079,6 +1193,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "state_dir": defaults["state_dir"] or f"<workdir>/{STATE_DIR_NAME}",
             "schema": str(DEFAULT_SCHEMA_PATH),
             "schema_exists": DEFAULT_SCHEMA_PATH.exists(),
+            "review_schema": str(DEFAULT_REVIEW_SCHEMA_PATH),
+            "review_schema_exists": DEFAULT_REVIEW_SCHEMA_PATH.exists(),
         },
         "checks": {},
     }
@@ -1119,7 +1235,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     report["checks"]["version"] = ver
     report["checks"]["login_status"] = login
     report["checks"]["strict_config"] = cfg
-    if ver["exit_code"] != 0 or login["exit_code"] != 0 or cfg["exit_code"] != 0 or not DEFAULT_SCHEMA_PATH.exists():
+    if (
+        ver["exit_code"] != 0
+        or login["exit_code"] != 0
+        or cfg["exit_code"] != 0
+        or not DEFAULT_SCHEMA_PATH.exists()
+        or not DEFAULT_REVIEW_SCHEMA_PATH.exists()
+    ):
         report["ok"] = False
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1188,6 +1310,12 @@ def add_common_exec_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Allow OPENAI_API_KEY / CODEX_API_KEY passthrough (default: stripped to enforce ChatGPT subscription billing; env: CODEX_BRIDGE_ALLOW_API_KEY)",
     )
+    parser.add_argument(
+        "--phase",
+        default=None,
+        choices=VALID_PHASES,
+        help="Workflow phase tag for telemetry & contract selection (implement/revise/review/explore)",
+    )
     parser.add_argument("--timeout", type=int, default=0, help="Optional timeout in seconds (0 = no timeout)")
     parser.add_argument("-c", "--config", action="append", default=[], help="Extra Codex -c key=value overrides")
     parser.add_argument("--codex-bin", default=None, help="Explicit path to codex executable (env: CODEX_BRIDGE_CODEX_BIN)")
@@ -1200,12 +1328,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_run = sub.add_parser("run", help="Start a new Codex session")
+    p_run = sub.add_parser("run", help="Start a new Codex execution session")
     add_common_exec_args(p_run)
     p_run.add_argument("--name", default=None, help="Human-friendly alias for this Codex session")
     p_run.add_argument("--overwrite-alias", action="store_true", help="Reuse alias name if it already exists")
     p_run.add_argument("--add-dir", action="append", default=[], help="Additional writable directories")
     p_run.set_defaults(func=cmd_run)
+
+    p_review = sub.add_parser(
+        "review",
+        help="Run a read-only two-tier Codex audit (blocking vs advisory) of a plan, diff, or deliverable",
+    )
+    add_common_exec_args(p_review)
+    p_review.add_argument("--name", default=None, help="Human-friendly alias for this review session")
+    p_review.add_argument("--overwrite-alias", action="store_true", help="Reuse alias name if it already exists")
+    p_review.add_argument("--add-dir", action="append", default=[], help="Additional readable directories")
+    p_review.set_defaults(func=cmd_review)
 
     p_resume = sub.add_parser("resume", help="Continue an existing Codex session with follow-up instructions")
     add_common_exec_args(p_resume)

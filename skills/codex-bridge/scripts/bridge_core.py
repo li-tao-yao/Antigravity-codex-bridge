@@ -377,7 +377,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "2.0.0"},
+                        "clientInfo": {"name": "codex-bridge", "version": "2.1.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -701,12 +701,16 @@ class BridgeTelemetryStore:
         sandbox: str,
         ephemeral: bool,
         prompt_preview: str,
+        phase: str | None = None,
+        revision_round: int | None = None,
     ) -> None:
         now = time.time()
         entry = {
             "call_id": call_id,
             "pid": os.getpid(),
             "mode": mode,
+            "phase": phase or mode,
+            "revision_round": revision_round,
             "alias": alias,
             "workdir": workdir,
             "model": model or "(codex config default)",
@@ -774,6 +778,8 @@ class BridgeTelemetryStore:
             record = {
                 "call_id": call_id,
                 "mode": entry.get("mode"),
+                "phase": entry.get("phase") or entry.get("mode"),
+                "revision_round": entry.get("revision_round"),
                 "alias": entry.get("alias"),
                 "workdir": entry.get("workdir"),
                 "model": entry.get("model"),

@@ -33,7 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 
-SERVER_INFO = {"name": "codex-bridge-monitor", "version": "2.0.0"}
+SERVER_INFO = {"name": "codex-bridge-monitor", "version": "2.1.0"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"
@@ -202,6 +202,9 @@ class BridgeMonitorService:
         snap["config"] = {
             "model": defaults.get("model") or "(codex default)",
             "effort": defaults.get("effort") or "(codex default)",
+            "review_model": defaults.get("review_model") or defaults.get("model") or "(codex default)",
+            "review_effort": defaults.get("review_effort") or defaults.get("effort") or "(codex default)",
+            "max_review_rounds": int(defaults.get("max_review_rounds") or 2),
             "sandbox": defaults.get("sandbox") or cb.DEFAULT_SANDBOX,
             "ephemeral": bool(defaults.get("ephemeral")),
             "prune_generated_images": bool(defaults.get("prune_generated_images")),

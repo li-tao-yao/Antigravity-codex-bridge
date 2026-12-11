@@ -8,11 +8,12 @@
 
 ## 核心特性
 
+- **质量优先的五阶段 Gemini × Codex 闭环（`v2.1`）**：Gemini 4 Neon 负责主控规划、方案设计、实查验收、定向反馈修改（`resume`，上限 2 轮防死循环）以及**最后一轮精修与回归复验**；Codex（GPT）负责接口清晰的成块严谨实现，并支持只读两级审查（`codex_bridge.py review`，严格区分阻断项与建议项）。
 - **复用现有双订阅，默认防误扣 API 费**：直接复用 Gemini 订阅（Antigravity）与 ChatGPT Plus/Pro 订阅（本机 `codex` CLI）；子进程默认剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，避免误走按量计费（如需开启传 `--allow-api-key` 或 `CODEX_BRIDGE_ALLOW_API_KEY=1`）。
-- **根治“不说人话 + 防御性输出”**：输入端注入工程执行契约，输出端通过 `--output-schema` 强制 Codex 返回结构化 JSON，并结合执行前后客观文件改动审计（Git 仓库用 SHA-1 + `diff --stat`，非 Git 科研目录自动走文件系统快照），由 Antigravity 核查后用人话汇报。
-- **内置清爽版 MCP Apps 实时监控与官方配额看板（`v2.0`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时进度栏（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`），实时展示运行步骤、官方订阅额度剩余百分比与重置倒计时、Token 统计与 `$CODEX_HOME` 磁盘缓存占用。
-- **稳健双通道架构（适配 `codex-cli 0.172.0+`）**：核心任务走稳定的 `codex exec` / `resume` / `fork`（完整保留 `--image` 传图、长任务后台自动唤醒、并发安全与零 C 盘缓存），仅在查询官方订阅额度时按需短连 `codex app-server --stdio` 的 `account/rateLimits/read`。
-- **完善的系统盘（C 盘）缓存治理**：内置 `--ephemeral`、`--prune-generated-images`、`--state-dir` 与 `cleanup` 子命令。
+- **根治“不说人话 + 防御性输出”**：按阶段自动注入执行/修改/只读审查契约，配合 `--output-schema` 强制 Codex 返回结构化 JSON，并结合执行前后客观文件改动审计（Git 仓库用 SHA-1 + `diff --stat`，非 Git 科研目录自动走文件系统快照）。
+- **内置清爽版 MCP Apps 实时监控与官方配额看板（`v2.1`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时进度栏（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`），实时展示任务阶段（执行 / 修改#N / 只读审查 / 分支）、运行步骤、官方订阅额度剩余百分比与重置倒计时、Token 统计与本地缓存占用。
+- **稳健双通道架构（适配 `codex-cli 0.172.0+`）**：核心任务走稳定的 `codex exec` / `resume` / `fork`（完整保留 `--image` 传图、长任务后台自动唤醒与并发安全），仅在查询官方订阅额度时按需短连 `codex app-server --stdio` 的 `account/rateLimits/read`。
+- **质量优先的目录与缓存治理**：Codex `--workdir` 严格锚定当前 Antigravity 工作目录不乱跑；会话默认可续聊（`ephemeral=false`）保留在 Codex 默认 `$CODEX_HOME`，同时支持无损质量的 `--prune-generated-images` 与按需 `cleanup`。
 - **零第三方运行时依赖、跨平台兼容**：纯 Python 3.10+ 标准库，原生支持 Windows（含商店版/独立 CLI）、macOS（含 `Codex.app`）与 Linux。
 
 > *致谢*：官方订阅配额接口（`account/rateLimits/read`）、API Key 防误扣机制与 Antigravity MCP Apps 看板架构思路受 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)（MIT）启发。
@@ -22,19 +23,19 @@
 ## 协作架构
 
 ```text
-你（自然语言想法 / 模糊方向 / 口头反馈）
+你（自然语言需求 / 关键拍板）
   │
   ▼
-Antigravity / Gemini（编排层、核验层与翻译层）
-  ├─ 1. 指令编译：将需求转化为结构化工程任务单（--prompt-file）
-  ├─ 2. 派发与续聊：调用 `codex_bridge.py run | resume | fork`（支持并发）
-  ├─ 3. 硬约束返回：挂 `--output-schema` 过滤废话与防甩锅声明
-  ├─ 4. 核验与自修：抽查真实产物/图片；低级脚本报错静默自修最多 2 轮
-  └─ 5. 人话汇报：直给核心结论、指标、产物路径与下一步选项
+Antigravity / Gemini 4 Neon（主控规划、设计、审查与终轮精修层）
+  ├─ 1. 主控规划与设计：查代码/数据，定方案、接口与验收标准（大方案可先调 `review` 让 GPT 只读挑刺）
+  ├─ 2. 派活执行：只把成块、边界清晰的硬活派给 `codex_bridge.py run`（默认可续聊，工作目录锚定当前区）
+  ├─ 3. 实查审查 → 定向修改（上限 2 轮）：亲查 diff/产物/图/测试；阻断缺陷经 `resume` 发回 GPT 修改，润色项不打回
+  ├─ 4. 终轮精修与复验：GPT 达标后由 Gemini 做最后一轮去 GPT 味精修，并复跑测试防粗心回归
+  └─ 5. 人话交付：直给结论、核验指标与产物路径，不堆命令过程和废话
   │
   ▼
-本地 Codex CLI / GPT（后台计算、仿真、编码与生图执行层）
-  └─ 在指定沙箱权限（`workspace-write` / `read-only` / `--worktree`）内执行
+本地 Codex CLI / GPT（严谨执行层 & 可选只读两级审查层）
+  └─ 在当前工作目录的沙箱内执行（`workspace-write` / `read-only` / `--worktree`）
 ```
 
 ---
@@ -82,11 +83,14 @@ python scripts/install_global.py --mode skill --force
 
 | 环境变量 | 说明 | 示例 |
 | :--- | :--- | :--- |
-| `CODEX_BRIDGE_MODEL` | 默认模型 slug（未设时跟随 `~/.codex/config.toml`） | `gpt-6.2-astra` |
-| `CODEX_BRIDGE_EFFORT` | 思考强度（`low`/`medium`/`high`/`xhigh`/`max`/`ultra`） | `xhigh` |
+| `CODEX_BRIDGE_MODEL` | 默认执行模型 slug（未设时跟随 `~/.codex/config.toml`） | `gpt-6.2-astra` |
+| `CODEX_BRIDGE_EFFORT` | 执行思考强度（`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`） | `xhigh` |
+| `CODEX_BRIDGE_REVIEW_MODEL` | `review` 只读审查专用模型（未设时回退到 `MODEL`） | `gpt-6.2-sol` |
+| `CODEX_BRIDGE_REVIEW_EFFORT` | `review` 只读审查思考强度（未设时回退到 `EFFORT`） | `high` |
+| `CODEX_BRIDGE_MAX_REVIEW_ROUNDS` | 审查-修改循环上限（默认 `2`，超限提示升级给用户拍板） | `2` |
 | `CODEX_BRIDGE_SANDBOX` | 默认沙箱策略（`read-only`/`workspace-write`/`danger-full-access`） | `workspace-write` |
 | `CODEX_BRIDGE_APPROVAL` | 沙箱内审批策略（默认 `never`） | `never` |
-| `CODEX_BRIDGE_EPHEMERAL` | 设为 `1`/`true` 后默认不向 `$CODEX_HOME/sessions/` 写会话文件 | `1` |
+| `CODEX_BRIDGE_EPHEMERAL` | 仅一次性扔掉的任务设为 `1`（默认 `false`，保证多轮审查续聊上下文完整） | `0` |
 | `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES` | 设为 `1`/`true` 后，任务成功时自动清理本次会话在 `$CODEX_HOME/generated_images/<id>` 中的原始生图缓存 | `1` |
 | `CODEX_BRIDGE_STATE_DIR` | 将 `.codex-bridge` 留痕集中放到项目目录外 | `D:\cache\codex-bridge` |
 | `CODEX_BRIDGE_NO_INHERIT_PATH` | 设为 `1`/`true` 关闭向沙箱仅透传 `PATH` | `0` |
@@ -100,7 +104,11 @@ python scripts/install_global.py --mode skill --force
 {
   "model": "gpt-6.2-astra",
   "effort": "xhigh",
+  "review_model": "gpt-6.2-sol",
+  "review_effort": "high",
+  "max_review_rounds": 2,
   "sandbox": "workspace-write",
+  "ephemeral": false,
   "prune_generated_images": true
 }
 ```
@@ -130,18 +138,15 @@ python skills/codex-bridge/scripts/codex_bridge.py resume `
   --session "exp-01" `
   --prompt "截掉前 5ms 噪声重拟合，并输出残差图"
 
-# 3. 一次性任务：不写 C 盘会话缓存 + 成功后自动清掉 C 盘生图中间原图
-python skills/codex-bridge/scripts/codex_bridge.py run `
-  --workdir "D:\projects\figures" `
-  --name "one-off-fig" `
-  --ephemeral `
-  --prune-generated-images `
-  --state-dir "D:\cache\codex-bridge" `
-  --prompt-file "task.md"
+# 3. 只读两级审查（方案挑刺或终版高风险防漏检查）
+python skills/codex-bridge/scripts/codex_bridge.py review `
+  --workdir "D:\projects\sim" `
+  --name "plan-audit" `
+  --prompt "只读核查当前方案与改动，仅将可复现的阻断缺陷写入 blocking_issues。"
 
-# 4. 预览并清理历史桥接会话在 C 盘留下的 Codex 缓存
-python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\projects\figures" --include-sessions
-python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\projects\figures" --include-sessions --apply
+# 4. 按需预览并清理已完结旧任务在 Codex 缓存目录留下的文件
+python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\projects\sim" --include-sessions
+python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\projects\sim" --include-sessions --apply
 ```
 
 ### macOS / Linux（Bash / Zsh）
@@ -157,14 +162,14 @@ python skills/codex-bridge/scripts/codex_bridge.py run \
 
 ---
 
-## 文件落盘与 C 盘空间优化说明
+## 文件落盘与质量优先的缓存策略
 
-| 位置 | 存放内容 | 空间优化建议 |
+| 位置 | 存放内容 | 管理原则 |
 | :--- | :--- | :--- |
-| 目标工作目录（`--workdir`） | Codex 最终交付的脚本、数据、图表 | 正式产物，保留 |
-| `<workdir>/.codex-bridge/`（或 `--state-dir`） | 轻量文本留痕（`sessions.json`、`prompt.md`、`events.jsonl`、`result.json`） | 需要保持交付目录绝对干净时，使用 `--state-dir` 集中外置 |
-| `$CODEX_HOME/sessions/`（Windows 默认 `C:\Users\<用户>\.codex\sessions\`） | Codex 原生保存的完整会话 JSONL（含看图 base64，常占 10–30+ MB） | 一次性任务加 `--ephemeral` 直接不落盘；已完结旧任务用 `cleanup --include-sessions --apply` 清理 |
-| `$CODEX_HOME/generated_images/<session_id>/` | Codex 原生生图工具落盘的中间 PNG 底稿（每轮生图 1–2 MB） | 开启 `--prune-generated-images` 或在 `~/.codex-bridge.json` 设 `"prune_generated_images": true`，任务成功后自动仅清理本次会话的中间原图 |
+| 当前工作目录（`--workdir`） | Codex 最终交付的脚本、数据、图表 | 严格锚定 Antigravity 当前对话工作目录，不乱跑、不留临时 prompt 垃圾 |
+| `<workdir>/.codex-bridge/`（或 `--state-dir`） | 轻量文本留痕（`sessions.json`、`prompt.md`、`events.jsonl`、`result.json`） | 可选通过 `--state-dir` 统一外置，保持代码/论文目录绝对干净 |
+| `$CODEX_HOME/sessions/`（Windows 默认 `C:\Users\<用户>\.codex\sessions\`） | Codex 原生完整会话记录（支撑 `resume` 多轮审查修改闭环） | **质量优先：默认保留（`ephemeral: false`）**，留在默认路径；仅在彻底完结后按需运行 `cleanup --include-sessions --apply` |
+| `$CODEX_HOME/generated_images/<session_id>/` | Codex 原生生图工具落盘的中间 PNG 底稿 | 建议开启 `prune_generated_images: true`：仅在最终成果成功落盘后删除冗余中间图，零质量损失 |
 
 ---
 

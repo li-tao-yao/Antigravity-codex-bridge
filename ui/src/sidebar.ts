@@ -7,11 +7,12 @@ import {
   detectInitialLang,
   esc,
   fmtDuration,
+  fmtPhaseLabel,
   fmtShortTime,
   fmtTokens,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "2.0.0" }, {});
+const app = new App({ name: "Codex Status", version: "2.1.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let loading = false;
@@ -29,9 +30,9 @@ const TEXT = {
     latest: "最近一次执行",
     steps: "执行步骤",
     files: "变更文件",
-    cacheMode: "C 盘防膨胀",
-    ephemeralOn: "零会话留存",
-    ephemeralOff: "保留会话",
+    cacheMode: "会话模式",
+    ephemeralOn: "单次不留存",
+    ephemeralOff: "可续聊",
     tokens: "Token",
   },
   en: {
@@ -45,9 +46,9 @@ const TEXT = {
     latest: "Latest Completed Run",
     steps: "Steps",
     files: "Changed Files",
-    cacheMode: "Session Mode",
+    cacheMode: "Session",
     ephemeralOn: "Ephemeral",
-    ephemeralOff: "Persistent",
+    ephemeralOff: "Resumable",
     tokens: "Tokens",
   },
 };
@@ -62,6 +63,7 @@ function renderCallCard(call: CallRecord, isActive: boolean): string {
   const totalTok = call.usage
     ? fmtTokens((call.usage.input_tokens || 0) + (call.usage.output_tokens || 0))
     : null;
+  const phaseLbl = fmtPhaseLabel(call.phase, call.mode, call.revision_round, lang);
 
   return `
     <div class="card">
@@ -70,6 +72,7 @@ function renderCallCard(call: CallRecord, isActive: boolean): string {
         <span class="badge ${badgeCls}"><span class="dot"></span>${esc(badgeLbl)} · ${esc(elapsed)}</span>
       </div>
       <div class="meta-row">
+        <span class="badge muted">${esc(phaseLbl)}</span>
         <span class="mono">${esc(call.model)} / ${esc(call.effort)}</span>
         <span>${esc(call.sandbox || "")}</span>
         <span>${call.ephemeral ? t.ephemeralOn : t.ephemeralOff}</span>

@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodexBridgeReview",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "blocking_issues",
+    "advisory_notes",
+    "checked_items"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "request_changes"],
+      "description": "Use 'approve' whenever blocking_issues is empty; use 'request_changes' only when at least one provable blocking issue exists."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Direct 1-3 sentence technical audit conclusion. No conversational filler or boilerplate disclaimers."
+    },
+    "blocking_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["location", "issue", "evidence", "suggested_fix", "guardrail_hint"],
+        "properties": {
+          "location": {
+            "type": "string",
+            "description": "Exact file path, symbol, line range, or section where the defect lives."
+          },
+          "issue": {
+            "type": "string",
+            "description": "Concrete defect causing wrong results, data loss, broken contract, crash, security/permission bug, or unfulfilled requirement."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Concrete reproduction path, failing check, or direct code/math/data evidence proving how the defect happens."
+          },
+          "suggested_fix": {
+            "type": "string",
+            "description": "Specific actionable fix and any sibling occurrences that must be updated together."
+          },
+          "guardrail_hint": {
+            "type": "string",
+            "description": "Mechanical check, unit test, assertion, or structural constraint to prevent this defect class from recurring."
+          }
+        }
+      },
+      "description": "Provable must-fix defects only. Never include nitpicks or speculative multi-coincidence edge cases here."
+    },
+    "advisory_notes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["location", "note"],
+        "properties": {
+          "location": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      },
+      "description": "Non-blocking suggestions, style improvements, or low-probability edge cases logged for reference only."
+    },
+    "checked_items": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete files, diffs, tests, equations, or assumptions actually inspected during this review."
+    }
+  }
+}
