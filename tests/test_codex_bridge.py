@@ -666,6 +666,482 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 self.assertFalse(rollout.exists())
                 self.assertFalse((fake_codex_home / "generated_images" / "sess-uuid-keep").exists())
 
+    def test_orchestrator_gate_flags_human_facing_files_and_skips_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "paper_ws"
+            wd.mkdir()
+            state_dir = Path(td) / "state"
+
+            real_popen = cb.subprocess.Popen
+
+            def fake_popen(cmd, *args, **kwargs):
+                if not cmd or cmd[0] != "codex":
+                    return real_popen(cmd, *args, **kwargs)
+                out_file = Path(cmd[cmd.index("-o") + 1])
+                is_rev = "review_schema" in str(cmd) or "codex_review.schema.json" in str(cmd)
+                if not is_rev:
+                    (wd / "rebuttal_draft.docx").write_bytes(b"PK\x03\x04fake")
+                    payload = {
+                        "status": "completed",
+                        "core_conclusion": "Drafted docx.",
+                        "actions_taken": ["generated docx"],
+                        "key_metrics": [],
+                        "artifacts": [{"path": "rebuttal_draft.docx", "kind": "report", "description": "draft"}],
+                        "verification": {"verified": True, "method": "mock", "outcome": "ok"},
+                        "assumptions_and_limits": [],
+                        "blockers": [],
+                        "next_options": [],
+                    }
+                else:
+                    payload = {
+                        "verdict": "approve",
+                        "summary": "Audit passed.",
+                        "blocking_issues": [],
+                        "advisory_notes": [],
+                        "checked_items": ["eq 1-6"],
+                    }
+                out_file.write_text(json.dumps(payload), encoding="utf-8")
+                events = "\n".join(
+                    [
+                        json.dumps({"type": "thread.started", "thread_id": "sess-gate-1"}),
+                        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+                    ]
+                )
+                return FakePopen(events)
+
+            with mock.patch.object(cb, "load_user_config", return_value={}), mock.patch.object(
+                cb, "find_codex_binary", return_value="codex"
+            ), mock.patch.object(cb.subprocess, "Popen", side_effect=fake_popen):
+                # Capture stdout JSON for run vs review
+                buf_run = io.StringIO()
+                with mock.patch("sys.stdout", buf_run):
+                    rc_run = cb.main(
+                        ["run", "--workdir", str(wd), "--state-dir", str(state_dir), "--name", "doc-draft", "--prompt", "Draft"]
+                    )
+                self.assertEqual(rc_run, 0)
+                env_run = json.loads(buf_run.getvalue())
+                gate_run = env_run["orchestrator_gate"]
+                self.assertTrue(gate_run["requires_gemini_review"])
+                self.assertTrue(gate_run["requires_gemini_final_authoring"])
+                self.assertEqual(gate_run["human_facing_files"], ["rebuttal_draft.docx"])
+
+                buf_rev = io.StringIO()
+                with mock.patch("sys.stdout", buf_rev):
+                    rc_rev = cb.main(
+                        ["review", "--workdir", str(wd), "--state-dir", str(state_dir), "--name", "audit-only", "--prompt", "Audit"]
+                    )
+                self.assertEqual(rc_rev, 0)
+                env_rev = json.loads(buf_rev.getvalue())
+                gate_rev = env_rev["orchestrator_gate"]
+                self.assertFalse(gate_rev["requires_gemini_review"])
+                self.assertFalse(gate_rev["requires_gemini_final_authoring"])
+
+    def test_stop_quality_gate_hook_enforces_inspection_authoring_and_recheck(self) -> None:
+        hooks_dir = REPO_ROOT / "hooks"
+        sys.path.insert(0, str(hooks_dir))
+        import quality_gate as qg  # noqa: E402
+
+        def _make_codex_turn(extra_entries: list[dict], *, subcmd: str = "run", changed_file: str = "reply.docx") -> list[dict]:
+            result_json = json.dumps(
+                {
+                    "ok": True,
+                    "call_id": "c-1",
+                    "orchestrator_gate": {
+                        "requires_gemini_review": subcmd != "review",
+                        "human_facing_files": [changed_file] if changed_file.endswith(".docx") else [],
+                    },
+                    "workspace_audit": {"changed_files": [{"path": changed_file, "status": "added"}]},
+                }
+            )
+            return [
+                {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Do task"},
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "run_command",
+                            "args": {"CommandLine": f'"python codex_bridge.py {subcmd} --workdir . --prompt hi"'},
+                        }
+                    ],
+                },
+                {"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": result_json},
+            ] + extra_entries
+
+        # 1. Read-only review never triggers gate
+        self.assertFalse(qg.evaluate_transcript(_make_codex_turn([], subcmd="review"))["triggered"])
+
+        # 2. Uninspected Codex run -> BLOCKED
+        res_uninspected = qg.evaluate_transcript(_make_codex_turn([]))
+        self.assertTrue(res_uninspected["triggered"])
+        self.assertEqual(res_uninspected["decision"], "continue")
+        self.assertIn("Independent Inspection", res_uninspected["reason"])
+        self.assertIn("Final-Authoring Pass", res_uninspected["reason"])
+
+        # 3. Inspected human-facing docx WITHOUT Gemini final rewrite -> BLOCKED
+        res_no_rewrite = qg.evaluate_transcript(
+            _make_codex_turn(
+                [
+                    {
+                        "step_index": 4,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": '"reply.docx"'}}],
+                    }
+                ]
+            )
+        )
+        self.assertTrue(res_no_rewrite["triggered"])
+        self.assertIn("Final-Authoring Pass", res_no_rewrite["reason"])
+
+        # 4. Inspected + edited WITHOUT regression re-check -> BLOCKED
+        res_no_recheck = qg.evaluate_transcript(
+            _make_codex_turn(
+                [
+                    {
+                        "step_index": 4,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": '"reply.docx"'}}],
+                    },
+                    {
+                        "step_index": 5,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "write_file", "args": {"Path": '"rebuild_reply.py"'}}],
+                    },
+                ]
+            )
+        )
+        self.assertTrue(res_no_recheck["triggered"])
+        self.assertIn("Regression Re-Check", res_no_recheck["reason"])
+
+        # 5. Full Stage 3-5 (inspect + Gemini rewrite + post-edit verification) -> PASS
+        res_pass = qg.evaluate_transcript(
+            _make_codex_turn(
+                [
+                    {
+                        "step_index": 4,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": '"reply.docx"'}}],
+                    },
+                    {
+                        "step_index": 5,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "write_file", "args": {"Path": '"rebuild_reply.py"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"python rebuild_reply.py"'}},
+                        ],
+                    },
+                    {
+                        "step_index": 6,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": '"preview.pdf"'}}],
+                    },
+                ]
+            )
+        )
+        self.assertFalse(res_pass["triggered"])
+
+        # 6. Pure backend code inspected & verified -> PASS without forced fake edit
+        res_code_ok = qg.evaluate_transcript(
+            _make_codex_turn(
+                [
+                    {
+                        "step_index": 4,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "read_file", "args": {"Path": '"solver.py"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"python -m unittest"'}},
+                        ],
+                    }
+                ],
+                changed_file="solver.py",
+            )
+        )
+        self.assertFalse(res_code_ok["triggered"])
+
+        # 7. Hook payload guards: continuationActive=True or fullyIdle=False ALWAYS return {}
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "transcript.jsonl"
+            tp.write_text("\n".join(json.dumps(e) for e in _make_codex_turn([])), encoding="utf-8")
+            self.assertEqual(
+                qg.handle_hook_payload(
+                    {
+                        "terminationReason": "NO_TOOL_CALL",
+                        "fullyIdle": False,
+                        "continuationActive": False,
+                        "transcriptPath": str(tp),
+                    }
+                ),
+                {},
+            )
+            self.assertEqual(
+                qg.handle_hook_payload(
+                    {
+                        "terminationReason": "NO_TOOL_CALL",
+                        "fullyIdle": True,
+                        "continuationActive": True,
+                        "transcriptPath": str(tp),
+                    }
+                ),
+                {},
+            )
+            blocked = qg.handle_hook_payload(
+                {
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                    "transcriptPath": str(tp),
+                }
+            )
+            self.assertEqual(blocked.get("decision"), "continue")
+
+            # Layer 2 anti-loop: executionNum >= 2 ALWAYS returns {}
+            self.assertEqual(
+                qg.handle_hook_payload(
+                    {
+                        "terminationReason": "NO_TOOL_CALL",
+                        "fullyIdle": True,
+                        "continuationActive": False,
+                        "executionNum": 2,
+                        "transcriptPath": str(tp),
+                    }
+                ),
+                {},
+            )
+
+    def test_quality_gate_regression_fixes_false_positives_bypasses_truncation_and_pretool(self) -> None:
+        hooks_dir = REPO_ROOT / "hooks"
+        if str(hooks_dir) not in sys.path:
+            sys.path.insert(0, str(hooks_dir))
+        import quality_gate as qg  # noqa: E402
+
+        # 1. Strict first-positional subcommand parser: never false-trigger on read-only or inline scripts
+        for benign_cmd in (
+            'python codex_bridge.py review --workdir . --prompt "check why the previous run failed"',
+            'python codex_bridge.py show --session fork-exp',
+            'python codex_bridge.py list --workdir "D:\\my-run-dir"',
+            'python codex_bridge.py cleanup --session test-resume',
+            "python -c \"print('python codex_bridge.py run --prompt hi')\"",
+            "@'\npython codex_bridge.py run --prompt hi\n'@ | python -",
+        ):
+            self.assertIsNone(
+                qg._extract_codex_write_subcmd({"name": "run_command", "args": {"CommandLine": benign_cmd}}),
+                f"Should not treat as write subcommand: {benign_cmd}",
+            )
+
+        self.assertEqual(
+            qg._extract_codex_write_subcmd(
+                {"name": "run_command", "args": {"CommandLine": 'python "C:\\p\\codex_bridge.py" resume --session s1 --prompt "ok"'}}
+            )["subcmd"],
+            "resume",
+        )
+
+        # 2. Layer 3 transcript-count anti-loop guard: never block twice for the same Codex call
+        entries_already_blocked = [
+            {"step_index": 1, "type": "USER_INPUT", "content": "task"},
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python codex_bridge.py run --prompt x"}}],
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "content": '{"ok": true, "call_id": "c1", "orchestrator_gate": {"human_facing_files": ["reply.docx"]}}',
+            },
+            {
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "content": "Stop hook blocked termination: [codex-bridge quality gate] missing stage 3",
+            },
+        ]
+        loop_res = qg.evaluate_transcript(entries_already_blocked, allow_telemetry_fallback=False)
+        self.assertFalse(loop_res["triggered"])
+        self.assertTrue(loop_res.get("loop_guarded"))
+
+        # 3. Unrelated scratch edit + trivial `echo ok` CANNOT bypass Stage 3 or Stage 5
+        entries_bypass = [
+            {"step_index": 1, "type": "USER_INPUT", "content": "rewrite"},
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python codex_bridge.py run --prompt x"}}],
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "content": '{"ok": true, "call_id": "c2", "orchestrator_gate": {"human_facing_files": ["rebuttal.docx"]}, "workspace_audit": {"changed_files": [{"path": "rebuttal.docx", "status": "modified"}]}}',
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": "D:/work/scratch/note.txt"}},
+                    {"name": "run_command", "args": {"CommandLine": "echo ok"}},
+                ],
+            },
+        ]
+        bypass_res = qg.evaluate_transcript(entries_bypass, allow_telemetry_fallback=False)
+        self.assertTrue(bypass_res["triggered"])
+        self.assertIn("Independent Inspection", bypass_res["reason"])
+        self.assertIn("Final-Authoring Pass", bypass_res["reason"])
+
+        # 4. Same-step build script cannot masquerade as post-edit regression re-check
+        entries_same_step = [
+            {"step_index": 1, "type": "USER_INPUT", "content": "rewrite"},
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python codex_bridge.py run --prompt x"}}],
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "content": '{"ok": true, "call_id": "c3", "orchestrator_gate": {"human_facing_files": ["rebuttal.docx"]}}',
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "rebuttal.docx"}}],
+            },
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": "build_docx.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "python build_docx.py"}},
+                ],
+            },
+        ]
+        same_step_res = qg.evaluate_transcript(entries_same_step, allow_telemetry_fallback=False)
+        self.assertTrue(same_step_res["triggered"])
+        self.assertIn("Regression Re-Check", same_step_res["reason"])
+
+        # 5. Direct CLI regeneration of binary .docx + later step verification PASSES cleanly
+        entries_cli_rewrite = [
+            {"step_index": 1, "type": "USER_INPUT", "content": "rewrite"},
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python codex_bridge.py run --prompt x"}}],
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "content": '{"ok": true, "call_id": "c4", "orchestrator_gate": {"human_facing_files": ["rebuttal.docx"]}}',
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python rewrite_rebuttal.py"}}],
+            },
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "rebuttal_preview.png"}}],
+            },
+        ]
+        self.assertFalse(qg.evaluate_transcript(entries_cli_rewrite, allow_telemetry_fallback=False)["triggered"])
+
+        # 6. Truncated compact transcript resolves human_facing_files from sibling transcript_full.jsonl
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            compact_tp = logs_dir / "transcript.jsonl"
+            full_tp = logs_dir / "transcript_full.jsonl"
+            compact_entries = [
+                {"step_index": 1, "type": "USER_INPUT", "content": "task"},
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python codex_bridge.py run --prompt x"}}],
+                },
+                {"step_index": 3, "type": "GENERIC", "truncated_fields": ["content"], "content": "truncated..."},
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "draft.md"}}],
+                },
+            ]
+            full_entries = list(compact_entries)
+            full_entries[2] = {
+                "step_index": 3,
+                "type": "GENERIC",
+                "content": '{"ok": true, "call_id": "c5", "orchestrator_gate": {"human_facing_files": ["draft.md"]}}',
+            }
+            compact_tp.write_text("\n".join(json.dumps(e) for e in compact_entries), encoding="utf-8")
+            full_tp.write_text("\n".join(json.dumps(e) for e in full_entries), encoding="utf-8")
+            trunc_res = qg.handle_hook_payload(
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                    "transcriptPath": str(compact_tp),
+                }
+            )
+            self.assertEqual(trunc_res.get("decision"), "continue")
+            self.assertIn("draft.md", trunc_res.get("reason", ""))
+
+        # 7. PreToolUse guard denies delegating rebuttal Word letter to Codex `run`, allows `review` & plotting
+        deny_res = qg.handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": 'python codex_bridge.py run --workdir . --prompt "重写审稿回信 response_letter.docx 全文"'
+                    },
+                },
+            }
+        )
+        self.assertEqual(deny_res.get("decision"), "deny")
+
+        allow_review = qg.handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": 'python codex_bridge.py review --workdir . --prompt "只读审计审稿回信 response_letter.docx 中的技术数据"'
+                    },
+                },
+            }
+        )
+        self.assertEqual(allow_review, {})
+
+        allow_plot = qg.handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": 'python codex_bridge.py run --workdir . --prompt "为回复审稿人用 matplotlib 画图 Fig2.png 并导出 SVG"'
+                    },
+                },
+            }
+        )
+        self.assertEqual(allow_plot, {})
+
+    def test_install_global_plugin_packages_rules_and_hooks(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import install_global as ig  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "codex-bridge"
+            ig.install_plugin(target, force=True)
+            self.assertTrue((target / "plugin.json").is_file())
+            self.assertTrue((target / "rules" / "AGENTS.md").is_file())
+            self.assertTrue((target / "hooks.json").is_file())
+            self.assertTrue((target / "hooks" / "quality_gate.py").is_file())
+            self.assertTrue((target / "skills" / "codex-bridge" / "SKILL.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

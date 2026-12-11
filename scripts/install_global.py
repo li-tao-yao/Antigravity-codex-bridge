@@ -59,15 +59,14 @@ def install_plugin(target_dir: Path, force: bool) -> None:
         if doc_src.exists():
             shutil.copy2(doc_src, target_dir / doc_name)
     shutil.copytree(SOURCE_SKILL_DIR, target_dir / "skills" / "codex-bridge", ignore=IGNORE_PATTERNS, dirs_exist_ok=True)
-    assets_src = REPO_ROOT / "assets"
-    if assets_src.exists():
-        shutil.copytree(assets_src, target_dir / "assets", ignore=IGNORE_PATTERNS, dirs_exist_ok=True)
-    mcp_cfg = REPO_ROOT / "mcp_config.json"
-    if mcp_cfg.exists():
-        shutil.copy2(mcp_cfg, target_dir / "mcp_config.json")
-    mcp_srv = REPO_ROOT / "mcp_server"
-    if mcp_srv.exists():
-        shutil.copytree(mcp_srv, target_dir / "mcp_server", ignore=IGNORE_PATTERNS, dirs_exist_ok=True)
+    for folder_name in ("rules", "hooks", "assets", "mcp_server"):
+        folder_src = REPO_ROOT / folder_name
+        if folder_src.exists():
+            shutil.copytree(folder_src, target_dir / folder_name, ignore=IGNORE_PATTERNS, dirs_exist_ok=True)
+    for file_name in ("hooks.json", "mcp_config.json"):
+        file_src = REPO_ROOT / file_name
+        if file_src.exists():
+            shutil.copy2(file_src, target_dir / file_name)
     ui_dist = REPO_ROOT / "ui" / "dist"
     if ui_dist.exists():
         shutil.copytree(ui_dist, target_dir / "ui" / "dist", ignore=IGNORE_PATTERNS, dirs_exist_ok=True)

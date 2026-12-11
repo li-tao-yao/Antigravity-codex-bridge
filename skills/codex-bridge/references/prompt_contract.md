@@ -1,6 +1,8 @@
-# Prompt Compilation, Review Feedback & Final-Polish Contract
+# Prompt Compilation, Review Feedback & Final-Authoring Contract
 
-This reference standardizes handoffs across the 5-stage **Gemini (Lead / Designer / Reviewer / Final Polisher) × Codex (Rigorous Executor / Read-Only Auditor)** workflow.
+This reference standardizes handoffs across the 5-stage **Gemini (Lead / Gatekeeper / Final Author) × Codex (Rigorous Engineering Executor / Read-Only Auditor)** workflow.
+
+> **Role Boundary Reminder**: Never dispatch final human-facing persuasive prose (rebuttal letters, academic narratives, executive reports, UX storytelling) directly to Codex as the finished deliverable. Use Codex for technical audits (`review`), math/code verification, data extraction, or structured engineering skeletons; Gemini authors and generates the final reader-facing copy in Stage 5.
 
 ---
 
@@ -10,11 +12,11 @@ Pass via `--stdin` or a temporary UTF-8 file in the conversation `scratch/` dire
 
 ```markdown
 ## Objective
-State the exact technical outcome, module, calculation, or artifact to produce in 1–2 sentences.
+State the exact technical outcome, engineering module, calculation, or intermediate draft artifact to produce in 1–2 sentences.
 
 ## Context & Inputs
 - Active workspace path and relevant input files (code, datasets, reference plots)
-- Locked domain parameters, formulas, or design decisions so Codex does not guess
+- Locked domain parameters, formulas, stance/goal constraints, or design decisions so Codex does not guess
 
 ## Interfaces & Editable Scope
 - Fixed interfaces, schemas, function signatures, or file naming conventions to satisfy
@@ -31,22 +33,22 @@ State the exact technical outcome, module, calculation, or artifact to produce i
 - Report real errors or blockers candidly; never fabricate execution results
 
 ## Output Discipline
-- Conform strictly to `codex_report.schema.json`; lead `core_conclusion` with direct findings and key numbers
-- Omit greetings, meta-narration, generic disclaimers, and unsolicited caveats
+- Conform strictly to `codex_report.schema.json`; keep the JSON report concise and factual (lead `core_conclusion` with direct findings and key numbers)
+- If producing a human-readable draft, follow its audience and explanatory-clarity needs—do NOT let terse JSON-report style make deliverable text choppy or unreadable
 ```
 
 ---
 
 ## 2. Gemini → Codex Review-Feedback Spec (`resume`, Max 2 Rounds)
 
-Use ONLY when Gemini's independent inspection finds **Blocking** defects. Hold non-blocking wording/aesthetic tweaks for Gemini's Stage 5 Final Polish Pass.
+Use whenever Gemini's Stage 3 independent inspection finds **Blocking** defects—including technical/math/code bugs, incomplete sibling edits, **OR** goal/stance/explanatory-logic failure. Hold purely stylistic prose/layout polish for Gemini's Stage 5 Final Authoring Pass.
 
 ```markdown
 ## Blocking Issues to Fix (Round <1|2> of 2)
 1. [Location: `<file>:<line or section>`]
-   - Defect: <exact wrong behavior, calculation error, broken interface, or missing requirement>
-   - Evidence: <test failure, measured value, diff inspection, or visual inspection result>
-   - Required Fix: <concrete target behavior>
+   - Defect: <exact wrong behavior, calculation error, missing requirement, or goal/explanatory-logic failure>
+   - Evidence: <test failure, measured value, diff inspection, or reader-perspective review finding>
+   - Required Fix: <concrete target behavior and communicative/technical outcome>
 2. ...
 
 ## Sibling Audit & Regression Guardrail
@@ -66,34 +68,37 @@ Use ONLY when Gemini's independent inspection finds **Blocking** defects. Hold n
 
 ## 3. Read-Only Technical Audit Spec (`review`)
 
-Use either (a) before executing a high-stakes design/plan (Plan Challenge) or (b) after Gemini makes non-trivial final logic edits (Final Rigor Gate). Runs under `read-only` sandbox with `codex_review.schema.json`.
+Use either (a) before executing a high-stakes design/plan or rebuttal strategy (Plan & Rigor Challenge) or (b) after Gemini makes non-trivial final logic edits (Final Rigor Gate). Runs under `read-only` sandbox with `codex_review.schema.json`.
 
 ```markdown
 ## Audit Target
-- Scope to inspect: <plan summary, target files, git diff, or calculation outputs>
+- Scope to inspect: <plan summary, target files, git diff, manuscript/data claims, or calculation outputs>
 - Original user goal & locked invariants: <1–3 bullets>
 
 ## Focus Areas
-- Mathematical/logical correctness, edge cases with concrete failure paths, interface compatibility, and sibling completeness
+- Mathematical/physical/logical correctness, edge cases with concrete failure paths, interface compatibility, and sibling completeness
 
 ## Two-Tier Severity Gate
-- `blocking_issues`: ONLY provable defects causing wrong results, broken contracts, data loss, crashes, or unmet requirements (must include exact location + concrete evidence).
+- `blocking_issues`: ONLY provable defects causing wrong results, contradictions, broken contracts, data loss, crashes, or unmet requirements (must include exact location + concrete evidence).
 - `advisory_notes`: Non-blocking suggestions or low-probability edge cases (never set `verdict: "request_changes"` for advisory items).
 ```
 
 ---
 
-## 4. Stage 5 Final Polish & Plain-Language Delivery Checklist (Gemini)
+## 4. Stage 5 Gemini Final Authoring, Full Polish & Plain-Language Delivery Checklist
 
-Before returning results to the user after Codex's output meets functional/rigor standards:
+Before returning results to the user after Codex's engineering substance passes Stage 3–4 (mechanically guarded by `hooks/quality_gate.py`):
 
-1. **Final Polish Pass (Gemini)**:
-   - Strip robotic/GPT-style wording, verbose explanations, and redundant labels from user-facing text, UI, figures, or reports.
-   - Refine visual clarity, typography, and readability without altering verified core logic.
-2. **Mandatory Regression Re-Check**:
-   - Re-run tests/scripts or re-inspect modified images/UI (`read_file`) to guarantee zero regressions from final edits.
+1. **Stage 3 4-Axis Sign-Off (No Rubber-Stamping)**:
+   - Confirmed technical accuracy (tests/math/files inspected directly).
+   - Confirmed **User-Goal & Stance Fit** (reads comfortably and genuinely serves the user's real communicative or engineering goal—not merely passing keyword assertions).
+2. **Gemini Final Authoring / Full Polish Pass**:
+   - For any human-facing document, prose, report, letter, presentation, or UI copy: **rewrite/regenerate the full reader-facing text and presentation directly as Gemini** so it reads naturally, persuasively, and comfortably. Never leave choppy/robotic GPT fragments behind or settle for patching 2–3 opening sentences.
+   - For code deliverables: remove redundant GPT boilerplate/defensive comments and refine user-facing logs/UI text without altering verified core logic.
+3. **Mandatory Post-Edit Regression Re-Check**:
+   - Re-run tests/scripts and visually re-inspect modified PDFs/figures/UI (`read_file`) **after** Gemini's final edits to guarantee zero regressions.
    - For high-stakes logic edits, optionally run `codex_bridge.py review` as a final read-only gate.
-3. **Plain-Language Delivery**:
+4. **Plain-Language Delivery**:
    - **Core Conclusion**: Direct answer and verified metrics upfront.
    - **Deliverables**: Clickable paths to created/modified files or figures.
    - **Material Assumptions / Blockers**: Only items that change interpretation or decisions (omit if none).

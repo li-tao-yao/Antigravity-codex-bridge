@@ -67,13 +67,32 @@ STATE_DIR_NAME = ".codex-bridge"
 DEFAULT_SCHEMA_PATH = SCRIPT_DIR.parent / "schemas" / "codex_report.schema.json"
 DEFAULT_REVIEW_SCHEMA_PATH = SCRIPT_DIR.parent / "schemas" / "codex_review.schema.json"
 
+HUMAN_FACING_EXTS = {
+    ".docx",
+    ".doc",
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".pptx",
+    ".pdf",
+    ".txt",
+    ".rst",
+    ".tex",
+    ".tsx",
+    ".jsx",
+    ".vue",
+    ".svelte",
+    ".css",
+}
+
 EXECUTION_CONTRACT_HEADER = """[EXECUTION CONTRACT — ORCHESTRATOR-TO-EXECUTOR]
-You are executing a delegated technical/scientific task inside a local workspace.
+You are executing a delegated technical/scientific engineering task inside a local workspace. Your output is an intermediate engineering work-in-progress subject to independent orchestrator review and final-authoring polish.
 Rules:
 1. Execute directly using workspace tools/scripts when authorized by the sandbox; prefer empirical execution and real measurements over speculation.
 2. Be thorough: when updating a rule, symbol, parameter, or behavior, inspect sibling occurrences across the scoped files so edits are never half-done.
-3. Output strictly factual engineering/scientific findings: numbers, equations, file paths, verification outcomes, and material assumptions only.
-4. Do NOT include conversational filler, greetings, meta-commentary, generic disclaimers, defensive caveats, or unsolicited lectures.
+3. Keep your JSON execution report strictly factual and concise: numbers, equations, file paths, verification outcomes, and material assumptions only. Omit greetings, meta-commentary, generic disclaimers, and defensive caveats in the JSON report.
+4. For any human-readable deliverable requested in the task spec, follow the audience, explanatory intent, and readability requirements explicitly — do NOT let the terse JSON-report style make deliverable prose choppy or unreadable.
 5. Distinguish clearly between actually executed/verified results and unverified estimates.
 6. If a concrete blocker or missing input prevents completion, stop cleanly and report the exact blocker in `blockers`.
 7. Follow the required JSON output schema strictly when provided.
@@ -83,12 +102,12 @@ Rules:
 REVISION_CONTRACT_HEADER = """[REVISION CONTRACT — ORCHESTRATOR REVIEW FEEDBACK]
 You are applying targeted revisions based on the orchestrator's independent inspection of your previous output.
 Rules:
-1. Fix EVERY blocking issue listed below with concrete code/data/artifact edits.
+1. Fix EVERY blocking issue listed below — including factual/code defects, missing sibling edits, and goal/stance/explanatory-logic gaps — with concrete edits.
 2. Inspect sibling occurrences of each defect class across the allowed scope so the same omission does not remain elsewhere.
 3. Where mechanically checkable, add or update a test, assertion, or check so this defect class cannot silently recur.
 4. Keep all items listed under `Keep Unchanged` intact; do not introduce regressions or unrelated rewrites.
 5. Re-run verification empirically and report measured before/after outcomes.
-6. Output strictly factual results following the required JSON schema; omit apologies, meta-narration, and boilerplate disclaimers.
+6. Keep your JSON execution report strictly factual following the required JSON schema; omit apologies, meta-narration, and boilerplate disclaimers.
 [REVIEW FEEDBACK]
 """
 
@@ -1174,6 +1193,37 @@ def execute_codex_turn(
         timeout_reason=timeout_reason,
     )
 
+    changed_entries = workspace_audit.get("changed_files") or []
+    changed_paths = [str(item.get("path") or "") for item in changed_entries if isinstance(item, dict) and item.get("path")]
+    human_facing_files = [
+        p for p in changed_paths if Path(p).suffix.lower() in HUMAN_FACING_EXTS
+    ]
+    requires_gate = (not is_review_phase) and ok
+    gate_checklist: list[str] = []
+    if requires_gate:
+        gate_checklist.append(
+            "Stage 3 Inspect: Read actual changed files/visuals and audit both technical accuracy AND user-goal/stance/readability fit (never rubber-stamp regex checks)."
+        )
+        gate_checklist.append(
+            f"Stage 4 Revise: If facts, completeness, or communicative goal/stance fail, bounce back via `codex_bridge.py resume` (max {max_review_rounds} rounds)."
+        )
+        if human_facing_files:
+            gate_checklist.append(
+                "Stage 5 Gemini Final Authoring (REQUIRED): Human-facing file(s) were touched by Codex — treat them as drafts only. Gemini must rewrite/regenerate the final reader-facing prose & layout end-to-end (no choppy GPT-ese, no superficial 2-sentence patches) and re-verify before replying."
+            )
+        else:
+            gate_checklist.append(
+                "Stage 5 Final Polish & Re-Check: Clean up boilerplate/UX copy if needed and re-run verification checks after any final Gemini edit."
+            )
+
+    orchestrator_gate: dict[str, Any] = {
+        "requires_gemini_review": requires_gate,
+        "requires_gemini_final_authoring": bool(requires_gate and human_facing_files),
+        "changed_file_count": len(changed_paths),
+        "human_facing_files": human_facing_files[:12],
+        "required_next_steps": gate_checklist,
+    }
+
     envelope: dict[str, Any] = {
         "ok": ok,
         "call_id": call_id,
@@ -1190,6 +1240,7 @@ def execute_codex_turn(
         "revision_round": revision_round,
         "max_review_rounds": max_review_rounds,
         "review_loop_warning": review_loop_warning,
+        "orchestrator_gate": orchestrator_gate,
         "timestamp": now_iso(),
         "duration_sec": duration_sec,
         "workdir": str(workdir),
