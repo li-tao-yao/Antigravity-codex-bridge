@@ -377,7 +377,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "2.1.0"},
+                        "clientInfo": {"name": "codex-bridge", "version": "2.2.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -701,10 +701,13 @@ class BridgeTelemetryStore:
         sandbox: str,
         ephemeral: bool,
         prompt_preview: str,
+        prompt_summary: str | None = None,
         phase: str | None = None,
         revision_round: int | None = None,
     ) -> None:
         now = time.time()
+        workdir_name = Path(workdir).name if workdir else ""
+        summary_text = (prompt_summary or prompt_preview or "").strip()[:240]
         entry = {
             "call_id": call_id,
             "pid": os.getpid(),
@@ -713,18 +716,35 @@ class BridgeTelemetryStore:
             "revision_round": revision_round,
             "alias": alias,
             "workdir": workdir,
+            "workdir_name": workdir_name,
             "model": model or "(codex config default)",
             "effort": effort or "(codex config default)",
             "sandbox": sandbox,
             "ephemeral": ephemeral,
             "status": "running",
+            "activity": "starting",
             "started_at": now_iso(),
             "started_at_ts": now,
             "updated_at_ts": now,
             "session_id": None,
             "current_step": "Starting Codex...",
+            "latest_thought": None,
+            "current_command": None,
+            "last_command": None,
+            "changed_files": [],
+            "metrics": {
+                "reasoning_steps": 0,
+                "commands_run": 0,
+                "commands_failed": 0,
+                "files_touched": 0,
+                "tool_calls": 0,
+                "web_searches": 0,
+                "images_generated": 0,
+            },
+            "usage": None,
             "steps": [{"ts": now_iso(), "kind": "start", "label": "Dispatched to local Codex"}],
             "prompt_preview": prompt_preview[:240],
+            "prompt_summary": summary_text,
         }
         with _file_lock(self.lock_file):
             active = self._prune_stale_active_unlocked(self._read_active_unlocked())
@@ -738,6 +758,14 @@ class BridgeTelemetryStore:
         session_id: str | None = None,
         step_kind: str | None = None,
         step_label: str | None = None,
+        activity: str | None = None,
+        latest_thought: str | None = None,
+        current_command: str | None = None,
+        clear_current_command: bool = False,
+        last_command: dict[str, Any] | None = None,
+        touched_files: list[dict[str, str]] | None = None,
+        inc_metrics: dict[str, int] | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         with _file_lock(self.lock_file):
             active = self._read_active_unlocked()
@@ -747,13 +775,54 @@ class BridgeTelemetryStore:
             entry["updated_at_ts"] = time.time()
             if session_id:
                 entry["session_id"] = session_id
+            if activity:
+                entry["activity"] = activity
+            if latest_thought:
+                entry["latest_thought"] = latest_thought[:220]
+            if current_command is not None:
+                entry["current_command"] = current_command[:180]
+            elif clear_current_command:
+                entry["current_command"] = None
+            if last_command is not None:
+                entry["last_command"] = last_command
+            if isinstance(usage, dict):
+                entry["usage"] = usage
+
+            metrics = entry.setdefault(
+                "metrics",
+                {
+                    "reasoning_steps": 0,
+                    "commands_run": 0,
+                    "commands_failed": 0,
+                    "files_touched": 0,
+                    "tool_calls": 0,
+                    "web_searches": 0,
+                    "images_generated": 0,
+                },
+            )
+            if inc_metrics:
+                for k, delta in inc_metrics.items():
+                    metrics[k] = int(metrics.get(k) or 0) + int(delta)
+
+            if touched_files:
+                existing_files: list[dict[str, str]] = list(entry.get("changed_files") or [])
+                by_path = {f.get("path"): f for f in existing_files if isinstance(f, dict) and f.get("path")}
+                for item in touched_files:
+                    p = item.get("path")
+                    if not p:
+                        continue
+                    by_path[p] = {"path": p, "status": item.get("status") or "modified"}
+                merged = list(by_path.values())[-50:]
+                entry["changed_files"] = merged
+                metrics["files_touched"] = len(by_path)
+
             if step_label:
-                entry["current_step"] = step_label
+                entry["current_step"] = step_label[:180]
                 steps = entry.setdefault("steps", [])
-                if not steps or steps[-1].get("label") != step_label:
-                    steps.append({"ts": now_iso(), "kind": step_kind or "step", "label": step_label})
-                    if len(steps) > 40:
-                        del steps[:-40]
+                if not steps or steps[-1].get("label") != step_label[:180]:
+                    steps.append({"ts": now_iso(), "kind": step_kind or "step", "label": step_label[:180]})
+                    if len(steps) > 60:
+                        del steps[:-60]
             self._write_active_unlocked(active)
 
     def finish_call(
@@ -769,11 +838,19 @@ class BridgeTelemetryStore:
         conclusion: str | None,
         error: str | None,
         run_dir: str,
+        verification: dict[str, Any] | None = None,
+        key_metrics: list[dict[str, Any]] | None = None,
+        review_summary: dict[str, Any] | None = None,
     ) -> None:
         with _file_lock(self.lock_file):
             active = self._read_active_unlocked()
             entry = active.pop(call_id, None) or {"call_id": call_id}
             self._write_active_unlocked(active)
+
+            final_files = changed_files[:50] if changed_files else list(entry.get("changed_files") or [])[:50]
+            metrics = dict(entry.get("metrics") or {})
+            if final_files:
+                metrics["files_touched"] = max(int(metrics.get("files_touched") or 0), len(final_files))
 
             record = {
                 "call_id": call_id,
@@ -782,6 +859,7 @@ class BridgeTelemetryStore:
                 "revision_round": entry.get("revision_round"),
                 "alias": entry.get("alias"),
                 "workdir": entry.get("workdir"),
+                "workdir_name": entry.get("workdir_name") or (Path(entry["workdir"]).name if entry.get("workdir") else ""),
                 "model": entry.get("model"),
                 "effort": entry.get("effort"),
                 "sandbox": entry.get("sandbox"),
@@ -793,11 +871,18 @@ class BridgeTelemetryStore:
                 "finished_at": now_iso(),
                 "finished_at_ts": time.time(),
                 "duration_sec": duration_sec,
-                "usage": usage,
-                "changed_files": changed_files[:50],
-                "steps": (entry.get("steps") or [])[-20:],
-                "conclusion": (conclusion or "")[:400],
-                "error": (error or "")[:400] if error else None,
+                "usage": usage or entry.get("usage"),
+                "changed_files": final_files,
+                "metrics": metrics,
+                "prompt_summary": entry.get("prompt_summary") or entry.get("prompt_preview") or "",
+                "latest_thought": entry.get("latest_thought"),
+                "last_command": entry.get("last_command"),
+                "verification": verification,
+                "key_metrics": (key_metrics or [])[:6],
+                "review_summary": review_summary,
+                "steps": (entry.get("steps") or [])[-30:],
+                "conclusion": (conclusion or "")[:500],
+                "error": (error or "")[:500] if error else None,
                 "run_dir": run_dir,
             }
             self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -836,6 +921,8 @@ class BridgeTelemetryStore:
         total_input = 0
         total_cached = 0
         total_output = 0
+        total_commands = 0
+        total_files_changed = 0
         by_model: dict[str, int] = {}
         for r in history:
             m = str(r.get("model") or "unknown")
@@ -845,6 +932,12 @@ class BridgeTelemetryStore:
                 total_input += int(u.get("input_tokens") or 0)
                 total_cached += int(u.get("cached_input_tokens") or 0)
                 total_output += int(u.get("output_tokens") or 0)
+            mt = r.get("metrics")
+            if isinstance(mt, dict):
+                total_commands += int(mt.get("commands_run") or 0)
+            cf = r.get("changed_files")
+            if isinstance(cf, list):
+                total_files_changed += len(cf)
 
         return {
             "telemetry_dir": str(self.base_dir),
@@ -858,6 +951,8 @@ class BridgeTelemetryStore:
                 "total_input_tokens": total_input,
                 "total_cached_input_tokens": total_cached,
                 "total_output_tokens": total_output,
+                "total_commands": total_commands,
+                "total_files_changed": total_files_changed,
                 "by_model": by_model,
             },
         }

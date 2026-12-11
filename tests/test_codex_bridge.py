@@ -270,6 +270,79 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertIn("[READ-ONLY AUDIT CONTRACT", cb.wrap_prompt("x", raw_mode=False, phase="review"))
         self.assertEqual(cb.wrap_prompt("raw text", raw_mode=True, phase="review"), "raw text")
 
+    def test_live_telemetry_extracts_reasoning_clean_commands_and_files(self) -> None:
+        self.assertEqual(
+            cb.clean_shell_command('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "python sim.py --steps 50"'),
+            "python sim.py --steps 50",
+        )
+        self.assertEqual(cb.clean_shell_command("/bin/bash -lc 'pytest -q tests/'"), "pytest -q tests/")
+        self.assertEqual(
+            cb.clean_reasoning_text("**Checking FFT boundary padding**\nMore details below"),
+            "Checking FFT boundary padding",
+        )
+        self.assertEqual(
+            cb.extract_prompt_summary("## Objective\nFit decay curve and verify residuals.\n\n## Inputs\n- data.csv"),
+            "Fit decay curve and verify residuals.",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            state = wd / "state"
+            store = bc.BridgeTelemetryStore(state)
+            store.start_call(
+                call_id="live-1",
+                mode="run",
+                phase="implement",
+                alias="sim-check",
+                workdir=str(wd),
+                model="gpt-6.2-astra",
+                effort="xhigh",
+                sandbox="workspace-write",
+                ephemeral=False,
+                prompt_preview="## Objective\nVerify solver",
+                prompt_summary="Verify solver",
+            )
+            events = [
+                {"type": "item.completed", "item": {"type": "reasoning", "text": "**Inspecting solver mesh**"}},
+                {
+                    "type": "item.started",
+                    "item": {"type": "command_execution", "command": '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "pytest -q"'},
+                },
+                {
+                    "type": "item.completed",
+                    "item": {"type": "command_execution", "command": '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "pytest -q"', "exit_code": 1},
+                },
+                {
+                    "type": "item.completed",
+                    "item": {"type": "file_change", "changes": [{"kind": "update", "path": str(wd / "src" / "solver.py")}]},
+                },
+                {
+                    "type": "item.completed",
+                    "item": {"type": "web_search", "query": "scipy solve_ivp stiff tolerances", "results": [{}, {}]},
+                },
+                {
+                    "type": "item.completed",
+                    "item": {"type": "mcp_tool_call", "server": "context7", "tool": "query-docs", "status": "completed"},
+                },
+            ]
+            for ev in events:
+                upd = cb.extract_live_event_update(ev, workdir=wd)
+                self.assertIsNotNone(upd)
+                store.update_call("live-1", **upd)
+
+            snap = store.read_snapshot(limit=5)
+            act = snap["active_calls"][0]
+            self.assertEqual(act["latest_thought"], "Inspecting solver mesh")
+            self.assertIsNone(act["current_command"])
+            self.assertEqual(act["last_command"], {"command": "pytest -q", "exit_code": 1})
+            self.assertEqual(act["changed_files"], [{"path": "src/solver.py", "status": "modified"}])
+            self.assertEqual(act["metrics"]["reasoning_steps"], 1)
+            self.assertEqual(act["metrics"]["commands_run"], 1)
+            self.assertEqual(act["metrics"]["commands_failed"], 1)
+            self.assertEqual(act["metrics"]["files_touched"], 1)
+            self.assertEqual(act["metrics"]["web_searches"], 1)
+            self.assertEqual(act["metrics"]["tool_calls"], 1)
+
     def test_review_subcommand_and_revision_loop_cap_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

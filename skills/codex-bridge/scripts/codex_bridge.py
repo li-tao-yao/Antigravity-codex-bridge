@@ -336,45 +336,256 @@ def _extract_id_from_obj(obj: Any) -> str | None:
     return None
 
 
-def describe_jsonl_milestone(evt: dict[str, Any]) -> tuple[str, str] | None:
-    """Convert a `codex exec --json` event into a concise human-readable progress milestone."""
+_SHELL_WRAPPER_RE = re.compile(
+    r'^(?:"[^"]*(?:pwsh|powershell|cmd|bash|zsh|sh)(?:\.exe)?"|'
+    r'(?:[A-Za-z]:\\[^\s]+\\|/[^\s]+/)?(?:pwsh|powershell|cmd|bash|zsh|sh)(?:\.exe)?)\s+'
+    r'(?:(?:-[A-Za-z]+|/[A-Za-z])\s+)*'
+    r'(?:-Command|-c|-lc|/c|/C)\s+',
+    re.IGNORECASE,
+)
+
+
+def clean_shell_command(raw_cmd: str, max_len: int = 120) -> str:
+    """Strip outer shell wrappers (pwsh/powershell/bash -lc) so live telemetry shows the real command."""
+    text = re.sub(r"\s+", " ", (raw_cmd or "").strip())
+    if not text:
+        return ""
+    stripped = _SHELL_WRAPPER_RE.sub("", text).strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+        stripped = stripped[1:-1].strip()
+    if len(stripped) > max_len:
+        return stripped[: max_len - 1].rstrip() + "…"
+    return stripped
+
+
+def clean_reasoning_text(raw_text: str, max_len: int = 160) -> str:
+    """Extract a crisp single-line summary from Codex reasoning items (strips Markdown bold)."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", first_line)
+    cleaned = re.sub(r"^[#>*\-\s]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def extract_prompt_summary(raw_prompt: str, max_len: int = 180) -> str:
+    """Extract the concise task objective from structured or plain-text prompts."""
+    lines = [ln.strip() for ln in (raw_prompt or "").splitlines()]
+    in_priority_section = False
+    priority_headers = ("objective", "audit target", "blocking issues", "user feedback")
+    candidate = ""
+    for ln in lines:
+        if not ln:
+            continue
+        if ln.startswith("#"):
+            hdr = ln.lstrip("#").strip().lower()
+            in_priority_section = any(h in hdr for h in priority_headers)
+            continue
+        if in_priority_section:
+            candidate = re.sub(r"^[-*0-9.)\s]+", "", ln).strip()
+            if candidate:
+                break
+    if not candidate:
+        for ln in lines:
+            if ln and not ln.startswith("#") and not ln.startswith("["):
+                candidate = re.sub(r"^[-*0-9.)\s]+", "", ln).strip()
+                if candidate:
+                    break
+    candidate = re.sub(r"\s+", " ", candidate).strip()
+    if len(candidate) > max_len:
+        return candidate[: max_len - 1].rstrip() + "…"
+    return candidate
+
+
+def normalize_rel_path(path_str: str, workdir: Path | None) -> str:
+    """Format a file path cleanly relative to workdir when possible."""
+    raw = (path_str or "").strip()
+    if not raw:
+        return ""
+    if workdir is not None:
+        try:
+            p = Path(raw)
+            if p.is_absolute():
+                return p.resolve().relative_to(workdir.resolve()).as_posix()
+            return p.as_posix()
+        except Exception:
+            pass
+    return raw.replace("\\", "/")
+
+
+def extract_live_event_update(evt: dict[str, Any], *, workdir: Path | None = None) -> dict[str, Any] | None:
+    """Extract structured live progress telemetry (activity, thought, command, files, counters) from a Codex JSONL event."""
     evt_type = str(evt.get("type", ""))
+    sid = _extract_id_from_obj(evt)
+
     if evt_type == "thread.started":
-        return "session", "Session initialized"
+        return {"session_id": sid, "activity": "starting", "step_kind": "session", "step_label": "Session initialized"}
     if evt_type == "turn.started":
-        return "thinking", "Codex reasoning started"
+        return {"session_id": sid, "activity": "thinking", "step_kind": "thinking", "step_label": "Analyzing task"}
     if evt_type == "turn.completed":
-        return "done", "Turn completed"
+        usage = evt.get("usage") if isinstance(evt.get("usage"), dict) else None
+        return {
+            "session_id": sid,
+            "activity": "finishing",
+            "step_kind": "done",
+            "step_label": "Turn completed",
+            "clear_current_command": True,
+            "usage": usage,
+        }
     if evt_type in ("error", "turn.failed", "stream_error"):
-        return "error", "Error reported by Codex"
+        msg = evt.get("message") or evt.get("error") or "Error reported by Codex"
+        if isinstance(msg, dict):
+            msg = msg.get("message") or json.dumps(msg, ensure_ascii=False)
+        return {
+            "session_id": sid,
+            "activity": "error",
+            "step_kind": "error",
+            "step_label": f"Error: {str(msg)[:140]}",
+            "clear_current_command": True,
+        }
 
     item = evt.get("item")
     if not isinstance(item, dict):
-        return None
+        return {"session_id": sid} if sid else None
+
     itype = str(item.get("type", ""))
+
     if evt_type == "item.started":
         if itype == "command_execution":
-            cmd_txt = str(item.get("command") or "").strip().replace("\n", " ")
-            return "command", f"Running command: {cmd_txt[:80]}" if cmd_txt else "Running shell command"
+            cmd_clean = clean_shell_command(str(item.get("command") or ""))
+            label = f"$ {cmd_clean}" if cmd_clean else "Running shell command"
+            return {
+                "session_id": sid,
+                "activity": "command",
+                "current_command": cmd_clean or "shell command",
+                "inc_metrics": {"commands_run": 1},
+                "step_kind": "command",
+                "step_label": label,
+            }
         if itype == "file_change":
-            return "file", "Modifying workspace files"
+            return {"session_id": sid, "activity": "editing", "step_kind": "file", "step_label": "Editing workspace files"}
         if itype in ("image_generation", "image_generation_call"):
-            return "image", "Generating image"
+            return {
+                "session_id": sid,
+                "activity": "image",
+                "inc_metrics": {"images_generated": 1},
+                "step_kind": "image",
+                "step_label": "Generating image",
+            }
         if itype == "mcp_tool_call":
-            tool_name = item.get("tool") or item.get("name") or "tool"
-            return "tool", f"Calling tool: {tool_name}"
+            srv = str(item.get("server") or "").strip()
+            tool_name = str(item.get("tool") or item.get("name") or "tool").strip()
+            full_tool = f"{srv}.{tool_name}" if srv else tool_name
+            return {
+                "session_id": sid,
+                "activity": "tool",
+                "step_kind": "tool",
+                "step_label": f"Tool: {full_tool}",
+            }
+        if itype == "web_search":
+            q = str(item.get("query") or "").strip()
+            return {
+                "session_id": sid,
+                "activity": "searching",
+                "step_kind": "search",
+                "step_label": f"Search: {q[:100]}" if q else "Searching web",
+            }
+
     elif evt_type == "item.completed":
         if itype == "reasoning":
-            return "thinking", "Reasoning step completed"
+            thought = clean_reasoning_text(str(item.get("text") or ""))
+            return {
+                "session_id": sid,
+                "activity": "thinking",
+                "latest_thought": thought or None,
+                "inc_metrics": {"reasoning_steps": 1},
+                "step_kind": "thinking",
+                "step_label": thought or "Reasoning step completed",
+            }
+        if itype == "command_execution":
+            cmd_clean = clean_shell_command(str(item.get("command") or ""))
+            exit_code = item.get("exit_code")
+            failed = isinstance(exit_code, int) and exit_code != 0
+            inc = {"commands_failed": 1} if failed else None
+            tag = f"exit {exit_code}" if isinstance(exit_code, int) else str(item.get("status") or "done")
+            label = f"{'✕' if failed else '✓'} ({tag}) {cmd_clean}" if cmd_clean else f"Command finished ({tag})"
+            return {
+                "session_id": sid,
+                "activity": "thinking",
+                "clear_current_command": True,
+                "last_command": {"command": cmd_clean, "exit_code": exit_code},
+                "inc_metrics": inc,
+                "step_kind": "command_err" if failed else "command_ok",
+                "step_label": label,
+            }
         if itype == "file_change":
             changes = item.get("changes")
-            if isinstance(changes, list) and changes:
-                paths = [str(c.get("path", "")) for c in changes[:3] if isinstance(c, dict) and c.get("path")]
-                if paths:
-                    return "file", f"Updated {', '.join(paths)}"
-            return "file", "File changes applied"
+            touched: list[dict[str, str]] = []
+            if isinstance(changes, list):
+                kind_map = {"add": "added", "create": "added", "update": "modified", "modify": "modified", "delete": "deleted", "remove": "deleted"}
+                for c in changes:
+                    if not isinstance(c, dict) or not c.get("path"):
+                        continue
+                    rel = normalize_rel_path(str(c["path"]), workdir)
+                    st = kind_map.get(str(c.get("kind") or "").lower(), "modified")
+                    touched.append({"path": rel, "status": st})
+            paths_preview = ", ".join(t["path"] for t in touched[:3])
+            label = f"Updated {paths_preview}" + (f" (+{len(touched) - 3})" if len(touched) > 3 else "") if touched else "File changes applied"
+            return {
+                "session_id": sid,
+                "activity": "editing",
+                "touched_files": touched or None,
+                "step_kind": "file",
+                "step_label": label,
+            }
+        if itype == "mcp_tool_call":
+            srv = str(item.get("server") or "").strip()
+            tool_name = str(item.get("tool") or item.get("name") or "tool").strip()
+            full_tool = f"{srv}.{tool_name}" if srv else tool_name
+            has_err = bool(item.get("error")) or str(item.get("status") or "").lower() == "failed"
+            return {
+                "session_id": sid,
+                "activity": "thinking",
+                "inc_metrics": {"tool_calls": 1},
+                "step_kind": "error" if has_err else "tool",
+                "step_label": f"{'✕' if has_err else '✓'} Tool: {full_tool}",
+            }
+        if itype == "web_search":
+            q = str(item.get("query") or "").strip()
+            res_list = item.get("results")
+            cnt = len(res_list) if isinstance(res_list, list) else 0
+            label = f"Searched: {q[:95]}" + (f" ({cnt})" if cnt else "") if q else "Web search completed"
+            return {
+                "session_id": sid,
+                "activity": "thinking",
+                "inc_metrics": {"web_searches": 1},
+                "step_kind": "search",
+                "step_label": label,
+            }
         if itype == "agent_message":
-            return "message", "Preparing structured report"
+            txt = str(item.get("text") or "").strip()
+            if txt and not txt.startswith("{"):
+                snippet = re.sub(r"\s+", " ", txt)[:140]
+                return {
+                    "session_id": sid,
+                    "activity": "writing",
+                    "step_kind": "message",
+                    "step_label": snippet,
+                }
+            return {"session_id": sid, "activity": "writing", "step_kind": "message", "step_label": "Preparing structured report"}
+
+    return {"session_id": sid} if sid else None
+
+
+def describe_jsonl_milestone(evt: dict[str, Any]) -> tuple[str, str] | None:
+    """Convert a `codex exec --json` event into a concise human-readable progress milestone."""
+    upd = extract_live_event_update(evt)
+    if upd and upd.get("step_label"):
+        return str(upd.get("step_kind") or "step"), str(upd["step_label"])
     return None
 
 
@@ -776,20 +987,15 @@ def execute_codex_turn(
         sandbox=effective_sandbox,
         ephemeral=effective_ephemeral,
         prompt_preview=raw_prompt,
+        prompt_summary=extract_prompt_summary(raw_prompt),
     )
 
     before_snap = snapshot_workspace(workdir)
 
     def _on_live_event(evt: dict[str, Any]) -> None:
-        sid = _extract_id_from_obj(evt)
-        milestone = describe_jsonl_milestone(evt)
-        if sid or milestone:
-            telemetry.update_call(
-                call_id,
-                session_id=sid,
-                step_kind=milestone[0] if milestone else None,
-                step_label=milestone[1] if milestone else None,
-            )
+        upd = extract_live_event_update(evt, workdir=workdir)
+        if upd:
+            telemetry.update_call(call_id, **upd)
 
     t0 = time.monotonic()
     exit_code, stdout_text, stderr_text, timed_out = _run_codex_streaming(
@@ -857,6 +1063,23 @@ def execute_codex_turn(
         final_conclusion = raw_last_message[:240]
     error_str = "\n".join(error_parts) if error_parts else None
 
+    verification_payload = None
+    key_metrics_payload = None
+    review_summary_payload = None
+    if isinstance(report_obj, dict):
+        if is_review_phase:
+            review_summary_payload = {
+                "verdict": report_obj.get("verdict"),
+                "blocking_count": len(report_obj.get("blocking_issues") or []),
+                "advisory_count": len(report_obj.get("advisory_notes") or []),
+                "checked_count": len(report_obj.get("checked_items") or []),
+            }
+        else:
+            if isinstance(report_obj.get("verification"), dict):
+                verification_payload = report_obj["verification"]
+            if isinstance(report_obj.get("key_metrics"), list):
+                key_metrics_payload = report_obj["key_metrics"][:6]
+
     telemetry.finish_call(
         call_id,
         ok=ok,
@@ -868,6 +1091,9 @@ def execute_codex_turn(
         conclusion=final_conclusion,
         error=error_str,
         run_dir=str(run_dir),
+        verification=verification_payload,
+        key_metrics=key_metrics_payload,
+        review_summary=review_summary_payload,
     )
 
     envelope: dict[str, Any] = {

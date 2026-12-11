@@ -13,6 +13,36 @@ export interface FileChange {
   status: string;
 }
 
+export interface CallMetrics {
+  reasoning_steps?: number;
+  commands_run?: number;
+  commands_failed?: number;
+  files_touched?: number;
+  tool_calls?: number;
+  web_searches?: number;
+  images_generated?: number;
+}
+
+export interface KeyMetric {
+  name: string;
+  value: string;
+  unit?: string;
+  note?: string;
+}
+
+export interface VerificationSummary {
+  verified?: boolean;
+  method?: string;
+  outcome?: string;
+}
+
+export interface ReviewSummary {
+  verdict?: string;
+  blocking_count?: number;
+  advisory_count?: number;
+  checked_count?: number;
+}
+
 export interface CallRecord {
   call_id: string;
   mode?: string;
@@ -20,6 +50,7 @@ export interface CallRecord {
   revision_round?: number | null;
   alias?: string;
   workdir?: string;
+  workdir_name?: string;
   model?: string;
   effort?: string;
   sandbox?: string;
@@ -27,11 +58,22 @@ export interface CallRecord {
   session_id?: string | null;
   ok?: boolean;
   status?: string;
+  activity?: string;
   started_at?: string;
+  started_at_ts?: number;
   finished_at?: string;
   elapsed_sec?: number;
   duration_sec?: number;
   current_step?: string;
+  prompt_summary?: string;
+  prompt_preview?: string;
+  latest_thought?: string | null;
+  current_command?: string | null;
+  last_command?: { command?: string; exit_code?: number | null } | null;
+  metrics?: CallMetrics;
+  verification?: VerificationSummary | null;
+  key_metrics?: KeyMetric[];
+  review_summary?: ReviewSummary | null;
   steps?: StepItem[];
   changed_files?: FileChange[];
   usage?: {
@@ -55,6 +97,8 @@ export interface Snapshot {
     total_input_tokens: number;
     total_cached_input_tokens: number;
     total_output_tokens: number;
+    total_commands?: number;
+    total_files_changed?: number;
     by_model: Record<string, number>;
   };
   config?: {
@@ -124,6 +168,11 @@ export function fmtTokens(n: number | undefined): string {
 
 export function fmtDuration(sec: number | undefined): string {
   const s = Math.max(0, Number(sec || 0));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
   if (s >= 60) {
     const m = Math.floor(s / 60);
     const r = Math.round(s % 60);
@@ -145,8 +194,8 @@ export function fmtResetCountdown(resetsAt: number | null | undefined, lang: Lan
   const hours = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
   if (lang === "zh") {
-    if (days > 0) return `${days}天 ${hours}小时后重置`;
-    if (hours > 0) return `${hours}小时 ${mins}分钟后重置`;
+    if (days > 0) return `${days}天${hours}小时后重置`;
+    if (hours > 0) return `${hours}小时${mins}分后重置`;
     return `${mins}分钟后重置`;
   }
   if (days > 0) return `resets in ${days}d ${hours}h`;
@@ -154,16 +203,13 @@ export function fmtResetCountdown(resetsAt: number | null | undefined, lang: Lan
   return `resets in ${mins}m`;
 }
 
-export function applyThemeFromContext(app: App): void {
-  const ctx = app.getHostContext();
-  if (!ctx) return;
-  if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.setAttribute("data-theme", ctx.theme);
-  }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
-  }
+export function normalizePhase(call: CallRecord): "implement" | "revise" | "review" | "explore" {
+  const p = call.phase;
+  if (p === "revise" || p === "review" || p === "explore" || p === "implement") return p;
+  if (call.mode === "resume") return "revise";
+  if (call.mode === "review") return "review";
+  if (call.mode === "fork") return "explore";
+  return "implement";
 }
 
 export function fmtPhaseLabel(
@@ -183,6 +229,82 @@ export function fmtPhaseLabel(
   if (key === "review") return "Review";
   if (key === "explore") return "Fork";
   return "Run";
+}
+
+export function fmtActivityLabel(activity: string | undefined, lang: Lang): string {
+  const mapZh: Record<string, string> = {
+    starting: "启动中",
+    thinking: "思考中",
+    command: "跑命令",
+    editing: "改文件",
+    searching: "联网检索",
+    tool: "调工具",
+    image: "生成图像",
+    writing: "整理报告",
+    finishing: "收尾中",
+    error: "报错",
+  };
+  const mapEn: Record<string, string> = {
+    starting: "Starting",
+    thinking: "Thinking",
+    command: "Running",
+    editing: "Editing",
+    searching: "Searching",
+    tool: "Tool",
+    image: "Imaging",
+    writing: "Reporting",
+    finishing: "Finishing",
+    error: "Error",
+  };
+  const key = activity || "thinking";
+  return lang === "zh" ? mapZh[key] || "运行中" : mapEn[key] || "Running";
+}
+
+export function deriveWorkdirName(call: CallRecord): string {
+  if (call.workdir_name) return call.workdir_name;
+  if (!call.workdir) return "";
+  const parts = call.workdir.replace(/\\/g, "/").replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || call.workdir;
+}
+
+export function deriveMetrics(call: CallRecord): Required<CallMetrics> {
+  const m = call.metrics || {};
+  const steps = call.steps || [];
+  const files = call.changed_files || [];
+  const reasoning = m.reasoning_steps ?? steps.filter((s) => s.kind === "thinking").length;
+  const commands = m.commands_run ?? steps.filter((s) => s.kind === "command" || s.kind === "command_ok" || s.kind === "command_err").length;
+  const failed = m.commands_failed ?? steps.filter((s) => s.kind === "command_err").length;
+  const touched = Math.max(m.files_touched ?? 0, files.length);
+  const tools = m.tool_calls ?? steps.filter((s) => s.kind === "tool").length;
+  const searches = m.web_searches ?? steps.filter((s) => s.kind === "search").length;
+  const images = m.images_generated ?? steps.filter((s) => s.kind === "image").length;
+  return {
+    reasoning_steps: reasoning,
+    commands_run: commands,
+    commands_failed: failed,
+    files_touched: touched,
+    tool_calls: tools,
+    web_searches: searches,
+    images_generated: images,
+  };
+}
+
+export function barTone(usedPercent: number): string {
+  if (usedPercent >= 88) return "err";
+  if (usedPercent >= 68) return "warn";
+  return "ok";
+}
+
+export function applyThemeFromContext(app: App): void {
+  const ctx = app.getHostContext();
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.setAttribute("data-theme", ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
 }
 
 export function detectInitialLang(app: App): Lang {

@@ -1,127 +1,61 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
+import { renderPhaseBadge, renderQuotaRibbon, renderRunCard, renderRunDetailBody } from "./components";
 import {
-  CallRecord,
   Lang,
+  QuotaPayload,
   Snapshot,
   applyThemeFromContext,
   detectInitialLang,
   esc,
   fmtDuration,
-  fmtPhaseLabel,
   fmtShortTime,
-  fmtTokens,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "2.1.0" }, {});
+const app = new App({ name: "Codex Status", version: "2.2.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
+let snapshotSyncedAt = Date.now();
+let quota: QuotaPayload | null = null;
 let loading = false;
 let pollTimer: number | null = null;
+let tickTimer: number | null = null;
+const expandedSteps = new Set<string>();
+const expandedRecent = new Set<string>();
 
 const TEXT = {
   zh: {
-    title: "Codex 执行状态",
+    title: "Codex 状态",
     refresh: "刷新",
     running: "运行中",
-    completed: "已完成",
-    failed: "失败",
     idle: "空闲",
-    noActive: "当前没有运行中的 Codex 任务。",
-    latest: "最近一次执行",
-    steps: "执行步骤",
-    files: "变更文件",
-    cacheMode: "会话模式",
-    ephemeralOn: "单次不留存",
-    ephemeralOff: "可续聊",
-    tokens: "Token",
+    noActive: "当前没有运行中的 Codex 任务。派发新任务后，这里会实时显示思考摘要、命令执行与文件改动。",
+    latest: "最近完成",
+    earlier: "更早记录",
+    ok: "完成",
+    fail: "失败",
+    session: "会话",
+    resumable: "可续聊",
+    ephemeral: "单次",
   },
   en: {
-    title: "Codex Status",
+    title: "Codex Console",
     refresh: "Refresh",
-    running: "Running",
-    completed: "Done",
-    failed: "Failed",
+    running: "Active",
     idle: "Idle",
-    noActive: "No active Codex task right now.",
-    latest: "Latest Completed Run",
-    steps: "Steps",
-    files: "Changed Files",
-    cacheMode: "Session",
-    ephemeralOn: "Ephemeral",
-    ephemeralOff: "Resumable",
-    tokens: "Tokens",
+    noActive: "No active Codex task. Live thoughts, shell commands, and touched files will stream here once dispatched.",
+    latest: "Latest Completed",
+    earlier: "Earlier Runs",
+    ok: "Done",
+    fail: "Failed",
+    session: "Session",
+    resumable: "Resumable",
+    ephemeral: "One-off",
   },
 };
 
-function renderCallCard(call: CallRecord, isActive: boolean): string {
-  const t = TEXT[lang];
-  const badgeCls = isActive ? "running" : call.ok ? "ok" : "err";
-  const badgeLbl = isActive ? t.running : call.ok ? t.completed : t.failed;
-  const elapsed = isActive ? fmtDuration(call.elapsed_sec) : fmtDuration(call.duration_sec);
-  const steps = (call.steps || []).slice(-8);
-  const files = call.changed_files || [];
-  const totalTok = call.usage
-    ? fmtTokens((call.usage.input_tokens || 0) + (call.usage.output_tokens || 0))
-    : null;
-  const phaseLbl = fmtPhaseLabel(call.phase, call.mode, call.revision_round, lang);
-
-  return `
-    <div class="card">
-      <div class="card-hdr">
-        <div class="card-title">${esc(call.alias || call.call_id)}</div>
-        <span class="badge ${badgeCls}"><span class="dot"></span>${esc(badgeLbl)} · ${esc(elapsed)}</span>
-      </div>
-      <div class="meta-row">
-        <span class="badge muted">${esc(phaseLbl)}</span>
-        <span class="mono">${esc(call.model)} / ${esc(call.effort)}</span>
-        <span>${esc(call.sandbox || "")}</span>
-        <span>${call.ephemeral ? t.ephemeralOn : t.ephemeralOff}</span>
-        ${totalTok ? `<span>${t.tokens}: ${esc(totalTok)}</span>` : ""}
-      </div>
-      <div class="bar-track" style="margin-bottom:8px;">
-        ${
-          isActive
-            ? `<div class="bar-fill indeterminate"></div>`
-            : `<div class="bar-fill ${call.ok ? "ok" : "err"}" style="width:100%;"></div>`
-        }
-      </div>
-      ${
-        isActive && call.current_step
-          ? `<div style="font-size:12px;margin-bottom:6px;">${esc(call.current_step)}</div>`
-          : ""
-      }
-      ${
-        !isActive && call.conclusion
-          ? `<div style="font-size:12px;margin-bottom:6px;">${esc(call.conclusion)}</div>`
-          : ""
-      }
-      ${call.error ? `<div class="err-text">${esc(call.error)}</div>` : ""}
-      ${
-        steps.length > 0
-          ? `<div class="muted" style="font-size:11px;margin-top:6px;">${t.steps} (${steps.length})</div>
-             <ul class="steps">
-               ${steps
-                 .map(
-                   (s) =>
-                     `<li><span class="step-time mono">${esc(fmtShortTime(s.ts))}</span><span class="step-text">${esc(s.label)}</span></li>`
-                 )
-                 .join("")}
-             </ul>`
-          : ""
-      }
-      ${
-        files.length > 0
-          ? `<div class="muted" style="font-size:11px;margin-top:8px;">${t.files} (${files.length})</div>
-             <div class="files">
-               ${files
-                 .slice(0, 12)
-                 .map((f) => `<span class="file-chip mono">${esc(f.status)} ${esc(f.path)}</span>`)
-                 .join("")}
-             </div>`
-          : ""
-      }
-    </div>
-  `;
+function liveElapsed(baseElapsed: number | undefined): number {
+  const delta = Math.max(0, (Date.now() - snapshotSyncedAt) / 1000);
+  return Math.round(((baseElapsed || 0) + delta) * 10) / 10;
 }
 
 function render(): void {
@@ -129,14 +63,17 @@ function render(): void {
   if (!root) return;
   const t = TEXT[lang];
   const active = snapshot?.active_calls || [];
-  const latest = snapshot?.recent_calls?.[0] || null;
+  const recent = snapshot?.recent_calls || [];
+  const latest = recent[0] || null;
+  const earlier = recent.slice(1, 5);
   const cfg = snapshot?.config;
 
   root.innerHTML = `
     <div class="wrap narrow">
       <div class="topbar">
-        <div class="title">
-          <span>${t.title}</span>
+        <div class="brand">
+          <span class="brand-mark">CB</span>
+          <span class="title">${t.title}</span>
           <span class="badge ${active.length ? "running" : "muted"}">
             <span class="dot"></span>${active.length ? `${active.length} ${t.running}` : t.idle}
           </span>
@@ -147,23 +84,56 @@ function render(): void {
         </div>
       </div>
 
+      ${renderQuotaRibbon(quota, lang)}
+
       ${
         active.length > 0
-          ? active.map((c) => renderCallCard(c, true)).join("")
+          ? active
+              .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), expandedSteps.has(c.call_id), lang))
+              .join("")
           : `<div class="card"><div class="empty">${t.noActive}</div></div>`
       }
 
       ${
         latest
-          ? `<div class="muted" style="font-size:11.5px;margin:10px 2px 6px;">${t.latest}</div>${renderCallCard(latest, false)}`
+          ? `<div class="section-hdr"><span>${t.latest}</span><span class="mono">${esc(fmtShortTime(latest.finished_at || latest.started_at))}</span></div>
+             ${renderRunCard(latest, false, null, expandedSteps.has(latest.call_id), lang)}`
+          : ""
+      }
+
+      ${
+        earlier.length > 0
+          ? `<div class="section-hdr"><span>${t.earlier}</span><span>${earlier.length}</span></div>
+             ${earlier
+               .map((r) => {
+                 const open = expandedRecent.has(r.call_id);
+                 return `
+                   <div class="recent-item">
+                     <button class="recent-btn" data-toggle-recent="${esc(r.call_id)}">
+                       <span class="card-title-group">
+                         <span class="row-chev">${open ? "▾" : "▸"}</span>
+                         <strong style="font-size:12px;">${esc(r.alias || r.call_id)}</strong>
+                         ${renderPhaseBadge(r, lang)}
+                       </span>
+                       <span class="badge ${r.ok ? "ok" : "err"} num">${r.ok ? t.ok : t.fail} · ${fmtDuration(r.duration_sec)}</span>
+                     </button>
+                     ${
+                       open
+                         ? `<div class="recent-body">${renderRunDetailBody(r, false, expandedSteps.has(r.call_id), lang)}</div>`
+                         : ""
+                     }
+                   </div>`;
+               })
+               .join("")}`
           : ""
       }
 
       ${
         cfg
-          ? `<div class="meta-row" style="margin-top:8px;padding:0 2px;">
-               <span>${t.cacheMode}: ${cfg.ephemeral ? t.ephemeralOn : t.ephemeralOff}</span>
-               <span class="mono">${esc(cfg.model)} / ${esc(cfg.effort)}</span>
+          ? `<div class="meta-pills" style="margin-top:10px;">
+               <span class="meta-pill">${t.session}: ${cfg.ephemeral ? t.ephemeral : t.resumable}</span>
+               <span class="meta-pill mono">${esc(cfg.model)} · ${esc(cfg.effort)}</span>
+               ${cfg.review_model ? `<span class="meta-pill mono">review: ${esc(cfg.review_model)}</span>` : ""}
              </div>`
           : ""
       }
@@ -175,14 +145,31 @@ function render(): void {
     render();
   });
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
-    void refreshSnapshot();
+    void refreshAll(true);
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-toggle-steps]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.toggleSteps || "";
+      if (!id) return;
+      if (expandedSteps.has(id)) expandedSteps.delete(id);
+      else expandedSteps.add(id);
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-toggle-recent]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.toggleRecent || "";
+      if (!id) return;
+      if (expandedRecent.has(id)) expandedRecent.delete(id);
+      else expandedRecent.add(id);
+      render();
+    });
   });
 }
 
 async function refreshSnapshot(): Promise<void> {
   if (loading) return;
   loading = true;
-  render();
   try {
     const res = await app.callServerTool({
       name: "codex_bridge_app_snapshot",
@@ -190,25 +177,58 @@ async function refreshSnapshot(): Promise<void> {
     });
     if (res?.structuredContent) {
       snapshot = res.structuredContent as unknown as Snapshot;
+      snapshotSyncedAt = Date.now();
     }
   } catch {
     // Keep last snapshot on transient cancellation
   } finally {
     loading = false;
+    schedulePoll();
     render();
   }
 }
 
+async function refreshQuota(force: boolean): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: "codex_bridge_app_quota",
+      arguments: { force },
+    });
+    if (res?.structuredContent) {
+      quota = res.structuredContent as unknown as QuotaPayload;
+      render();
+    }
+  } catch {
+    // Keep previous quota on transient error
+  }
+}
+
+async function refreshAll(forceQuota: boolean): Promise<void> {
+  await Promise.all([refreshSnapshot(), refreshQuota(forceQuota)]);
+}
+
 function schedulePoll(): void {
-  if (pollTimer !== null) window.clearInterval(pollTimer);
-  pollTimer = window.setInterval(() => {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  const hasActive = (snapshot?.active_calls?.length || 0) > 0;
+  const delay = hasActive ? 1800 : 5000;
+  pollTimer = window.setTimeout(() => {
     void refreshSnapshot();
-  }, 2500);
+  }, delay);
+}
+
+function startElapsedTicker(): void {
+  if (tickTimer !== null) window.clearInterval(tickTimer);
+  tickTimer = window.setInterval(() => {
+    if ((snapshot?.active_calls?.length || 0) > 0) {
+      render();
+    }
+  }, 1000);
 }
 
 app.ontoolresult = (result) => {
   if (result?.structuredContent) {
     snapshot = result.structuredContent as unknown as Snapshot;
+    snapshotSyncedAt = Date.now();
     render();
   }
 };
@@ -229,8 +249,8 @@ async function boot(): Promise<void> {
   applyThemeFromContext(app);
   lang = detectInitialLang(app);
   render();
-  await refreshSnapshot();
-  schedulePoll();
+  startElapsedTicker();
+  await refreshAll(false);
 }
 
 void boot();

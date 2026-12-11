@@ -33,7 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 
-SERVER_INFO = {"name": "codex-bridge-monitor", "version": "2.1.0"}
+SERVER_INFO = {"name": "codex-bridge-monitor", "version": "2.2.0"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"
