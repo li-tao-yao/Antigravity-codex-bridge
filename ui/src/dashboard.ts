@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { renderOutcomeBadges, renderPhaseBadge, renderRunCard, renderRunDetailBody } from "./components";
+import { renderOutcomeBadges, renderPhaseBadge, renderRunCard, renderRunDetailBody, renderStatusBadge } from "./components";
 import {
   CallRecord,
   Lang,
@@ -7,31 +7,30 @@ import {
   Snapshot,
   applyThemeFromContext,
   barTone,
-  deriveMetrics,
   deriveWorkdirName,
   detectInitialLang,
   esc,
   fmtBytes,
-  fmtDuration,
+  fmtDateTime,
   fmtResetCountdown,
-  fmtShortTime,
   fmtTokens,
+  isTimedOutCall,
   normalizePhase,
 } from "./shared";
 
-const app = new App({ name: "Codex Monitor", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "2.3.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let snapshotSyncedAt = Date.now();
 let quota: QuotaPayload | null = null;
 let busy = false;
-let filterTab: "all" | "implement" | "revise" | "review" | "failed" = "all";
+let filterTab: "all" | "implement" | "revise" | "review" | "issue" = "all";
 let selectedCallId: string | null = null;
-const expandedSteps = new Set<string>();
+const openTraces = new Set<string>();
 
 const TEXT = {
   zh: {
-    title: "Codex Monitor · 工作流与额度看板",
+    title: "Codex Monitor · 协作与额度看板",
     refresh: "刷新",
     clear: "清空历史",
     quotaTitle: "官方订阅额度",
@@ -44,30 +43,27 @@ const TEXT = {
     successRate: "成功率",
     tokens: "累计 Token",
     cacheHit: "缓存命中",
-    workload: "累计动作",
-    cmdsLbl: "命令",
+    workload: "累计产出",
     filesLbl: "文件改动",
+    cmdsLbl: "执行步数",
     codexCache: "Codex 本地缓存",
     sessionsLbl: "会话",
     sqliteLbl: "库",
     imagesLbl: "生图",
     activeTitle: "正在运行",
-    historyTitle: "调用历史（点击行查看详情）",
-    emptyHistory: "暂无调用记录。使用 /codex-bridge 执行任务后会自动出现在这里。",
+    historyTitle: "任务记录（点击展开详情）",
+    emptyHistory: "暂无任务记录。使用 /codex-bridge 执行任务后会自动出现在这里。",
     emptyFilter: "当前筛选下没有记录。",
     tabAll: "全部",
     tabImpl: "执行",
     tabRevise: "修改",
     tabReview: "审查",
-    tabFail: "失败",
+    tabIssue: "超时/异常",
     colTime: "时间",
-    colTask: "任务 / 阶段 / 目录",
+    colTask: "任务 / 工作目录",
     colModel: "模型 / 强度",
-    colWork: "命令 / 文件",
-    colDur: "耗时",
-    colStatus: "状态",
-    ok: "完成",
-    fail: "失败",
+    colFiles: "产出文件",
+    colStatus: "状态 / 耗时",
     running: "运行中",
     configTitle: "本机生效配置",
     sessionResumable: "可续聊",
@@ -87,30 +83,27 @@ const TEXT = {
     successRate: "Success",
     tokens: "Total Tokens",
     cacheHit: "Cache Hit",
-    workload: "Workload",
-    cmdsLbl: "cmds",
-    filesLbl: "files",
+    workload: "Output",
+    filesLbl: "files changed",
+    cmdsLbl: "steps",
     codexCache: "Codex Local Cache",
     sessionsLbl: "sessions",
     sqliteLbl: "db",
     imagesLbl: "images",
     activeTitle: "Active Tasks",
-    historyTitle: "Recent Runs (click row to inspect)",
+    historyTitle: "Run History (click to inspect)",
     emptyHistory: "No recorded runs yet. Tasks launched via /codex-bridge will appear here.",
     emptyFilter: "No matching runs for this filter.",
     tabAll: "All",
     tabImpl: "Run",
     tabRevise: "Revise",
     tabReview: "Review",
-    tabFail: "Failed",
-    colTime: "Time",
-    colTask: "Task / Phase / Workspace",
+    tabIssue: "Timeout/Fail",
+    colTime: "Date & Time",
+    colTask: "Task / Workspace",
     colModel: "Model / Effort",
-    colWork: "Cmds / Files",
-    colDur: "Duration",
-    colStatus: "Status",
-    ok: "Done",
-    fail: "Failed",
+    colFiles: "Files",
+    colStatus: "Status / Duration",
     running: "Active",
     configTitle: "Effective Local Config",
     sessionResumable: "Resumable",
@@ -150,7 +143,7 @@ function renderQuotaCard(): string {
       </div>
 
       <div>
-        <div style="display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 10px;margin-bottom:6px;">
+        <div style="display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 10px;margin-bottom:7px;">
           <div>
             <span class="quota-big">${primary.remaining_percent}%</span>
             <span class="muted" style="font-size:12px;margin-left:4px;">${t.remaining} · ${esc(primary.label)}</span>
@@ -183,7 +176,7 @@ function renderQuotaCard(): string {
           ? `<div class="quota-foot">
                ${byModel
                  .slice(0, 4)
-                 .map(([m, cnt]) => `<span class="meta-pill mono num">${esc(m)} × ${cnt}</span>`)
+                 .map(([m, cnt]) => `<span class="c-chip model">${esc(m)} × ${cnt}</span>`)
                  .join("")}
              </div>`
           : ""
@@ -194,7 +187,7 @@ function renderQuotaCard(): string {
 
 function matchesFilter(r: CallRecord): boolean {
   if (filterTab === "all") return true;
-  if (filterTab === "failed") return !r.ok;
+  if (filterTab === "issue") return !r.ok || isTimedOutCall(r);
   return normalizePhase(r) === filterTab;
 }
 
@@ -250,8 +243,8 @@ function render(): void {
           </div>
           <div class="stat-box">
             <div class="stat-lbl">${t.workload}</div>
-            <div class="stat-val">${s?.total_commands || 0} <span class="muted" style="font-size:12px;font-weight:500;">${t.cmdsLbl}</span></div>
-            <div class="stat-sub">${t.filesLbl}: ${s?.total_files_changed || 0}</div>
+            <div class="stat-val">${s?.total_files_changed || 0} <span class="muted" style="font-size:12px;font-weight:500;">${t.filesLbl}</span></div>
+            <div class="stat-sub">${t.cmdsLbl}: ${s?.total_commands || 0}</div>
           </div>
           <div class="stat-box">
             <div class="stat-lbl">${t.codexCache}</div>
@@ -265,7 +258,7 @@ function render(): void {
         active.length > 0
           ? `<div class="section-hdr"><span>${t.activeTitle}</span><span>${active.length}</span></div>
              ${active
-               .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), expandedSteps.has(c.call_id), lang))
+               .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), openTraces.has(c.call_id), lang))
                .join("")}`
           : ""
       }
@@ -280,7 +273,7 @@ function render(): void {
                 ["implement", t.tabImpl],
                 ["revise", t.tabRevise],
                 ["review", t.tabReview],
-                ["failed", t.tabFail],
+                ["issue", t.tabIssue],
               ] as const
             )
               .map(
@@ -303,8 +296,7 @@ function render(): void {
                          <th>${t.colTime}</th>
                          <th>${t.colTask}</th>
                          <th>${t.colModel}</th>
-                         <th>${t.colWork}</th>
-                         <th>${t.colDur}</th>
+                         <th>${t.colFiles}</th>
                          <th>${t.colStatus}</th>
                        </tr>
                      </thead>
@@ -312,32 +304,32 @@ function render(): void {
                        ${filtered
                          .map((r) => {
                            const isOpen = selectedCallId === r.call_id;
-                           const m = deriveMetrics(r);
                            const wd = deriveWorkdirName(r);
+                           const dt = fmtDateTime(r.finished_at || r.started_at, lang);
+                           const fcnt = (r.changed_files || []).length;
                            return `
                              <tr class="data-row ${isOpen ? "selected" : ""}" data-select-call="${esc(r.call_id)}">
-                               <td class="mono muted num">${esc(fmtShortTime(r.finished_at || r.started_at))}</td>
+                               <td><span class="c-chip time">${esc(dt)}</span></td>
                                <td>
                                  <div class="card-title-group">
                                    <span class="row-chev">${isOpen ? "▾" : "▸"}</span>
                                    <strong>${esc(r.alias || r.call_id)}</strong>
                                    ${renderPhaseBadge(r, lang)}
-                                   ${wd ? `<span class="meta-pill mono">${esc(wd)}</span>` : ""}
+                                   ${wd ? `<span class="c-chip dir">${esc(wd)}</span>` : ""}
                                  </div>
                                </td>
-                               <td class="mono">${esc(r.model)} · ${esc(r.effort)}</td>
-                               <td class="mono num muted">${m.commands_run} / ${m.files_touched}</td>
-                               <td class="mono num">${fmtDuration(r.duration_sec)}</td>
+                               <td><span class="c-chip model">${esc(r.model)} · ${esc(r.effort)}</span></td>
+                               <td class="mono num muted">${fcnt}</td>
                                <td>
                                  <div class="card-title-group">
-                                   <span class="badge ${r.ok ? "ok" : "err"}">${r.ok ? t.ok : t.fail}</span>
+                                   ${renderStatusBadge(r, false, null, lang)}
                                    ${renderOutcomeBadges(r, lang)}
                                  </div>
                                </td>
                              </tr>
                              ${
                                isOpen
-                                 ? `<tr class="detail-row"><td colspan="6"><div class="detail-panel">${renderRunDetailBody(r, false, expandedSteps.has(r.call_id), lang)}</div></td></tr>`
+                                 ? `<tr class="detail-row"><td colspan="5"><div class="detail-panel">${renderRunDetailBody(r, false, openTraces.has(r.call_id), lang)}</div></td></tr>`
                                  : ""
                              }`;
                          })
@@ -350,18 +342,16 @@ function render(): void {
 
       ${
         cfg
-          ? `<div class="card" style="padding:10px 14px;">
-               <div class="card-hdr" style="margin-bottom:6px;">
+          ? `<div class="card" style="padding:11px 14px;">
+               <div class="card-hdr" style="margin-bottom:7px;">
                  <div class="card-title" style="font-size:12px;">${t.configTitle}</div>
                  <span class="badge ${cfg.ephemeral ? "warn" : "ok"}">${cfg.ephemeral ? t.sessionEphemeral : t.sessionResumable}</span>
                </div>
-               <div class="meta-pills" style="margin-bottom:0;">
-                 <span class="meta-pill mono">exec: ${esc(cfg.model)} · ${esc(cfg.effort)}</span>
-                 ${cfg.review_model ? `<span class="meta-pill mono">review: ${esc(cfg.review_model)} · ${esc(cfg.review_effort || cfg.effort)}</span>` : ""}
-                 <span class="meta-pill mono">max_rounds=${esc(cfg.max_review_rounds ?? 2)}</span>
-                 <span class="meta-pill mono">sandbox=${esc(cfg.sandbox)}</span>
-                 <span class="meta-pill mono">prune_images=${String(cfg.prune_generated_images)}</span>
-                 <span class="meta-pill mono">auth=${esc(cfg.auth_guard)}</span>
+               <div class="files">
+                 <span class="c-chip model">exec: ${esc(cfg.model)} · ${esc(cfg.effort)}</span>
+                 ${cfg.review_model ? `<span class="c-chip model">review: ${esc(cfg.review_model)} · ${esc(cfg.review_effort || cfg.effort)}</span>` : ""}
+                 <span class="c-chip dir">sandbox=${esc(cfg.sandbox)}</span>
+                 <span class="c-chip time">idle_timeout=${esc(cfg.idle_timeout ?? 600)}s · max_rounds=${esc(cfg.max_review_rounds ?? 2)}</span>
                </div>
              </div>`
           : ""
@@ -392,13 +382,13 @@ function render(): void {
       render();
     });
   });
-  root.querySelectorAll<HTMLButtonElement>("[data-toggle-steps]").forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>("[data-toggle-trace]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      const id = btn.dataset.toggleSteps || "";
+      const id = btn.dataset.toggleTrace || "";
       if (!id) return;
-      if (expandedSteps.has(id)) expandedSteps.delete(id);
-      else expandedSteps.add(id);
+      if (openTraces.has(id)) openTraces.delete(id);
+      else openTraces.add(id);
       render();
     });
   });

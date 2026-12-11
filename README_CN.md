@@ -11,7 +11,7 @@
 - **质量优先的五阶段 Gemini × Codex 闭环（`v2.1`）**：Gemini 4 Neon 负责主控规划、方案设计、实查验收、定向反馈修改（`resume`，上限 2 轮防死循环）以及**最后一轮精修与回归复验**；Codex（GPT）负责接口清晰的成块严谨实现，并支持只读两级审查（`codex_bridge.py review`，严格区分阻断项与建议项）。
 - **复用现有双订阅，默认防误扣 API 费**：直接复用 Gemini 订阅（Antigravity）与 ChatGPT Plus/Pro 订阅（本机 `codex` CLI）；子进程默认剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，避免误走按量计费（如需开启传 `--allow-api-key` 或 `CODEX_BRIDGE_ALLOW_API_KEY=1`）。
 - **根治“不说人话 + 防御性输出”**：按阶段自动注入执行/修改/只读审查契约，配合 `--output-schema` 强制 Codex 返回结构化 JSON，并结合执行前后客观文件改动审计（Git 仓库用 SHA-1 + `diff --stat`，非 Git 科研目录自动走文件系统快照）。
-- **内置清爽版 MCP Apps 实时控制台与配额看板（`v2.2`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时控制台（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`），实时展示任务目标、思考摘要、剥离 Shell 包装的正在执行/最近命令与退出码、实时编辑文件、4 项动作计数、着色执行轨迹、官方订阅额度剩余百分比与倒计时，以及支持筛选与点击展开详情的调用历史。
+- **内置面向用户视角的 MCP Apps 实时面板与额度看板（`v2.3`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时面板（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`）；用独立色块清晰区分模型信息、当前工作目录与完整日期时间（如 `12月11日 16:49`），优先呈现人话任务摘要、实时思路、结论与产出文件（底层命令明细默认折叠可按需展开），并内置假死看门狗（`--idle-timeout`）与 Windows 沙箱 UTF-8 自动透传。
 - **稳健双通道架构（适配 `codex-cli 0.172.0+`）**：核心任务走稳定的 `codex exec` / `resume` / `fork`（完整保留 `--image` 传图、长任务后台自动唤醒与并发安全），仅在查询官方订阅额度时按需短连 `codex app-server --stdio` 的 `account/rateLimits/read`。
 - **质量优先的目录与缓存治理**：Codex `--workdir` 严格锚定当前 Antigravity 工作目录不乱跑；会话默认可续聊（`ephemeral=false`）保留在 Codex 默认 `$CODEX_HOME`，同时支持无损质量的 `--prune-generated-images` 与按需 `cleanup`。
 - **零第三方运行时依赖、跨平台兼容**：纯 Python 3.10+ 标准库，原生支持 Windows（含商店版/独立 CLI）、macOS（含 `Codex.app`）与 Linux。
@@ -88,6 +88,7 @@ python scripts/install_global.py --mode skill --force
 | `CODEX_BRIDGE_REVIEW_MODEL` | `review` 只读审查专用模型（未设时回退到 `MODEL`） | `gpt-6.2-sol` |
 | `CODEX_BRIDGE_REVIEW_EFFORT` | `review` 只读审查思考强度（未设时回退到 `EFFORT`） | `high` |
 | `CODEX_BRIDGE_MAX_REVIEW_ROUNDS` | 审查-修改循环上限（默认 `2`，超限提示升级给用户拍板） | `2` |
+| `CODEX_BRIDGE_IDLE_TIMEOUT` | 假死看门狗秒数（默认 `600`，有事件自动续期，绝不误杀健康长任务；`0` 关闭） | `600` |
 | `CODEX_BRIDGE_SANDBOX` | 默认沙箱策略（`read-only`/`workspace-write`/`danger-full-access`） | `workspace-write` |
 | `CODEX_BRIDGE_APPROVAL` | 沙箱内审批策略（默认 `never`） | `never` |
 | `CODEX_BRIDGE_EPHEMERAL` | 仅一次性扔掉的任务设为 `1`（默认 `false`，保证多轮审查续聊上下文完整） | `0` |

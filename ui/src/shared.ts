@@ -59,6 +59,7 @@ export interface CallRecord {
   ok?: boolean;
   status?: string;
   activity?: string;
+  timeout_reason?: string | null;
   started_at?: string;
   started_at_ts?: number;
   finished_at?: string;
@@ -107,6 +108,7 @@ export interface Snapshot {
     review_model?: string;
     review_effort?: string;
     max_review_rounds?: number;
+    idle_timeout?: number;
     sandbox: string;
     ephemeral: boolean;
     prune_generated_images: boolean;
@@ -187,6 +189,28 @@ export function fmtShortTime(iso: string | undefined): string {
   return m ? m[1] : iso.slice(0, 19);
 }
 
+/** Format ISO timestamp as human-friendly Month/Day + Hour:Min (e.g. `12月11日 16:49` or `Dec 11, 16:49`). */
+export function fmtDateTime(iso: string | undefined, lang: Lang): string {
+  if (!iso) return "—";
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return iso.slice(0, 16);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hhmm = `${m[4]}:${m[5]}`;
+  if (lang === "zh") {
+    return `${month}月${day}日 ${hhmm}`;
+  }
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[Math.max(0, Math.min(11, month - 1))]} ${day}, ${hhmm}`;
+}
+
+export function fmtCompactDateTime(iso: string | undefined): string {
+  if (!iso) return "—";
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return iso.slice(0, 16);
+  return `${Number(m[2])}/${Number(m[3])} ${m[4]}:${m[5]}`;
+}
+
 export function fmtResetCountdown(resetsAt: number | null | undefined, lang: Lang): string {
   if (!resetsAt) return "";
   const diffSec = Math.max(0, Math.floor(resetsAt - Date.now() / 1000));
@@ -212,6 +236,12 @@ export function normalizePhase(call: CallRecord): "implement" | "revise" | "revi
   return "implement";
 }
 
+export function isTimedOutCall(call: CallRecord): boolean {
+  if (call.status === "timed_out" || Boolean(call.timeout_reason)) return true;
+  const err = (call.error || "").toLowerCase();
+  return !call.ok && (err.includes("timed out") || err.includes("code 124") || err.includes("stalled"));
+}
+
 export function fmtPhaseLabel(
   phase: string | undefined,
   mode: string | undefined,
@@ -234,15 +264,15 @@ export function fmtPhaseLabel(
 export function fmtActivityLabel(activity: string | undefined, lang: Lang): string {
   const mapZh: Record<string, string> = {
     starting: "启动中",
-    thinking: "思考中",
-    command: "跑命令",
-    editing: "改文件",
+    thinking: "分析思考",
+    command: "运行脚本",
+    editing: "编辑文件",
     searching: "联网检索",
-    tool: "调工具",
+    tool: "调用工具",
     image: "生成图像",
-    writing: "整理报告",
+    writing: "整理结论",
     finishing: "收尾中",
-    error: "报错",
+    error: "遇到异常",
   };
   const mapEn: Record<string, string> = {
     starting: "Starting",
@@ -252,12 +282,51 @@ export function fmtActivityLabel(activity: string | undefined, lang: Lang): stri
     searching: "Searching",
     tool: "Tool",
     image: "Imaging",
-    writing: "Reporting",
+    writing: "Summarizing",
     finishing: "Finishing",
     error: "Error",
   };
   const key = activity || "thinking";
   return lang === "zh" ? mapZh[key] || "运行中" : mapEn[key] || "Running";
+}
+
+/** Clean noisy raw PowerShell/inline-Python step strings (including older telemetry records) into readable user steps. */
+export function humanizeSteps(steps: StepItem[] | undefined, lang: Lang): StepItem[] {
+  if (!steps || steps.length === 0) return [];
+  const out: StepItem[] = [];
+  for (const s of steps) {
+    const kind = s.kind || "step";
+    let label = (s.label || "").trim();
+    if (!label) continue;
+
+    // Skip raw pre-execution duplicate `$ ...` entries if next step reports its completion
+    if (kind === "command" && (label.includes("$OutputEncoding") || label.includes("pwsh.exe") || label.length > 90)) {
+      continue;
+    }
+
+    if (label.includes("$OutputEncoding") || label.includes("@'") || label.includes('@"') || label.includes("from pathlib import")) {
+      const failed = kind === "command_err" || label.startsWith("✕");
+      label = lang === "zh"
+        ? (failed ? "✕ 运行内联 Python 脚本失败（已自动重试）" : "✓ 运行 Python 数据/文件分析脚本")
+        : (failed ? "✕ Inline Python script failed" : "✓ Ran inline Python analysis script");
+    } else if (label === "Session initialized") {
+      label = lang === "zh" ? "建立 Codex 会话" : label;
+    } else if (label === "Dispatched to local Codex") {
+      label = lang === "zh" ? "派发至本地 Codex" : label;
+    } else if (label === "Analyzing task") {
+      label = lang === "zh" ? "开始分析任务目标" : label;
+    } else if (label === "Preparing structured report") {
+      label = lang === "zh" ? "整理结构化结果" : label;
+    } else if (label === "Turn completed") {
+      label = lang === "zh" ? "本轮执行结束" : label;
+    }
+
+    if (out.length > 0 && out[out.length - 1].label === label && out[out.length - 1].ts === s.ts) {
+      continue;
+    }
+    out.push({ ts: s.ts, kind, label });
+  }
+  return out;
 }
 
 export function deriveWorkdirName(call: CallRecord): string {
@@ -272,7 +341,7 @@ export function deriveMetrics(call: CallRecord): Required<CallMetrics> {
   const steps = call.steps || [];
   const files = call.changed_files || [];
   const reasoning = m.reasoning_steps ?? steps.filter((s) => s.kind === "thinking").length;
-  const commands = m.commands_run ?? steps.filter((s) => s.kind === "command" || s.kind === "command_ok" || s.kind === "command_err").length;
+  const commands = m.commands_run ?? steps.filter((s) => s.kind === "command_ok" || s.kind === "command_err").length;
   const failed = m.commands_failed ?? steps.filter((s) => s.kind === "command_err").length;
   const touched = Math.max(m.files_touched ?? 0, files.length);
   const tools = m.tool_calls ?? steps.filter((s) => s.kind === "tool").length;

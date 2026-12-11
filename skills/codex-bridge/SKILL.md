@@ -37,6 +37,7 @@ This skill structures collaboration between **Antigravity (Gemini 4 Neon)** and 
 - `CODEX_BRIDGE_MODEL` / `CODEX_BRIDGE_EFFORT`: default executor model & reasoning effort (unset -> Codex `config.toml`).
 - `CODEX_BRIDGE_REVIEW_MODEL` / `CODEX_BRIDGE_REVIEW_EFFORT`: optional dedicated reviewer tier for `review` (e.g., `gpt-6.2-sol` + `high`, escalating to `gpt-6.2-astra` + `xhigh` for high-stakes logic).
 - `CODEX_BRIDGE_MAX_REVIEW_ROUNDS`: revision-loop cap before escalating to the user (default `2`).
+- `CODEX_BRIDGE_IDLE_TIMEOUT`: stall-only watchdog in seconds (default `600` = terminates only if Codex emits zero output for 10 minutes; resets on every live event so healthy long tasks finish cleanly).
 - `CODEX_BRIDGE_SANDBOX` (default `workspace-write`; `review` defaults to `read-only`), `CODEX_BRIDGE_APPROVAL` (default `never`).
 - `CODEX_BRIDGE_EPHEMERAL` (default `false`; `resume`/`fork` always stay resumable unless `--ephemeral` is passed explicitly on CLI).
 - `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES` (lossless post-success cleanup of `$CODEX_HOME/generated_images/<session_id>`).
@@ -89,7 +90,8 @@ python "<skill_dir>/scripts/codex_bridge.py" list --workdir "<active_workspace_d
 python "<skill_dir>/scripts/codex_bridge.py" cleanup --workdir "<active_workspace_dir>"
 ```
 
-- For long-running tasks, dispatch via backgroundable terminal execution (`WaitMsBeforeAsync: 10000`, generous `NotificationTimeoutSeconds`); live steps stream automatically to the **Codex Status** (`aux_pane`) and **Codex Monitor** (`global`) dashboards.
+- **Never kill healthy long runs with short wall-clock `--timeout`**: Leave `--timeout 0` (the default) for substantial tasks! Rely on `--idle-timeout` (default `600s`, resets on every live event) plus Antigravity's non-destructive `NotificationTimeoutSeconds` (`600`–`900s`) so a healthy 10–25 minute task is never aborted right before finishing.
+- **Shard very large batch workloads**: When auditing >8 repositories, >50 large files, or multi-stage heavy pipelines, split into 2–3 concurrent `codex_bridge.py run` sessions (distinct `--name` aliases, ~5–8 items per batch) and synthesize in Gemini, rather than cramming everything into one monolithic turn.
 - Pass `--image "<path>"` (repeatable) whenever Codex needs to inspect figures, diagrams, or UI screenshots.
 
 ### Stage 3: Independent Gemini Inspection (Never Trust Summaries Blindly)

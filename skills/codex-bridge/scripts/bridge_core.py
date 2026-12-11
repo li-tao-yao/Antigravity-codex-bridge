@@ -377,7 +377,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "2.2.0"},
+                        "clientInfo": {"name": "codex-bridge", "version": "2.3.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -841,6 +841,7 @@ class BridgeTelemetryStore:
         verification: dict[str, Any] | None = None,
         key_metrics: list[dict[str, Any]] | None = None,
         review_summary: dict[str, Any] | None = None,
+        timeout_reason: str | None = None,
     ) -> None:
         with _file_lock(self.lock_file):
             active = self._read_active_unlocked()
@@ -880,6 +881,7 @@ class BridgeTelemetryStore:
                 "verification": verification,
                 "key_metrics": (key_metrics or [])[:6],
                 "review_summary": review_summary,
+                "timeout_reason": timeout_reason,
                 "steps": (entry.get("steps") or [])[-30:],
                 "conclusion": (conclusion or "")[:500],
                 "error": (error or "")[:500] if error else None,

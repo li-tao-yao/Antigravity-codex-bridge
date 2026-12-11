@@ -1,17 +1,17 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { renderPhaseBadge, renderQuotaRibbon, renderRunCard, renderRunDetailBody } from "./components";
+import { renderPhaseBadge, renderQuotaRibbon, renderRunCard, renderRunDetailBody, renderStatusBadge } from "./components";
 import {
   Lang,
   QuotaPayload,
   Snapshot,
   applyThemeFromContext,
+  deriveWorkdirName,
   detectInitialLang,
   esc,
-  fmtDuration,
-  fmtShortTime,
+  fmtDateTime,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Status", version: "2.3.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let snapshotSyncedAt = Date.now();
@@ -19,7 +19,7 @@ let quota: QuotaPayload | null = null;
 let loading = false;
 let pollTimer: number | null = null;
 let tickTimer: number | null = null;
-const expandedSteps = new Set<string>();
+const openTraces = new Set<string>();
 const expandedRecent = new Set<string>();
 
 const TEXT = {
@@ -28,25 +28,21 @@ const TEXT = {
     refresh: "刷新",
     running: "运行中",
     idle: "空闲",
-    noActive: "当前没有运行中的 Codex 任务。派发新任务后，这里会实时显示思考摘要、命令执行与文件改动。",
+    idleHint: "当前空闲 · 派发 Codex 任务后将在此实时显示进展",
     latest: "最近完成",
-    earlier: "更早记录",
-    ok: "完成",
-    fail: "失败",
+    earlier: "历史记录",
     session: "会话",
     resumable: "可续聊",
     ephemeral: "单次",
   },
   en: {
-    title: "Codex Console",
+    title: "Codex Status",
     refresh: "Refresh",
     running: "Active",
     idle: "Idle",
-    noActive: "No active Codex task. Live thoughts, shell commands, and touched files will stream here once dispatched.",
-    latest: "Latest Completed",
-    earlier: "Earlier Runs",
-    ok: "Done",
-    fail: "Failed",
+    idleHint: "Idle · Live progress will appear here once a Codex task runs",
+    latest: "Latest Run",
+    earlier: "History",
     session: "Session",
     resumable: "Resumable",
     ephemeral: "One-off",
@@ -65,7 +61,7 @@ function render(): void {
   const active = snapshot?.active_calls || [];
   const recent = snapshot?.recent_calls || [];
   const latest = recent[0] || null;
-  const earlier = recent.slice(1, 5);
+  const earlier = recent.slice(1, 6);
   const cfg = snapshot?.config;
 
   root.innerHTML = `
@@ -89,15 +85,15 @@ function render(): void {
       ${
         active.length > 0
           ? active
-              .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), expandedSteps.has(c.call_id), lang))
+              .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), openTraces.has(c.call_id), lang))
               .join("")
-          : `<div class="card"><div class="empty">${t.noActive}</div></div>`
+          : `<div class="idle-strip"><span class="dot" style="color:var(--ok);"></span><span>${t.idleHint}</span></div>`
       }
 
       ${
         latest
-          ? `<div class="section-hdr"><span>${t.latest}</span><span class="mono">${esc(fmtShortTime(latest.finished_at || latest.started_at))}</span></div>
-             ${renderRunCard(latest, false, null, expandedSteps.has(latest.call_id), lang)}`
+          ? `<div class="section-hdr"><span>${t.latest}</span></div>
+             ${renderRunCard(latest, false, null, openTraces.has(latest.call_id), lang)}`
           : ""
       }
 
@@ -107,19 +103,28 @@ function render(): void {
              ${earlier
                .map((r) => {
                  const open = expandedRecent.has(r.call_id);
+                 const wd = deriveWorkdirName(r);
+                 const dt = fmtDateTime(r.finished_at || r.started_at, lang);
                  return `
                    <div class="recent-item">
                      <button class="recent-btn" data-toggle-recent="${esc(r.call_id)}">
-                       <span class="card-title-group">
-                         <span class="row-chev">${open ? "▾" : "▸"}</span>
-                         <strong style="font-size:12px;">${esc(r.alias || r.call_id)}</strong>
-                         ${renderPhaseBadge(r, lang)}
-                       </span>
-                       <span class="badge ${r.ok ? "ok" : "err"} num">${r.ok ? t.ok : t.fail} · ${fmtDuration(r.duration_sec)}</span>
+                       <div class="recent-top">
+                         <span class="card-title-group">
+                           <span class="row-chev">${open ? "▾" : "▸"}</span>
+                           <strong style="font-size:12px;">${esc(r.alias || r.call_id)}</strong>
+                           ${renderPhaseBadge(r, lang)}
+                         </span>
+                         ${renderStatusBadge(r, false, null, lang)}
+                       </div>
+                       <div class="recent-chips">
+                         <span class="c-chip model">${esc(r.model || "—")}</span>
+                         ${wd ? `<span class="c-chip dir">${esc(wd)}</span>` : ""}
+                         <span class="c-chip time">${esc(dt)}</span>
+                       </div>
                      </button>
                      ${
                        open
-                         ? `<div class="recent-body">${renderRunDetailBody(r, false, expandedSteps.has(r.call_id), lang)}</div>`
+                         ? `<div class="recent-body">${renderRunDetailBody(r, false, openTraces.has(r.call_id), lang)}</div>`
                          : ""
                      }
                    </div>`;
@@ -130,10 +135,9 @@ function render(): void {
 
       ${
         cfg
-          ? `<div class="meta-pills" style="margin-top:10px;">
-               <span class="meta-pill">${t.session}: ${cfg.ephemeral ? t.ephemeral : t.resumable}</span>
-               <span class="meta-pill mono">${esc(cfg.model)} · ${esc(cfg.effort)}</span>
-               ${cfg.review_model ? `<span class="meta-pill mono">review: ${esc(cfg.review_model)}</span>` : ""}
+          ? `<div class="files" style="margin-top:10px;">
+               <span class="c-chip model">${esc(cfg.model)} · ${esc(cfg.effort)}</span>
+               <span class="c-chip dir">${t.session}: ${cfg.ephemeral ? t.ephemeral : t.resumable}</span>
              </div>`
           : ""
       }
@@ -147,12 +151,13 @@ function render(): void {
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     void refreshAll(true);
   });
-  root.querySelectorAll<HTMLButtonElement>("[data-toggle-steps]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.toggleSteps || "";
+  root.querySelectorAll<HTMLButtonElement>("[data-toggle-trace]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const id = btn.dataset.toggleTrace || "";
       if (!id) return;
-      if (expandedSteps.has(id)) expandedSteps.delete(id);
-      else expandedSteps.add(id);
+      if (openTraces.has(id)) openTraces.delete(id);
+      else openTraces.add(id);
       render();
     });
   });
@@ -173,14 +178,14 @@ async function refreshSnapshot(): Promise<void> {
   try {
     const res = await app.callServerTool({
       name: "codex_bridge_app_snapshot",
-      arguments: { limit: 10 },
+      arguments: { limit: 12 },
     });
     if (res?.structuredContent) {
       snapshot = res.structuredContent as unknown as Snapshot;
       snapshotSyncedAt = Date.now();
     }
   } catch {
-    // Keep last snapshot on transient cancellation
+    // Keep last snapshot on transient error
   } finally {
     loading = false;
     schedulePoll();
@@ -199,7 +204,7 @@ async function refreshQuota(force: boolean): Promise<void> {
       render();
     }
   } catch {
-    // Keep previous quota on transient error
+    // Keep previous quota
   }
 }
 

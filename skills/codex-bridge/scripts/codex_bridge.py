@@ -57,6 +57,7 @@ if hasattr(sys.stderr, "reconfigure"):
 DEFAULT_SANDBOX = "workspace-write"
 DEFAULT_APPROVAL = "never"
 DEFAULT_MAX_REVIEW_ROUNDS = 2
+DEFAULT_IDLE_TIMEOUT_SEC = 600
 
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
@@ -176,6 +177,9 @@ def resolve_defaults() -> dict[str, Any]:
         "review_effort": pick_str("CODEX_BRIDGE_REVIEW_EFFORT", "review_effort", None),
         "max_review_rounds": pick_int(
             "CODEX_BRIDGE_MAX_REVIEW_ROUNDS", "max_review_rounds", DEFAULT_MAX_REVIEW_ROUNDS, minimum=1
+        ),
+        "idle_timeout": pick_int(
+            "CODEX_BRIDGE_IDLE_TIMEOUT", "idle_timeout", DEFAULT_IDLE_TIMEOUT_SEC, minimum=0
         ),
         "sandbox": pick_str("CODEX_BRIDGE_SANDBOX", "sandbox", DEFAULT_SANDBOX),
         "approval": pick_str("CODEX_BRIDGE_APPROVAL", "approval", DEFAULT_APPROVAL),
@@ -344,18 +348,62 @@ _SHELL_WRAPPER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PS_PREAMBLE_RE = re.compile(
+    r"^(?:\$OutputEncoding\s*=\s*[^;\r\n]+[;\s]*|"
+    r"\[Console\]::(?:Output|Input)Encoding\s*=\s*[^;\r\n]+[;\s]*|"
+    r"chcp\s+65001[^;\r\n]*[;\s]*)+",
+    re.IGNORECASE,
+)
+
 
 def clean_shell_command(raw_cmd: str, max_len: int = 120) -> str:
-    """Strip outer shell wrappers (pwsh/powershell/bash -lc) so live telemetry shows the real command."""
+    """Strip outer shell wrappers, unmatched quotes, and PowerShell UTF-8 preambles."""
     text = re.sub(r"\s+", " ", (raw_cmd or "").strip())
     if not text:
         return ""
     stripped = _SHELL_WRAPPER_RE.sub("", text).strip()
     if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
         stripped = stripped[1:-1].strip()
+    elif stripped and stripped[0] in ("'", '"') and stripped.count(stripped[0]) % 2 == 1:
+        stripped = stripped[1:].strip()
+    stripped = _PS_PREAMBLE_RE.sub("", stripped).strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+        stripped = stripped[1:-1].strip()
     if len(stripped) > max_len:
         return stripped[: max_len - 1].rstrip() + "…"
     return stripped
+
+
+def summarize_command_for_user(clean_cmd: str) -> str:
+    """Turn verbose inline scripts into concise human-readable action labels while keeping short commands intact."""
+    c = (clean_cmd or "").strip()
+    if not c:
+        return "Shell command"
+    low = c.lower()
+    if any(tok in c for tok in ("@'", '@"', "import json", "from pathlib", "python -c", "python - <<")):
+        if "git" in low and "status" in low:
+            return "Python: check git workspace status"
+        if "pytest" in low or "unittest" in low:
+            return "Python: run verification tests"
+        return "Run inline Python script"
+    if re.match(r"^(?:py|python3?)\s+([^\s]+\.py)", c, flags=re.IGNORECASE):
+        m = re.match(r"^(?:py|python3?)\s+([^\s]+\.py)", c, flags=re.IGNORECASE)
+        assert m is not None
+        return f"Run {Path(m.group(1)).name}"
+    if re.match(r"^pytest\b", low) or "unittest" in low:
+        return "Run test suite"
+    if re.match(r"^git\s+(status|diff|log|rev-parse)\b", low):
+        sub = c.split()[1] if len(c.split()) > 1 else "inspect"
+        return f"Git {sub}"
+    if re.match(r"^(?:npm|pnpm|yarn)\s+run\s+(\S+)", low):
+        m = re.match(r"^(?:npm|pnpm|yarn)\s+run\s+(\S+)", low)
+        assert m is not None
+        return f"Run npm {m.group(1)}"
+    if re.match(r"^(?:get-childitem|gci|ls|dir|rg|grep|select-string)\b", low):
+        return "Scan workspace files"
+    if len(c) > 64:
+        return c[:63].rstrip() + "…"
+    return c
 
 
 def clean_reasoning_text(raw_text: str, max_len: int = 160) -> str:
@@ -457,14 +505,12 @@ def extract_live_event_update(evt: dict[str, Any], *, workdir: Path | None = Non
     if evt_type == "item.started":
         if itype == "command_execution":
             cmd_clean = clean_shell_command(str(item.get("command") or ""))
-            label = f"$ {cmd_clean}" if cmd_clean else "Running shell command"
+            cmd_short = summarize_command_for_user(cmd_clean)
             return {
                 "session_id": sid,
                 "activity": "command",
-                "current_command": cmd_clean or "shell command",
+                "current_command": cmd_short,
                 "inc_metrics": {"commands_run": 1},
-                "step_kind": "command",
-                "step_label": label,
             }
         if itype == "file_change":
             return {"session_id": sid, "activity": "editing", "step_kind": "file", "step_label": "Editing workspace files"}
@@ -508,16 +554,17 @@ def extract_live_event_update(evt: dict[str, Any], *, workdir: Path | None = Non
             }
         if itype == "command_execution":
             cmd_clean = clean_shell_command(str(item.get("command") or ""))
+            cmd_short = summarize_command_for_user(cmd_clean)
             exit_code = item.get("exit_code")
             failed = isinstance(exit_code, int) and exit_code != 0
             inc = {"commands_failed": 1} if failed else None
             tag = f"exit {exit_code}" if isinstance(exit_code, int) else str(item.get("status") or "done")
-            label = f"{'✕' if failed else '✓'} ({tag}) {cmd_clean}" if cmd_clean else f"Command finished ({tag})"
+            label = f"{'✕' if failed else '✓'} {cmd_short}" + (f" ({tag})" if failed else "")
             return {
                 "session_id": sid,
                 "activity": "thinking",
                 "clear_current_command": True,
-                "last_command": {"command": cmd_clean, "exit_code": exit_code},
+                "last_command": {"command": cmd_short, "exit_code": exit_code},
                 "inc_metrics": inc,
                 "step_kind": "command_err" if failed else "command_ok",
                 "step_label": label,
@@ -714,6 +761,8 @@ def build_codex_command(
         is_windows = (platform_name or os.name) == "nt"
         path_key = "Path" if is_windows else "PATH"
         config_overrides.append(f"shell_environment_policy.set.{path_key}={json.dumps(inherit_path)}")
+        config_overrides.append('shell_environment_policy.set.PYTHONUTF8="1"')
+        config_overrides.append('shell_environment_policy.set.PYTHONIOENCODING="utf-8"')
     if extra_configs:
         config_overrides.extend(extra_configs)
 
@@ -766,9 +815,10 @@ def _run_codex_streaming(
     workdir: Path,
     env: dict[str, str],
     timeout_sec: int,
+    idle_timeout_sec: int = 0,
     on_event: Any = None,
-) -> tuple[int, str, str, bool]:
-    """Execute Codex via Popen, streaming JSONL events to `on_event` while safely draining stderr."""
+) -> tuple[int, str, str, str | None]:
+    """Execute Codex via Popen, streaming JSONL events with wall-clock and idle-stall watchdogs."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -783,7 +833,10 @@ def _run_codex_streaming(
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
-    timed_out = False
+    timeout_reason: str | None = None
+    stop_watch = threading.Event()
+    started_at = time.monotonic()
+    last_activity = [started_at]
 
     def _drain_stderr() -> None:
         assert proc.stderr is not None
@@ -803,29 +856,36 @@ def _run_codex_streaming(
             except OSError:
                 pass
 
+    def _watchdog() -> None:
+        nonlocal timeout_reason
+        while not stop_watch.wait(0.5):
+            now = time.monotonic()
+            if timeout_sec and timeout_sec > 0 and (now - started_at) >= float(timeout_sec):
+                timeout_reason = "wall_clock"
+            elif idle_timeout_sec and idle_timeout_sec > 0 and (now - last_activity[0]) >= float(idle_timeout_sec):
+                timeout_reason = "idle_stall"
+            if timeout_reason is not None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                return
+
     err_thread = threading.Thread(target=_drain_stderr, daemon=True)
     in_thread = threading.Thread(target=_feed_stdin, daemon=True)
     err_thread.start()
     in_thread.start()
 
-    timer: threading.Timer | None = None
-    if timeout_sec and timeout_sec > 0:
-        def _kill_on_timeout() -> None:
-            nonlocal timed_out
-            timed_out = True
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-
-        timer = threading.Timer(float(timeout_sec), _kill_on_timeout)
-        timer.daemon = True
-        timer.start()
+    watch_thread: threading.Thread | None = None
+    if (timeout_sec and timeout_sec > 0) or (idle_timeout_sec and idle_timeout_sec > 0):
+        watch_thread = threading.Thread(target=_watchdog, daemon=True)
+        watch_thread.start()
 
     try:
         assert proc.stdout is not None
         with proc.stdout:
             for line in proc.stdout:
+                last_activity[0] = time.monotonic()
                 stdout_lines.append(line)
                 if on_event is not None:
                     s = line.strip()
@@ -838,13 +898,14 @@ def _run_codex_streaming(
                             pass
         proc.wait()
     finally:
-        if timer is not None:
-            timer.cancel()
+        stop_watch.set()
+        if watch_thread is not None:
+            watch_thread.join(timeout=2.0)
         in_thread.join(timeout=2.0)
         err_thread.join(timeout=2.0)
 
-    exit_code = 124 if timed_out else int(proc.returncode or 0)
-    return exit_code, "".join(stdout_lines), "".join(stderr_lines), timed_out
+    exit_code = 124 if timeout_reason else int(proc.returncode or 0)
+    return exit_code, "".join(stdout_lines), "".join(stderr_lines), timeout_reason
 
 
 def execute_codex_turn(
@@ -997,15 +1058,21 @@ def execute_codex_turn(
         if upd:
             telemetry.update_call(call_id, **upd)
 
+    effective_idle_timeout = (
+        int(args.idle_timeout) if getattr(args, "idle_timeout", None) is not None else int(defaults["idle_timeout"])
+    )
+
     t0 = time.monotonic()
-    exit_code, stdout_text, stderr_text, timed_out = _run_codex_streaming(
+    exit_code, stdout_text, stderr_text, timeout_reason = _run_codex_streaming(
         cmd,
         prompt_text=final_prompt,
         workdir=workdir,
         env=env,
         timeout_sec=int(args.timeout or 0),
+        idle_timeout_sec=effective_idle_timeout,
         on_event=_on_live_event,
     )
+    timed_out = timeout_reason is not None
     duration_sec = round(time.monotonic() - t0, 2)
     workspace_audit = diff_workspace_snapshot(workdir, before_snap)
 
@@ -1035,8 +1102,15 @@ def execute_codex_turn(
 
     ok = (exit_code == 0) and (not timed_out) and bool(raw_last_message)
     error_parts: list[str] = []
+    changed_count = len(workspace_audit.get("changed_files") or [])
     if timed_out:
-        error_parts.append(f"Codex execution timed out after {args.timeout}s.")
+        if timeout_reason == "idle_stall":
+            msg = f"Codex stalled with no activity for {effective_idle_timeout}s."
+        else:
+            msg = f"Codex hit wall-clock timeout after {args.timeout}s while still active."
+        if changed_count > 0:
+            msg += f" ({changed_count} file(s) already written to workspace; resumable if non-ephemeral.)"
+        error_parts.append(msg)
     if exit_code != 0:
         error_parts.append(f"Codex exited with code {exit_code}.")
     if parsed["errors"]:
@@ -1051,7 +1125,10 @@ def execute_codex_turn(
     if ok and effective_prune_images and resolved_session_id:
         pruned_images = prune_session_generated_images(resolved_session_id)
 
-    if isinstance(report_obj, dict):
+    if timed_out:
+        final_status = "timed_out"
+        final_conclusion = raw_last_message[:240] if raw_last_message else ""
+    elif isinstance(report_obj, dict):
         if is_review_phase:
             final_status = report_obj.get("verdict") or ("completed" if ok else "failed")
             final_conclusion = report_obj.get("summary") or raw_last_message[:240]
@@ -1094,6 +1171,7 @@ def execute_codex_turn(
         verification=verification_payload,
         key_metrics=key_metrics_payload,
         review_summary=review_summary_payload,
+        timeout_reason=timeout_reason,
     )
 
     envelope: dict[str, Any] = {
@@ -1102,6 +1180,7 @@ def execute_codex_turn(
         "mode": mode,
         "phase": effective_phase,
         "exit_code": exit_code,
+        "timeout_reason": timeout_reason,
         "session_alias": alias,
         "session_id": resolved_session_id,
         "ephemeral": effective_ephemeral,
@@ -1412,6 +1491,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "review_model": defaults["review_model"] or eff_model or "(codex config default)",
             "review_effort": defaults["review_effort"] or eff_effort or "(codex config default)",
             "max_review_rounds": defaults["max_review_rounds"],
+            "idle_timeout": defaults["idle_timeout"],
             "sandbox": eff_sandbox,
             "approval": eff_approval,
             "ephemeral": defaults["ephemeral"],
@@ -1542,7 +1622,18 @@ def add_common_exec_args(parser: argparse.ArgumentParser) -> None:
         choices=VALID_PHASES,
         help="Workflow phase tag for telemetry & contract selection (implement/revise/review/explore)",
     )
-    parser.add_argument("--timeout", type=int, default=0, help="Optional timeout in seconds (0 = no timeout)")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=0,
+        help="Optional hard wall-clock timeout in seconds (default: 0 = disabled; prefer --idle-timeout for long runs)",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=None,
+        help=f"Stall watchdog: terminate only if Codex emits zero output for N seconds (default: {DEFAULT_IDLE_TIMEOUT_SEC}; 0 = disabled; env: CODEX_BRIDGE_IDLE_TIMEOUT)",
+    )
     parser.add_argument("-c", "--config", action="append", default=[], help="Extra Codex -c key=value overrides")
     parser.add_argument("--codex-bin", default=None, help="Explicit path to codex executable (env: CODEX_BRIDGE_CODEX_BIN)")
 

@@ -163,6 +163,8 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertIn('model_reasoning_effort="xhigh"', cmd_win)
             self.assertIn("--ephemeral", cmd_win)
             self.assertIn(r'shell_environment_policy.set.Path="C:\\Python314;C:\\Windows\\System32"', cmd_win)
+            self.assertIn('shell_environment_policy.set.PYTHONUTF8="1"', cmd_win)
+            self.assertIn('shell_environment_policy.set.PYTHONIOENCODING="utf-8"', cmd_win)
 
             cmd_posix = cb.build_codex_command(
                 codex_bin="codex",
@@ -237,6 +239,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             "CODEX_BRIDGE_REVIEW_MODEL": "gpt-6.2-astra",
             "CODEX_BRIDGE_REVIEW_EFFORT": "medium",
             "CODEX_BRIDGE_MAX_REVIEW_ROUNDS": "3",
+            "CODEX_BRIDGE_IDLE_TIMEOUT": "450",
             "CODEX_BRIDGE_SANDBOX": "read-only",
             "CODEX_BRIDGE_EPHEMERAL": "true",
             "CODEX_BRIDGE_PRUNE_GENERATED_IMAGES": "1",
@@ -259,6 +262,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertEqual(d["review_model"], "gpt-6.2-astra")
         self.assertEqual(d["review_effort"], "medium")
         self.assertEqual(d["max_review_rounds"], 3)
+        self.assertEqual(d["idle_timeout"], 450)
         self.assertEqual(d["sandbox"], "read-only")
         self.assertTrue(d["ephemeral"])
         self.assertTrue(d["prune_generated_images"])
@@ -276,6 +280,17 @@ class CodexBridgeUnitTests(unittest.TestCase):
             "python sim.py --steps 50",
         )
         self.assertEqual(cb.clean_shell_command("/bin/bash -lc 'pytest -q tests/'"), "pytest -q tests/")
+        self.assertEqual(
+            cb.clean_shell_command(
+                "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command '$OutputEncoding = [Text.UTF8Encoding]::new($false); python run.py"
+            ),
+            "python run.py",
+        )
+        self.assertEqual(
+            cb.summarize_command_for_user('@"\nimport json\nfrom pathlib import Path\n"@ | python -'),
+            "Run inline Python script",
+        )
+        self.assertEqual(cb.summarize_command_for_user("pytest -q tests/"), "Run test suite")
         self.assertEqual(
             cb.clean_reasoning_text("**Checking FFT boundary padding**\nMore details below"),
             "Checking FFT boundary padding",
@@ -334,7 +349,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             act = snap["active_calls"][0]
             self.assertEqual(act["latest_thought"], "Inspecting solver mesh")
             self.assertIsNone(act["current_command"])
-            self.assertEqual(act["last_command"], {"command": "pytest -q", "exit_code": 1})
+            self.assertEqual(act["last_command"], {"command": "Run test suite", "exit_code": 1})
             self.assertEqual(act["changed_files"], [{"path": "src/solver.py", "status": "modified"}])
             self.assertEqual(act["metrics"]["reasoning_steps"], 1)
             self.assertEqual(act["metrics"]["commands_run"], 1)
@@ -342,6 +357,20 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(act["metrics"]["files_touched"], 1)
             self.assertEqual(act["metrics"]["web_searches"], 1)
             self.assertEqual(act["metrics"]["tool_calls"], 1)
+
+    def test_idle_timeout_watchdog_triggers_on_stalled_process(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            code, _, _, reason = cb._run_codex_streaming(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                prompt_text="hi",
+                workdir=wd,
+                env=dict(os.environ),
+                timeout_sec=0,
+                idle_timeout_sec=1,
+            )
+            self.assertEqual(code, 124)
+            self.assertEqual(reason, "idle_stall")
 
     def test_review_subcommand_and_revision_loop_cap_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
