@@ -34,6 +34,8 @@ except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 USER_CONFIG_FILENAME = ".codex-bridge.json"
+FLAGSHIP_POLICIES = {"latest-flagship", "latest-astra"}
+WORKER_EFFORTS = ("high", "xhigh", "max", "ultra", "persistent")
 _MAX_HASH_BYTES = 2 * 1024 * 1024
 _MAX_NON_GIT_SCAN_FILES = 2500
 _IGNORED_SCAN_DIRS = {".git", ".codex-bridge", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"}
@@ -189,8 +191,9 @@ def read_codex_models_catalog(
     *,
     codex_bin: str | None = None,
     allow_cli_fallback: bool = True,
+    refresh: bool = False,
 ) -> dict[str, Any]:
-    """Read local Codex default model/effort and available models catalog without any network call."""
+    """Read the account catalog, optionally refreshing it through the installed CLI."""
     base = codex_home or get_codex_home()
     defaults = _read_config_toml_defaults(base / "config.toml")
 
@@ -206,11 +209,18 @@ def read_codex_models_catalog(
         except (OSError, ValueError):
             pass
 
-    if not raw_models and allow_cli_fallback:
+    stale = False
+    if raw_models and allow_cli_fallback:
+        try:
+            stale = time.time() - cache_path.stat().st_mtime > 3600
+        except OSError:
+            stale = True
+    if (refresh or stale or not raw_models) and allow_cli_fallback:
         try:
             exe = find_codex_binary(codex_bin, codex_home=base)
             proc = subprocess.run(
                 [exe, "debug", "models"],
+                env=build_codex_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -220,9 +230,10 @@ def read_codex_models_catalog(
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 data = json.loads(proc.stdout)
-                if isinstance(data, dict) and isinstance(data.get("models"), list):
+                if isinstance(data, dict) and isinstance(data.get("models"), list) and data["models"]:
                     raw_models = data["models"]
                     source = "codex debug models"
+                    stale = False
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
 
@@ -246,6 +257,7 @@ def read_codex_models_catalog(
                 "slug": slug,
                 "display_name": item.get("display_name") or slug,
                 "description": item.get("description") or "",
+                "is_flagship": item.get("is_flagship") is True,
                 "default_reasoning_level": item.get("default_reasoning_level"),
                 "supported_reasoning_levels": efforts,
                 "priority": item.get("priority", 999),
@@ -256,11 +268,61 @@ def read_codex_models_catalog(
     return {
         "codex_home": str(base),
         "source": source,
+        "stale": stale or (refresh and source != "codex debug models"),
         "configured_default_model": defaults["default_model"],
         "configured_default_effort": defaults["default_reasoning_effort"],
         "service_tier": defaults["service_tier"],
         "models": models,
     }
+
+
+def latest_flagship(catalog: dict[str, Any]) -> str:
+    """Numeric release order, not account sort order, cost, or the default chat model."""
+    versions = {}
+    for item in catalog["models"]:
+        slug = item["slug"]
+        match = re.fullmatch(r"gpt-(\d+)(?:\.(\d+))?(?:-([a-z]+))?", slug)
+        if not match or match[3] in {"preview", "test", "beta", "mini", "nano", "luna", "sol", "terra"}:
+            continue
+        description = item.get("description", "").lower()
+        if re.search(r"\b(previous|deprecated|legacy|retired|preview)\b", description):
+            continue
+        explicitly_flagship = item.get("is_flagship") or re.search(
+            r"\b(?:our (?:latest |new )?flagship|our most capable|flagship model)\b", description)
+        if match[3] == "astra" or explicitly_flagship:
+            versions[(int(match[1]), int(match[2] or 0), int(bool(explicitly_flagship)))] = slug
+    if not versions or max(versions)[:2] < (6, 3):
+        raise ValueError("No current GPT flagship available. Refresh the model catalog before dispatch.")
+    return versions[max(versions)]
+
+
+def select_model(catalog: dict[str, Any], name: str, effort: str | None) -> str:
+    slug = latest_flagship(catalog) if name in FLAGSHIP_POLICIES else name
+    model = next((m for m in catalog["models"] if m["slug"] == slug), None)
+    if not model:
+        raise ValueError(f"Model {slug!r} is unavailable. Select a visible model from models --refresh.")
+    if effort and effort not in model["supported_reasoning_levels"]:
+        raise ValueError(f"Unsupported effort for {slug}. Available: {model['supported_reasoning_levels']}")
+    return slug
+
+
+def worker_efforts(catalog: dict[str, Any], slug: str | None) -> list[str]:
+    model = next((m for m in catalog["models"] if m["slug"] == slug), {})
+    supported = model.get("supported_reasoning_levels") or []
+    return [effort for effort in WORKER_EFFORTS if effort in supported]
+
+
+def flagship_worker(catalog: dict[str, Any], effort: str | None) -> tuple[str, str]:
+    """Apply the user's technical execution minimum without raising the price of reviews."""
+    worker = latest_flagship(catalog)
+    allowed = worker_efforts(catalog, worker)
+    if not allowed:
+        raise ValueError(f"{worker} has no confirmed worker effort at or above high. Do not downgrade.")
+    if effort in (None, "low", "medium"):
+        effort = allowed[0]
+    if effort not in allowed:
+        raise ValueError(f"Unsupported effort for {worker}. Choose a worker level from {allowed}.")
+    return worker, effort
 
 
 def format_window_label(window_minutes: int) -> str:
@@ -377,7 +439,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "2.4.2"},
+                        "clientInfo": {"name": "codex-bridge", "version": "4.2.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -582,7 +644,7 @@ def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[st
             dp = _run_git(root, ["--literal-pathspecs", "diff", "--stat", "--", *tracked_paths])
             if dp and dp.returncode == 0:
                 diff_stat = dp.stdout.strip()
-        return {"mode": "git", "is_git_repo": True, "changed_files": changed, "diff_stat": diff_stat}
+        return {"mode": "git", "root": after["root"], "is_git_repo": True, "changed_files": changed, "diff_stat": diff_stat}
 
     # Non-Git filesystem diff
     after_fs = _snapshot_filesystem(cwd)
@@ -630,9 +692,9 @@ def resolve_telemetry_dir(state_dir: str | None = None) -> Path:
 @contextmanager
 def _file_lock(lock_path: Path, timeout_sec: float = 10.0) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout_sec
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
     acquired = False
-    while time.monotonic() < deadline:
+    while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
@@ -643,8 +705,11 @@ def _file_lock(lock_path: Path, timeout_sec: float = 10.0) -> Iterator[None]:
             try:
                 if time.time() - lock_path.stat().st_mtime > 30.0:
                     lock_path.unlink(missing_ok=True)
+                    continue
             except OSError:
                 pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out after {timeout_sec}s waiting for lock: {lock_path}")
             time.sleep(0.03)
     try:
         yield
@@ -704,6 +769,7 @@ class BridgeTelemetryStore:
         prompt_summary: str | None = None,
         phase: str | None = None,
         revision_round: int | None = None,
+        workflow: dict[str, Any] | None = None,
     ) -> None:
         now = time.time()
         workdir_name = Path(workdir).name if workdir else ""
@@ -713,6 +779,7 @@ class BridgeTelemetryStore:
             "pid": os.getpid(),
             "mode": mode,
             "phase": phase or mode,
+            "workflow": workflow,
             "revision_round": revision_round,
             "alias": alias,
             "workdir": workdir,
@@ -842,6 +909,9 @@ class BridgeTelemetryStore:
         key_metrics: list[dict[str, Any]] | None = None,
         review_summary: dict[str, Any] | None = None,
         timeout_reason: str | None = None,
+        context_sync: dict[str, Any] | None = None,
+        handoff_path: str | None = None,
+        board_path: str | None = None,
     ) -> None:
         with _file_lock(self.lock_file):
             active = self._read_active_unlocked()
@@ -857,6 +927,7 @@ class BridgeTelemetryStore:
                 "call_id": call_id,
                 "mode": entry.get("mode"),
                 "phase": entry.get("phase") or entry.get("mode"),
+                "workflow": entry.get("workflow"),
                 "revision_round": entry.get("revision_round"),
                 "alias": entry.get("alias"),
                 "workdir": entry.get("workdir"),
@@ -882,6 +953,9 @@ class BridgeTelemetryStore:
                 "key_metrics": (key_metrics or [])[:6],
                 "review_summary": review_summary,
                 "timeout_reason": timeout_reason,
+                "context_sync": context_sync,
+                "handoff_path": handoff_path,
+                "board_path": board_path,
                 "steps": (entry.get("steps") or [])[-30:],
                 "conclusion": (conclusion or "")[:500],
                 "error": (error or "")[:500] if error else None,
@@ -891,11 +965,13 @@ class BridgeTelemetryStore:
             with self.history_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def read_snapshot(self, limit: int = 50) -> dict[str, Any]:
-        with _file_lock(self.lock_file):
+    def read_snapshot(self, limit: int = 50, *, active_only: bool = False) -> dict[str, Any]:
+        # A status poll has already spent its wait budget. Do not queue behind
+        # a longer dashboard read or walk the full JSONL history to report one step.
+        with _file_lock(self.lock_file, timeout_sec=0.1 if active_only else 10.0):
             active_map = self._prune_stale_active_unlocked(self._read_active_unlocked())
             history: list[dict[str, Any]] = []
-            if self.history_file.is_file():
+            if not active_only and self.history_file.is_file():
                 try:
                     for line in self.history_file.read_text(encoding="utf-8", errors="replace").splitlines():
                         s = line.strip()
@@ -925,10 +1001,14 @@ class BridgeTelemetryStore:
         total_output = 0
         total_commands = 0
         total_files_changed = 0
+        context_synced_calls = 0
         by_model: dict[str, int] = {}
         for r in history:
             m = str(r.get("model") or "unknown")
             by_model[m] = by_model.get(m, 0) + 1
+            cs = r.get("context_sync")
+            if isinstance(cs, dict) and (cs.get("included") or cs.get("delta_skipped")):
+                context_synced_calls += 1
             u = r.get("usage")
             if isinstance(u, dict):
                 total_input += int(u.get("input_tokens") or 0)
@@ -955,6 +1035,7 @@ class BridgeTelemetryStore:
                 "total_output_tokens": total_output,
                 "total_commands": total_commands,
                 "total_files_changed": total_files_changed,
+                "context_synced_calls": context_synced_calls,
                 "by_model": by_model,
             },
         }

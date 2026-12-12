@@ -1,8 +1,8 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "description": "Quality-first Antigravity (Gemini) x local Codex CLI (GPT) orchestration plugin with always-on role boundaries, PreToolUse + Stop mechanical quality gates, 5-stage review-and-revise loop, read-only two-tier audits, and live status/quota dashboards.",
-  "version": "2.4.2",
+  "description": "Gemini-led task routing, independent GPT assessment, plan agreement, technical execution or Gemini writing, revision and version-bound dual acceptance. Uses the local Codex subscription and live model catalog.",
+  "version": "4.2.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "li-tao-yao",
@@ -11,8 +11,8 @@
   "homepage": "https://github.com/li-tao-yao/Antigravity-codex-bridge",
   "repository": "https://github.com/li-tao-yao/Antigravity-codex-bridge",
   "suggestedPrompts": [
-    "Use codex-bridge to implement a module in this workspace, review Codex's output, iterate via resume if needed, and polish before delivering",
-    "Run a read-only codex-bridge review on my current changes to separate blocking defects from non-blocking suggestions",
-    "Resume the last codex-bridge session with targeted revision feedback and verify before/after metrics"
+    "/codex-bridge 先核对我的原话和约束，双方讨论方案再实现，完成后独立复测并用中文说明结果。",
+    "/codex-bridge 请你亲自撰写这段公开说明，让 GPT 只读核对数字和论证，有分歧就先解决。",
+    "/codex-bridge 检查本次协作的分工、待解决问题和验收依据。"
   ]
 }

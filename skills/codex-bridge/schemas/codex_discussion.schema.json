@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IndependentAssessment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["understanding", "route", "proposal", "risks", "questions", "checked_items"],
+  "properties": {
+    "understanding": {"type": "string", "description": "Restate the user's goal, audience and explicit exclusions."},
+    "route": {"type": "string", "enum": ["build", "write", "direct"]},
+    "proposal": {"type": "string", "description": "Propose an independent approach, with verification and ownership."},
+    "risks": {"type": "array", "items": {"type": "string"}},
+    "questions": {"type": "array", "items": {"type": "string"}},
+    "checked_items": {"type": "array", "items": {"type": "string"}}
+  }
+}

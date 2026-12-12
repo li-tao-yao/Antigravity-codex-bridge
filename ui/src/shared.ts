@@ -43,8 +43,69 @@ export interface ReviewSummary {
   checked_count?: number;
 }
 
+export type Route = "build" | "write" | "direct";
+export type PauseKind = "privacy" | "limit" | "interrupted" | "manual";
+export type TeamStage = "start" | "agree" | "work" | "verify" | "audit" | "finish" | "complete" | "paused" | "direct";
+
+export interface WorkflowSummary {
+  task_id: string;
+  workdir_name: string;
+  route: Route;
+  stage: TeamStage;
+  dual_approved: boolean;
+  running: boolean;
+  running_phase?: string | null;
+  limit_reached?: boolean;
+  pause_kind?: PauseKind;
+  problem_zh?: string | null;
+  user_steps?: string[];
+  check_step?: number | null;
+  reads_count?: number;
+  goal: string;
+  discussions: number;
+  discussion_limit: number;
+  audits: number;
+  audit_limit: number;
+  models: {
+    worker?: string | null;
+    work_effort?: string | null;
+    reviewer?: string | null;
+    review_effort?: string | null;
+    reason?: string | null;
+  };
+  criteria_count: number;
+  outputs: string[];
+  outputs_count?: number;
+  problem?: string | null;
+  blocking_count: number;
+  advisory_count: number;
+  next: string;
+  next_zh?: string;
+  updated_at: string;
+  paused_phase?: string | null;
+}
+
 export interface CallRecord {
   call_id: string;
+  workflow?: {
+    id?: string;
+    stage: "consult" | "plan" | "work" | "audit";
+    round: number;
+    limit: number;
+    goal: string;
+    selection_reason: string;
+    recorded_stage?: string;
+    route?: Route;
+    audits?: number;
+    audit_limit?: number;
+    audit_round?: number | null;
+    dual_approved?: boolean;
+    problem?: string | null;
+    problem_zh?: string | null;
+    pause_kind?: PauseKind;
+    criteria_count?: number;
+    outputs_count?: number;
+  };
   mode?: string;
   phase?: string;
   revision_round?: number | null;
@@ -88,6 +149,7 @@ export interface CallRecord {
 
 export interface Snapshot {
   telemetry_dir: string;
+  workflows?: WorkflowSummary[];
   active_calls: CallRecord[];
   recent_calls: CallRecord[];
   summary: {
@@ -108,6 +170,9 @@ export interface Snapshot {
     review_model?: string;
     review_effort?: string;
     max_review_rounds?: number;
+    discussion_limit?: number;
+    audit_limit?: number;
+    min_work_effort?: string;
     idle_timeout?: number;
     sandbox: string;
     ephemeral: boolean;
@@ -131,6 +196,33 @@ export interface QuotaWindow {
   window_minutes: number;
   resets_at?: number | null;
   resets_at_local?: string | null;
+}
+
+// This is a global monitor. A different conversation's last completed task must
+// never stand in for a live call that has no matching summary.
+export function displayedWorkflow(snapshot: Snapshot | null): WorkflowSummary | undefined {
+  const tasks = snapshot?.workflows || [];
+  const calls = snapshot?.active_calls || [];
+  const current = tasks.find(task => task.running && calls.some(c => c.workflow?.id === task.task_id))
+    || tasks.find(task => task.running);
+  return current || (calls.length ? undefined : tasks[0]);
+}
+
+// Keep the user's disclosures open across elapsed-time and host refreshes.
+const lastMarkup = new WeakMap<HTMLElement, string>();
+export function paint(root: HTMLElement, html: string): boolean {
+  if (lastMarkup.get(root) === html) return false;
+  lastMarkup.set(root, html);
+  const open = new Set(Array.from(root.querySelectorAll<HTMLDetailsElement>("details[open]"), item => item.dataset.key));
+  const focus = document.activeElement;
+  const focusKey = focus?.closest("details")?.dataset.key;
+  root.innerHTML = html;
+  root.querySelectorAll<HTMLDetailsElement>("details").forEach(detail => {
+    detail.open = open.has(detail.dataset.key);
+    if (focusKey && focusKey === detail.dataset.key) detail.querySelector("summary")?.focus({ preventScroll: true });
+  });
+  if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
+  return true;
 }
 
 export interface QuotaPayload {
@@ -228,12 +320,17 @@ export function fmtResetCountdown(resetsAt: number | null | undefined, lang: Lan
 }
 
 export function normalizePhase(call: CallRecord): "implement" | "revise" | "review" | "explore" {
+  if (call.workflow?.stage && call.workflow.stage !== "work") return "review";
   const p = call.phase;
   if (p === "revise" || p === "review" || p === "explore" || p === "implement") return p;
   if (call.mode === "resume") return "revise";
   if (call.mode === "review") return "review";
   if (call.mode === "fork") return "explore";
   return "implement";
+}
+
+export function callTitle(call: CallRecord): string {
+  return call.workflow?.goal || call.alias || call.call_id;
 }
 
 export function isTimedOutCall(call: CallRecord): boolean {
@@ -307,7 +404,7 @@ export function humanizeSteps(steps: StepItem[] | undefined, lang: Lang): StepIt
     if (label.includes("$OutputEncoding") || label.includes("@'") || label.includes('@"') || label.includes("from pathlib import")) {
       const failed = kind === "command_err" || label.startsWith("✕");
       label = lang === "zh"
-        ? (failed ? "✕ 运行内联 Python 脚本失败（已自动重试）" : "✓ 运行 Python 数据/文件分析脚本")
+        ? (failed ? "✕ 运行内联 Python 脚本失败" : "✓ 运行 Python 数据/文件分析脚本")
         : (failed ? "✕ Inline Python script failed" : "✓ Ran inline Python analysis script");
     } else if (label === "Session initialized") {
       label = lang === "zh" ? "建立 Codex 会话" : label;

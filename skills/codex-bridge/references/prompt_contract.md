@@ -1,106 +1,57 @@
-# Prompt Compilation, Review Feedback & Final-Authoring Contract
+# team 请求与状态
 
-This reference standardizes handoffs across the 5-stage **Gemini (Lead / Gatekeeper / Final Author) × Codex (Rigorous Engineering Executor / Read-Only Auditor)** workflow.
+只在当前 Antigravity 主对话操作。用 `codex_bridge_team_status` 读取当前状态和用户步号。将每一步对象序列化为 JSON 字符串放入 `codex_bridge_team` 的 `request_json`，同时传 `conversation` 和 `workdir`。若返回 running=true，用状态工具加 wait_seconds=20 等到本步结束。CLI 兼容入口可用 write_file 在对话 scratch 下写入同一对象后执行 team 命令。用户无需手写任何字段。每次看到 `revision` 后把它放入下一次请求，重试前先查状态。
 
-> **Role Boundary Reminder**: Never dispatch final human-facing persuasive prose (rebuttal letters, academic narratives, executive reports, UX storytelling) directly to Codex as the finished deliverable. Use Codex for technical audits (`review`), math/code verification, data extraction, or structured engineering skeletons; Gemini authors and generates the final reader-facing copy in Stage 5.
+## 路线
 
----
+- 简单工作直接执行。一句独立的措辞微调到此结束，无需登记。其他简单任务确需记录时可提交 `{"action":"start","route":"direct","reason":"只改标点，含义不变"}`。禁止把用户明确要求双审的任务降为 direct。
+- 严谨写作走 write。Gemini 理解目标读者和需要说清的事情，在方案通过后独立撰写。GPT 所有阶段只读。对话内文字允许 outputs 为空，audit 时提交完整 draft。生成文件时 Gemini 用 write_file 或 edit_file 写入文本并用 read_file 检查最终成品。
+- 技术实现走 build。GPT 只改 outputs 范围内的文件。check 是 Gemini 在工作目录中实际执行的完整命令。使用无副作用的项目测试，明确断言，包括边界与同类问题。需要同时修改的代码、测试或其他文件全部列出。inputs 只列不可变的依据文件。原地修改的文件列在 outputs。
 
-## 1. Initial Dispatch Spec (`run`)
+在工作区根目录的子目录执行验证时，若工具没有工作目录参数，将路径写清楚。例如在开始时把 `check` 定为 `python -B -m unittest discover -s "子项目/tests"`，验收时逐字运行相同命令。也可以先用 `Set-Location -LiteralPath '子项目'` 明确切入，再运行约定命令。单纯在父目录运行同名检查不能作为子项目回执。
 
-Pass via `--stdin` or a temporary UTF-8 file in the conversation `scratch/` directory (never leave stray prompt files in the project root):
+## 第一次交换
 
-```markdown
-## Objective
-State the exact technical outcome, engineering module, calculation, or intermediate draft artifact to produce in 1–2 sentences.
+下面的例子只展示格式。任务、验收、档位和文件名均按本轮实际情况填写。读取模型清单，审核选当前支持的具体 slug 与档位，worker 的型号由插件选取。简单明确的核查可选较轻的型号和深度，涉及推导、证据冲突或复杂接口时提高深度并选择更强的审核模型。work_effort 仅 build 必填。实施至少 high，按本轮任务选择模型支持的 high、xhigh 或更高档。普通任务慎选会延长运行或自动委派的 persistent、ultra。审核不设这个下限。
 
-## Context & Inputs
-- Active workspace path and relevant input files (code, datasets, reference plots)
-- Locked domain parameters, formulas, stance/goal constraints, or design decisions so Codex does not guess
-
-## Interfaces & Editable Scope
-- Fixed interfaces, schemas, function signatures, or file naming conventions to satisfy
-- Allowed directories/files to create or modify (e.g., `scripts/`, `src/`, `results/`)
-- Read-only files that must not be modified
-
-## Technical Requirements & Sibling Completeness
-- Methods, algorithms, statistical tests, tolerances, seeds, or plotting specs
-- List any sibling files/entries that must stay consistent when a rule, name, or parameter changes
-- Persist key quantitative outputs into a structured file (CSV/JSON) or stdout
-
-## Acceptance & Verification Criteria
-- Exact commands, tests, or checks Codex must run directly and pass
-- Report real errors or blockers candidly; never fabricate execution results
-
-## Output Discipline
-- Conform strictly to `codex_report.schema.json`; keep the JSON report concise and factual (lead `core_conclusion` with direct findings and key numbers)
-- If producing a human-readable draft, follow its audience and explanatory-clarity needs—do NOT let terse JSON-report style make deliverable text choppy or unreadable
+```json
+{
+  "action": "start",
+  "route": "build",
+  "sharing": "synthetic",
+  "history": [],
+  "goal": "给定两个整数，返回它们的精确和",
+  "audience": "维护示例的开发者",
+  "context": "入口为 add(a, b)，保留已有调用方式。测试同时覆盖负数。",
+  "constraints": ["只用标准库"],
+  "acceptance": ["正数相加正确", "零和负数通过测试"],
+  "inputs": [],
+  "outputs": ["sum.py", "test_sum.py"],
+  "check": "python -B -m unittest test_sum",
+  "plan": "我先定义接口和断言，GPT 实现并测试，我再独立复测。",
+  "models": {
+    "review_model": "<从本次清单选择的审核型号>",
+    "review_effort": "<该型号支持的审核思考档位>",
+    "work_effort": "<最新 GPT 旗舰支持的实施档位，最低 high，write 省略>",
+    "reason": "<这次任务的难点、出错代价，以及为什么这样分配>"
+  }
+}
 ```
 
----
+涉及“修复这些问题”时，先查 prior_answer_steps，核对上一份答复。向 start 或 amend 追加 `"findings":[{"step":12,"quote":"上份答复中可分享的问题原句"}]`。用本次对话真实步号和原句，可列多条。仅摘症状和验收要求，禁止传思考记录、工具输出或保密原文。也可以使用已核实的 inputs 或账本条目。
 
-## 2. Gemini → Codex Review-Feedback Spec (`resume`, Max 2 Rounds)
+当前用户原话由绑定的 transcript 自动读取。history 是还需逐字带入的本会话用户步号整数列表，例如 [0, 12]。涉及上轮内容时必须带入原始目标和最近一次更正。状态中的 earlier_user_steps 帮助定位，ledger_sections 可按 available_ledger_sections 点选已核对、可分享的账本段落，如 ["L2","L6"]。跨对话续接时先核实同工作区的相关卡片、确认过的账本或原始输入文件。没有可信来源就问清缺口。context 用自己的话交代背景、已确定的事实、采用和废弃的版本、不能再犯的错误。先写下自己的 plan。首次 GPT 独立判断只看到原话与必要背景。sharing 只允许 public 或 synthetic，务必核实整个可访问工作区适合该用途。
 
-Use whenever Gemini's Stage 3 independent inspection finds **Blocking** defects—including technical/math/code bugs, incomplete sibling edits, **OR** goal/stance/explanatory-logic failure. Hold purely stylistic prose/layout polish for Gemini's Stage 5 Final Authoring Pass.
+## 之后每次只提交当前一步
 
-```markdown
-## Blocking Issues to Fix (Round <1|2> of 2)
-1. [Location: `<file>:<line or section>`]
-   - Defect: <exact wrong behavior, calculation error, missing requirement, or goal/explanatory-logic failure>
-   - Evidence: <test failure, measured value, diff inspection, or reader-perspective review finding>
-   - Required Fix: <concrete target behavior and communicative/technical outcome>
-2. ...
+每次新任务或 amend 必须重新选型。不要沿用上一项任务的组合。以当前任务的验证难度、错误代价、上下文规模、实际歧义和时间成本为依据，同等难度可以作出相同选择。讨论暴露新风险、复测范围缩小、实施与终审难度不同时，agree、work、audit 也能附加 models，只填要重选的 review_model、review_effort 或 work_effort 及 reason。审核模型变更时同时核对它支持的档位。
 
-## Sibling Audit & Regression Guardrail
-- Check parallel/sibling occurrences of the same defect class across `<scope>` and fix them together.
-- Add or update a mechanical check (unit test, assertion, or validation check) so this defect class cannot silently recur.
+- **agree** 读 GPT 对需求的复述、分工建议、疑点或退回证据。比较双方方案，核查最新资料，逐项说明采用和不采用的理由并合成方案。提交 `{"action":"agree","revision":"当前值","plan":"已确认的完整新方案","resolution":"逐条解释异议处理及依据"}`。交给 GPT 再核对。若仍是 agree，只处理未解决的实质分歧。独立评估和合并方案核对共用三轮硬上限，常规两轮完成。达到上限后汇报分歧与证据，等待用户决定。分工、验收或输入变更须 amend。
+- **work** 提交 `{"action":"work","revision":"当前值"}`。只在双方同意 build 方案后可用。修改会续接原执行会话。核对返回的真实文件、日志、测试结果与同类影响。
+- **verify** 是状态。若仅 Windows 沙箱无法启动 Git Bash，先检查所有产物，再以宿主既有权限运行同一验证命令，拿到成功回执再提交 audit。实际测试失败用 reject，无法检查就 pause。
+- **audit** 对每个 outputs 用 read_file 在最后改动后重读，build 再用 run_command 单独执行约定的 check，等待正常结束。不要把验证命令拼接到其他命令。用 `{"action":"audit","revision":"当前值","evidence":{"C1":"具体检查与结果","C2":"具体检查与结果"},"draft":"Gemini 亲自写出的完整定稿（write 必填）"}`。每个 C 编号均需独立证据。收到 regressions 后复测原缺陷和同类项，并在 evidence 中逐条补齐所有 R 编号的观察结果，GPT 也必须逐项核实。GPT 对实际内容审核，发现实质问题会回到 agree。
+- **reject** Gemini 在 work、audit 或 finish 发现问题都可提交 `{"action":"reject","revision":"当前值","reason":"失败位置、证据和影响","fix":"修正意见和同类复查"}`。然后重新 agree。
+- **finish** 审阅 GPT 的证据和建议。自行核对立场、数字、文件版本、完整性与可读性。确认后提交 `{"action":"finish","revision":"当前值","approve":true,"reason":"独立验收依据","presentation":"你给用户的自然、直接、可读的说明"}`。对话内 write 省略 presentation，直接交付返回的 approved_draft。改稿后先重新 audit。
+- **pause / amend** 收到 paused 必须立即向用户报告 user_notice 和影响，停止派工。不要用包装脚本或无关命令改变验收结论。主动受阻时提交 `{"action":"pause","revision":"当前值","reason":"缺失的关键依据或用户取舍"}`。更新目标或中断恢复时将完整 start 请求的 action 改为 amend，附当前 revision，纳入新指令和先前有效要求，重新独立讨论。不能虚报成功。
 
-## Keep Unchanged
-- Preserve verified outputs, interfaces, and parameters that already passed inspection:
-  - <item 1>
-  - <item 2>
-
-## Re-Verification
-- Re-run `<verification commands/tests>` and report measured before/after outcomes in `key_metrics` and `verification`.
-```
-
----
-
-## 3. Read-Only Technical Audit Spec (`review`)
-
-Use either (a) before executing a high-stakes design/plan or rebuttal strategy (Plan & Rigor Challenge) or (b) after Gemini makes non-trivial final logic edits (Final Rigor Gate). Runs under `read-only` sandbox with `codex_review.schema.json`.
-
-```markdown
-## Audit Target
-- Scope to inspect: <plan summary, target files, git diff, manuscript/data claims, or calculation outputs>
-- Original user goal & locked invariants: <1–3 bullets>
-
-## Focus Areas
-- Mathematical/physical/logical correctness, edge cases with concrete failure paths, interface compatibility, and sibling completeness
-
-## Two-Tier Severity Gate
-- `blocking_issues`: ONLY provable defects causing wrong results, contradictions, broken contracts, data loss, crashes, or unmet requirements (must include exact location + concrete evidence).
-- `advisory_notes`: Non-blocking suggestions or low-probability edge cases (never set `verdict: "request_changes"` for advisory items).
-```
-
----
-
-## 4. Stage 5 Gemini Final Authoring, Full Polish & Plain-Language Delivery Checklist
-
-Before returning results to the user after Codex's engineering substance passes Stage 3–4 (mechanically guarded by `hooks/quality_gate.py`):
-
-1. **Stage 3 4-Axis Sign-Off (No Rubber-Stamping)**:
-   - Confirmed technical accuracy (tests/math/files inspected directly).
-   - Confirmed **User-Goal & Stance Fit** (reads comfortably and genuinely serves the user's real communicative or engineering goal—not merely passing keyword assertions).
-2. **Gemini Final Authoring / Full Polish Pass**:
-   - For any human-facing document, prose, report, letter, presentation, or UI copy: **rewrite/regenerate the full reader-facing text and presentation directly as Gemini** so it reads naturally, persuasively, and comfortably. Never leave choppy/robotic GPT fragments behind or settle for patching 2–3 opening sentences.
-   - For code deliverables: remove redundant GPT boilerplate/defensive comments and refine user-facing logs/UI text without altering verified core logic.
-3. **Mandatory Post-Edit Regression Re-Check**:
-   - Re-run tests/scripts and visually re-inspect modified PDFs/figures/UI (`read_file`) **after** Gemini's final edits to guarantee zero regressions.
-   - For high-stakes logic edits, optionally run `codex_bridge.py review` as a final read-only gate.
-4. **Plain-Language Delivery**:
-   - **Core Conclusion**: Direct answer and verified metrics upfront.
-   - **Deliverables**: Clickable paths to created/modified files or figures.
-   - **Material Assumptions / Blockers**: Only items that change interpretation or decisions (omit if none).
-   - **Next Options**: Concise actionable follow-ups only when helpful.
-   - **Do NOT**: paste raw JSON, narrate shell commands/troubleshooting steps, or add defensive boilerplate.
+只向用户呈现 Gemini 的成品、必要证据与待决定事项。技术审核把建议与影响结论的实质缺陷分开。回信先回应读者究竟在问什么，再用依据解释、指明更改位置。记录真实改动，避免把建议写成已完成的工作。

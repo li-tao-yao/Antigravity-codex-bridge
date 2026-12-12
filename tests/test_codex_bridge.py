@@ -161,6 +161,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertIn("-m", cmd_win)
             self.assertIn("gpt-6.2-astra", cmd_win)
             self.assertIn('model_reasoning_effort="xhigh"', cmd_win)
+            self.assertIn("features.prefer_mxc=true", cmd_win)
             self.assertIn("--ephemeral", cmd_win)
             self.assertIn(r'shell_environment_policy.set.Path="C:\\Python314;C:\\Windows\\System32"', cmd_win)
             self.assertIn('shell_environment_policy.set.PYTHONUTF8="1"', cmd_win)
@@ -186,6 +187,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             )
             self.assertNotIn("-m", cmd_posix)
             self.assertFalse(any("model_reasoning_effort" in a for a in cmd_posix))
+            self.assertNotIn("features.prefer_mxc=true", cmd_posix)
             self.assertNotIn("--ephemeral", cmd_posix)
             self.assertIn('shell_environment_policy.set.PATH="/opt/homebrew/bin:/usr/bin"', cmd_posix)
 
@@ -1168,6 +1170,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertTrue((target / "hooks.json").is_file())
             self.assertTrue((target / "hooks" / "quality_gate.py").is_file())
             self.assertTrue((target / "skills" / "codex-bridge" / "SKILL.md").is_file())
+            self.assertTrue((target / "skills" / "codex-bridge" / "scripts" / "context_sync.py").is_file())
 
 
 if __name__ == "__main__":

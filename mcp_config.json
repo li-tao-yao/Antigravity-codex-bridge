@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "codex-bridge-monitor": {
+    "monitor": {
       "command": "python",
-      "args": ["${PLUGIN_ROOT}/mcp_server/server.py"]
+      "args": ["-B", "-u", "-X", "utf8=1", "${PLUGIN_ROOT}/mcp_server/server.py"]
     }
   }
 }

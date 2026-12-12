@@ -2,43 +2,33 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
-面向 **Antigravity（Gemini）× 本地 Codex CLI（GPT）** 的双脑协作插件与技能包。由 Antigravity 充当**项目经理、指令编译器、结果核验员与人话翻译官**，驱动本机已登录的 Codex CLI 在后台执行科研推导、数据处理、数值仿真、科学绘图与重编码任务。
+Gemini 理解用户目标、设计与验收，Codex 负责独立质询、技术实施和只读复核。最终说明由 Gemini 面向实际读者撰写。
 
 ---
 
-## 核心特性
+## 在桌面端使用
 
-- **双机械门禁强约束的 Gemini 主控闭环（`v2.4.2`）**：插件内置常驻分工规则（`rules/AGENTS.md`）、`codex_bridge.py` 输出自带的 `orchestrator_gate` 强制清单，以及原生 Antigravity **`PreToolUse` + `Stop` 双生命周期钩子**（`hooks.json` → `hooks/quality_gate.py`）。`PreToolUse` 事前阻断把审稿回信等面向人的最终说服性文案直接派给 Codex 写入；`Stop` 事后结合 `transcript_full.jsonl` 与 `telemetry.jsonl` 零截断核查（内置三重防死循环保险），强制校验 Gemini 完成四维实质审核、目标人读文档终轮重写以及跨步回归复验后方可交付。
-- **复用现有双订阅，默认防误扣 API 费**：直接复用 Gemini 订阅（Antigravity）与 ChatGPT Plus/Pro 订阅（本机 `codex` CLI）；子进程默认剥离 `OPENAI_API_KEY` / `CODEX_API_KEY`，避免误走按量计费（如需开启传 `--allow-api-key` 或 `CODEX_BRIDGE_ALLOW_API_KEY=1`）。
-- **根治“不说人话 + 防御性输出”**：按阶段自动注入执行/修改/只读审查契约，配合 `--output-schema` 强制 Codex 返回结构化 JSON，并结合执行前后客观文件改动审计（Git 仓库用 SHA-1 + `diff --stat`，非 Git 科研目录自动走文件系统快照）。
-- **内置面向用户视角的 MCP Apps 实时面板与额度看板（`v2.3`）**：插件内建零第三方 Python 依赖的轻量 stdio MCP Server，提供右侧 **Codex Status** 实时面板（`aux_pane`）与左侧 **Codex Monitor** 全局看板（`global`）；用独立色块清晰区分模型信息、当前工作目录与完整日期时间（如 `12月11日 16:49`），优先呈现人话任务摘要、实时思路、结论与产出文件（底层命令明细默认折叠可按需展开），并内置假死看门狗（`--idle-timeout`）与 Windows 沙箱 UTF-8 自动透传。
-- **稳健双通道架构（适配 `codex-cli 0.172.0+`）**：核心任务走稳定的 `codex exec` / `resume` / `fork`（完整保留 `--image` 传图、长任务后台自动唤醒与并发安全），仅在查询官方订阅额度时按需短连 `codex app-server --stdio` 的 `account/rateLimits/read`。
-- **质量优先的目录与缓存治理**：Codex `--workdir` 严格锚定当前 Antigravity 工作目录不乱跑；会话默认可续聊（`ephemeral=false`）保留在 Codex 默认 `$CODEX_HOME`，同时支持无损质量的 `--prune-generated-images` 与按需 `cleanup`。
-- **零第三方运行时依赖、跨平台兼容**：纯 Python 3.10+ 标准库，原生支持 Windows（含商店版/独立 CLI）、macOS（含 `Codex.app`）与 Linux。
+4.2.0 重新设计了两个视图。侧栏 `Codex Status` 用五个步骤展示进度，暂停时直接显示原因、下一步和验收状态。展开「分工与证据」可核对模型、用户原话步号和复测记录。全屏 `Codex Monitor` 按阶段汇总有耗时记录的调用，支持按执行、修改、审查及退回异常筛选。下图数据均为虚构示例。
 
-> *致谢*：官方订阅配额接口（`account/rateLimits/read`）、API Key 防误扣机制与 Antigravity MCP Apps 看板架构思路受 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)（MIT）启发。
+![已完成任务的全屏看板](docs/dashboard.png)
 
----
+[查看深色侧栏的暂停示例](docs/sidebar.png)
 
-## 协作架构
+桥接服务区分隐私拦截、讨论用尽、意外中断与主动暂停。暂停立即向用户说明。看板显示历史状态、原话步号、文件阅读和复测回执。仅 Windows 沙箱无法启动 Git Bash 时由宿主独立复测，检查与双审标准保持不变。用户本轮明确指定的执行强度限于本次请求，其他任务继续动态选档。
 
-```text
-你（自然语言需求 / 关键拍板）
-  │
-  ▼
-Antigravity / Gemini 4 Neon（主控规划、设计、审查与终轮精修层）
-  ├─ 1. 主控规划与设计：查代码/数据，定方案、接口与验收标准（大方案可先调 `review` 让 GPT 只读挑刺）
-  ├─ 2. 派活执行：只把成块、边界清晰的硬活派给 `codex_bridge.py run`（默认可续聊，工作目录锚定当前区）
-  ├─ 3. 实查审查 → 定向修改（上限 2 轮）：亲查 diff/产物/图/测试；阻断缺陷经 `resume` 发回 GPT 修改，润色项不打回
-  ├─ 4. 终轮精修与复验：GPT 达标后由 Gemini 做最后一轮去 GPT 味精修，并复跑测试防粗心回归
-  └─ 5. 人话交付：直给结论、核验指标与产物路径，不堆命令过程和废话
-  │
-  ▼
-本地 Codex CLI / GPT（严谨执行层 & 可选只读两级审查层）
-  └─ 在当前工作目录的沙箱内执行（`workspace-write` / `read-only` / `--worktree`）
-```
+安装版通过 `monitor` 服务提供 `codex_bridge_team` 和 `codex_bridge_team_status`。前者提交一轮，后者等候或恢复。桌面端会按自身的工具授权规则运行。Windows 的受限 Codex 子进程使用进程级 `features.prefer_mxc=true`，由官方 CLI 按设备支持和策略选择可用沙箱。
 
----
+在需要协作的对话里输入 `/codex-bridge` 加上目标即可。Gemini 可以独立完成简单问答、文案或视觉微调。严谨写作由 Gemini 主笔，GPT 只读核对。复杂工程工作先由双方独立提出方案，再共同确认边界和验收标准。
+
+`team` 使用本次对话的 ID、最新用户原话、明确选取的历史步号、约束与输入文件摘要。GPT 首次评估看不到 Gemini 的提案字段。Gemini 比较意见、解释取舍并交回 GPT 核准。只有通过的技术方案才能启动写入。Gemini 读取真实文件并独立执行约定检查，GPT 对当前版本做只读复核，最后 Gemini 验收并撰写给用户的说明。任一方驳回就重回讨论。用户更正或文件变化会使旧结论失效。可查看[完整交换格式](skills/codex-bridge/references/prompt_contract.md)。
+
+- **选型**  技术实施强制使用当前可用的最新稳定 GPT 旗舰（当前为 GPT-6.3 Astra）。每次实施前调用 Codex CLI 刷新型号，无法确认时保留任务，禁止降级。Gemini 每项任务重新选择 GPT 审核型号、审核和实施各自的思考深度。执行最低 `high`，初选或旧会话为低档时自动上调并显示原因。审核可选更轻的档位。需要时用 `models --refresh` 检查目录。
+- **看板**  在 Codex Status 查看当前阶段、型号、思考深度与选型依据。打开 Codex Monitor，展开记录查看详情，点“退回与异常”筛选问题。运行状态实时读取，本地缓存占用每分钟重新统计。
+- **讨论时间**  默认两轮，第一轮让 GPT 独立复述需求并给出建议，第二轮核对 Gemini 的合并方案。有实质分歧可再讨论一次。每个用户任务最多三轮，执行和成果复核另外记录，成果复核最多两次。仍有阻断问题时保留证据，请用户裁决。同一轮中改写请求不会重置上限。
+- **状态**  运行 `python "<技能目录>/scripts/codex_bridge.py" team --workdir "<目录>" --conversation "<当前对话ID>"` 查看阶段、待解决问题、证据和验收结果。状态存于桥接状态目录的 `collaboration/`。只有当前版本的 `dual_approved=true` 表示双审已完成。宿主的结束钩子最多补一次提醒，无法替模型判断文风或强行撤回已发出的消息。
+- **边界**  只在允许分享的公开或合成工作区使用云端模型。可用 `.codex-bridge-local-only` 标识受保护目录。真实保密材料、摘录与改写仅在本地处理。已有的仪表板、用量查询和底层 CLI 保留。下文的 run、resume、review 是独立低层命令，完整讨论和验收使用带宿主钩子的插件及 team 入口。
+
+实现参考了 [PAL](https://github.com/BeehiveInnovations/pal-mcp-server/blob/main/docs/tools/consensus.md) 的意见综合、[CodexMCP](https://github.com/GuDaStudio/codexmcp) 的会话续接、[Gemini Consultant](https://github.com/amu3dev/gemini-consultant-mcp) 的证据边界和 [Antigravity Codex MCP](https://github.com/poliucode/antigravity-codex-mcp) 的订阅及监控设计。
 
 ## 环境要求
 
@@ -83,11 +73,11 @@ python scripts/install_global.py --mode skill --force
 
 | 环境变量 | 说明 | 示例 |
 | :--- | :--- | :--- |
-| `CODEX_BRIDGE_MODEL` | 默认执行模型 slug（未设时跟随 `~/.codex/config.toml`） | `gpt-6.2-astra` |
+| `CODEX_BRIDGE_MODEL` | 底层 CLI 执行策略。完整团队流程单独强制使用最新旗舰 | `latest-flagship` |
 | `CODEX_BRIDGE_EFFORT` | 执行思考强度（`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`） | `xhigh` |
 | `CODEX_BRIDGE_REVIEW_MODEL` | `review` 只读审查专用模型（未设时回退到 `MODEL`） | `gpt-6.2-sol` |
 | `CODEX_BRIDGE_REVIEW_EFFORT` | `review` 只读审查思考强度（未设时回退到 `EFFORT`） | `high` |
-| `CODEX_BRIDGE_MAX_REVIEW_ROUNDS` | 审查-修改循环上限（默认 `2`，超限提示升级给用户拍板） | `2` |
+| `CODEX_BRIDGE_MAX_REVIEW_ROUNDS` | 底层 resume 的修订提醒阈值，team 方案讨论有独立硬上限 | `2` |
 | `CODEX_BRIDGE_IDLE_TIMEOUT` | 假死看门狗秒数（默认 `600`，有事件自动续期，绝不误杀健康长任务；`0` 关闭） | `600` |
 | `CODEX_BRIDGE_SANDBOX` | 默认沙箱策略（`read-only`/`workspace-write`/`danger-full-access`） | `workspace-write` |
 | `CODEX_BRIDGE_APPROVAL` | 沙箱内审批策略（默认 `never`） | `never` |
@@ -103,10 +93,7 @@ python scripts/install_global.py --mode skill --force
 
 ```json
 {
-  "model": "gpt-6.2-astra",
-  "effort": "xhigh",
-  "review_model": "gpt-6.2-sol",
-  "review_effort": "high",
+  "model": "latest-flagship",
   "max_review_rounds": 2,
   "sandbox": "workspace-write",
   "ephemeral": false,
@@ -116,7 +103,7 @@ python scripts/install_global.py --mode skill --force
 
 ---
 
-## 快速命令示例
+## 底层命令示例
 
 ### 环境自检
 

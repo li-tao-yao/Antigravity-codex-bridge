@@ -1,8 +1,15 @@
 {
   "codex-bridge-quality-gate": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/quality_gate.py --event pre-invocation",
+        "timeout": 8
+      }
+    ],
     "PreToolUse": [
       {
-        "matcher": "run_command",
+          "matcher": "run_command|call_mcp_tool|mcp_codex-bridge_monitor_codex_bridge_team(_status)?",
         "hooks": [
           {
             "type": "command",

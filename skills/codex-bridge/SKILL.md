@@ -1,140 +1,34 @@
 ---
 name: codex-bridge
 description: >-
-  Orchestrate local Codex CLI (GPT) from Antigravity (Gemini) in a quality-first dual-model
-  loop: Gemini leads planning, design, substantive review, and final authoring/polish; Codex
-  executes rigorous engineering, scientific computing, data processing, and read-only technical
-  audits. Use when delegating substantial technical work to Codex/GPT, running review-and-revise
-  resume loops, forking experimental branches, or running two-tier read-only audits.
+  Gemini 主控的双模型讨论与交付。用于 /codex-bridge、需要 GPT 复核的严谨写作、复杂实现、计算和跨文件调试。
+  Gemini 负责理解需求、方案、文字与最终验收，Codex 负责独立质询、受限实施及只读复核。简单文字和视觉微调由 Gemini 直接完成。
 ---
 
-# Codex Bridge — Quality-First Gemini × Codex Collaboration (v2.4.2)
+# Gemini 与 Codex 协作
 
-This skill structures collaboration between **Antigravity (Gemini 4 Neon)** and **local Codex CLI (GPT)** with strict role boundaries and mechanical quality-gate enforcement:
+用户只需说目标。你是直接与用户对话的 Gemini，负责决定任务类型、提出方案、解决分歧、检查成品和最后的文字。内部交换用简短、可验证的结论和证据。除明确要求、重大取舍或真实阻塞，直接推进到验收结束。
 
-- **Antigravity / Gemini (Lead Orchestrator, Gatekeeper & Final Author)**: interprets user intent and stance, designs architecture/document/UI direction, locks interfaces and acceptance criteria, conducts **substantive 4-axis review** of Codex outputs, drives targeted `resume` revision loops, and performs the **Mandatory Gemini Final Authoring / Full Polish Pass** before delivering to the user.
-- **Local Codex CLI / GPT (Engineering & Analytical Worker + Read-Only Auditor)**: executes substantial, well-bounded engineering/scientific blocks (code modules, algorithms, debugging, numerical simulation, data pipelines, math/physics verification, structured evidence tables, plotting scripts) and read-only technical audits (`review`).
+交付时先解决用户要解决的事情。只要成稿时直接给成稿。技术任务先用用户听得懂的话讲结果，附可打开的交付物与必要的实测依据。在合并方案里写明最终给用户的语言、长度、格式和交付物。把讨论轮次、阶段名、工具返回、重复路径和测试日志留在内部。核查新事实时也要核查文中隐含的承诺，例如报名方式、时间和数量，缺依据就删去或提出疑问。
 
-## Bundled Components
+1. **先判断是否需要协作。** 仅当任务简单且用户未要求双审时，自己完成一般问答、文案或审美微调。仅改眼前一句措辞、标点或标题时直接给成稿，即使带了 `/codex-bridge` 也无需查询模型、状态、交换格式或登记任务。其他简单任务按需用 `direct` 记录原因。需核实的文稿、解释或回信无论长短都选 `write`，先理解读者真正的问题，自己写稿。改代码并跑测试、复杂计算、批处理、跨文件变更选 `build`。混合工作只派可独立验收的技术部分，所有面向人的语言由自己完成。
+2. **确定可分享范围。** Codex CLI 使用云端订阅。只有公开或虚构材料可进入协作。保密稿件、专利材料、真实研究数据、凭据及其派生内容仅在本地处理，不写入长期记忆。不得用虚构标记包装真实材料。受限工作区只做本地工作，明确说明复核范围。
+3. **核对上下文。** 先看当前原话和更正、Context Anchor 的账本与相关卡、最新有效文件及废弃版本。当前对话的 hook 给出完整 `team` 命令和 conversation ID。没有 ID 时核对本轮 artifact 目录名，禁止猜另一对话或使用工作区最近会话。状态命令不产生模型调用。
+4. **执行协作。** 阅读 [交换格式](references/prompt_contract.md)。首选 MCP 服务 `codex-bridge_monitor`。用 `codex_bridge_models` 一次读取型号和方括号里的支持档位。信息完整时无需另跑 CLI。为本任务选择审核型号、审核深度、执行深度及理由。执行必须使用当前可用的最新 GPT 旗舰（当前为 GPT-6.3 Astra），由插件在实施前复查。实施强度最低 `high`，根据任务上调，审核可单独选择适合的任一可用档位。
 
-- Always-active division-of-labor rule: [rules/AGENTS.md](../../../rules/AGENTS.md)
-- Mechanical `PreToolUse` + `Stop` quality gates: [hooks.json](../../../hooks.json) → [hooks/quality_gate.py](../../../hooks/quality_gate.py)
-- Bridge CLI (zero third-party dependencies, Windows / macOS / Linux): [codex_bridge.py](./scripts/codex_bridge.py)
-- Strict execution report schema: [codex_report.schema.json](./schemas/codex_report.schema.json)
-- Strict two-tier read-only review schema: [codex_review.schema.json](./schemas/codex_review.schema.json)
-- Dispatch, revision, audit, and final-authoring templates: [prompt_contract.md](./references/prompt_contract.md)
+   - `codex_bridge_team_status` 接收当前 `conversation`、绝对 `workdir`。先查状态与用户步号。用户说“修复这些问题”时，不能仅转发用户步号，按 prior_answer_steps 从可分享的上次答复中逐项摘录真实症状，作为 findings 数组传入（每项为 step 整数和逐字 quote）。指令和提案不混进症状。
+   - 运行中的 `live_progress` 仅显示本次任务当前调用的简要进展。需要查账本指针时向 `codex_bridge_workspace_context` 同时传 `workdir` 和 `conversation`，若返回 `ambiguous`，核对会话 ID 后再查。
+   - `codex_bridge_team` 接收相同两个参数及 `request_json`（单步请求的 JSON 字符串）。每次只提交一项。返回 `running=true` 时用状态工具另加 `wait_seconds=20`，直到返回阶段结果，再使用最新 `revision` 继续。不要把等待中的状态当成最终答案。
+   - MCP 未加载时可使用 CLI。先执行 `python "<本技能目录>/scripts/codex_bridge.py" models`。将请求写入本次对话的 scratch 目录，用下面的命令运行。若运行环境无法读取会话绑定或返回空模型清单，改用宿主提供的 MCP 工具。不要修改权限配置。
 
-## Hard Role Boundaries (Non-Negotiable)
-
-| Task Type | Owner | Rule |
-| :--- | :--- | :--- |
-| Code modules, algorithms, numerical simulation, data processing, multi-file debugging, plotting scripts, math/code audits | **Codex (GPT)** → reviewed & polished by **Gemini** | Delegate via `codex_bridge.py run` (or `review` for read-only audits). Treat every output as an **intermediate engineering draft**. |
-| **Final human-facing persuasive or narrative writing**: peer-review rebuttal/response letters, academic prose/polishing, executive reports, proposals, presentation storytelling, UX copy | **Gemini Directly (NEVER delegate final copy to Codex)** | Codex's factual/terse style produces choppy, defensive, unreadable prose. For hybrid tasks (e.g., physics audit + rebuttal letter), use Codex **only** for read-only technical audit (`review`), numerical calculations, or raw evidence tables — **Gemini writes and builds the final reader-facing deliverable directly**. |
-| Edits under ~40 lines, wording tweaks, tightly coupled visual/layout iteration | **Gemini Directly** | Skip Codex dispatch overhead. |
-
-## Core Principles
-
-1. **Codex Output Is Always a Draft ("半成品底稿")**: Never forward raw Codex prose, raw Codex Word/Markdown/HTML documents, or unverified diffs straight to the user. Every `run` / `resume` / `fork` returns an `orchestrator_gate` payload and is mechanically checked by the plugin's `Stop` hook (`hooks/quality_gate.py`).
-2. **Quality First Over Disk Shrinking**: Keep sessions **resumable by default (`ephemeral=false`)** so multi-turn review-and-revise preserves full context. Keep Codex's native session cache in its default `$CODEX_HOME` location. Use `--prune-generated-images` (lossless) only after final outputs succeed; reserve `--ephemeral` for throwaway one-shots that will never need `resume`.
-3. **Strict Workspace Hygiene (No Stray Files)**: Always anchor `--workdir` directly to the active Antigravity workspace directory (or the user-specified task subfolder inside it). Pass long specs via `--stdin` or write temporary prompt files inside the conversation's artifact `scratch/` directory—never scatter stray prompt/temp files in the project root.
-
-## Configuration Precedence
-
-`CLI flags` > `Env vars (CODEX_BRIDGE_*)` > `Optional ~/.codex-bridge.json` > `Codex ~/.codex/config.toml`:
-
-- `CODEX_BRIDGE_MODEL` / `CODEX_BRIDGE_EFFORT`: default executor model & reasoning effort (unset -> Codex `config.toml`).
-- `CODEX_BRIDGE_REVIEW_MODEL` / `CODEX_BRIDGE_REVIEW_EFFORT`: optional dedicated reviewer tier for `review` (e.g., `gpt-6.2-sol` + `high`, escalating to `gpt-6.2-astra` + `xhigh` for high-stakes logic).
-- `CODEX_BRIDGE_MAX_REVIEW_ROUNDS`: revision-loop cap before escalating to the user (default `2`).
-- `CODEX_BRIDGE_IDLE_TIMEOUT`: stall-only watchdog in seconds (default `600` = terminates only if Codex emits zero output for 10 minutes; resets on every live event so healthy long tasks finish cleanly).
-- `CODEX_BRIDGE_SANDBOX` (default `workspace-write`; `review` defaults to `read-only`), `CODEX_BRIDGE_APPROVAL` (default `never`).
-- `CODEX_BRIDGE_EPHEMERAL` (default `false`; `resume`/`fork` always stay resumable unless `--ephemeral` is passed explicitly on CLI).
-- `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES` (lossless post-success cleanup of `$CODEX_HOME/generated_images/<session_id>`).
-- `CODEX_BRIDGE_STATE_DIR` (optional centralized bridge log/telemetry directory to keep workspaces spotless).
-- `CODEX_BRIDGE_ALLOW_API_KEY` (default `false`: strips `OPENAI_API_KEY` / `CODEX_API_KEY` to guarantee ChatGPT subscription billing).
-- `CODEX_BRIDGE_CODEX_BIN` (explicit `codex` binary path).
-
-## 5-Stage Closed-Loop Workflow (Mechanically Enforced)
-
-### Stage 1: Plan, Classify Boundary & Lock Interfaces (Gemini Lead)
-- Inspect the workspace, code, data, and constraints first.
-- **Check the Hard Role Boundary table above**: split hybrid tasks cleanly so Codex handles ONLY technical verification/computation/data/code while Gemini retains ownership of reader-facing narrative, persuasion, and final document/UI presentation.
-- **Optional Plan / Technical Challenge**: For high-stakes math, physics, or architecture decisions, run `codex_bridge.py review` (read-only) so Codex independently checks assumptions, edge cases, and blind spots before implementation starts.
-
-### Stage 2: Compile Dispatch Spec & Run Codex (`run`)
-Compile a structured task spec following [prompt_contract.md](./references/prompt_contract.md) §1 (Objective, Context & Inputs, Interfaces & Editable Scope, Technical Requirements, Acceptance & Sibling Completeness, Verification Criteria).
-
-```bash
-# 1. Start a resumable implementation session anchored to the active workspace
-python "<skill_dir>/scripts/codex_bridge.py" run \
-  --workdir "<active_workspace_dir>" \
-  --name "<task-alias>" \
-  --prompt-file "<scratch_or_prompt_file>"
-
-# 2. Send targeted Gemini review feedback back to the same Codex session (max 2 rounds)
-python "<skill_dir>/scripts/codex_bridge.py" resume \
-  --workdir "<active_workspace_dir>" \
-  --session "<task-alias>" \
-  --prompt-file "<feedback_prompt_file>"
-
-# 3. Fork a parallel experimental branch when comparing alternatives
-python "<skill_dir>/scripts/codex_bridge.py" fork \
-  --workdir "<active_workspace_dir>" \
-  --session "<task-alias>" \
-  --new-name "<branch-alias>" \
-  --prompt-file "<branch_prompt_file>"
-
-# 4. Run a read-only two-tier Codex audit (plan challenge or high-stakes final check)
-python "<skill_dir>/scripts/codex_bridge.py" review \
-  --workdir "<active_workspace_dir>" \
-  --name "<review-alias>" \
-  --prompt-file "<audit_prompt_file>"
-
-# 5. Diagnostics, quota, models, telemetry, and optional cache cleanup
-python "<skill_dir>/scripts/codex_bridge.py" doctor
-python "<skill_dir>/scripts/codex_bridge.py" quota
-python "<skill_dir>/scripts/codex_bridge.py" models
-python "<skill_dir>/scripts/codex_bridge.py" telemetry --limit 20
-python "<skill_dir>/scripts/codex_bridge.py" list --workdir "<active_workspace_dir>"
-python "<skill_dir>/scripts/codex_bridge.py" cleanup --workdir "<active_workspace_dir>"
+```text
+python "<本技能目录>/scripts/codex_bridge.py" team --workdir "<工作目录>" --conversation "<当前会话ID>" --request-file "<scratch>/exchange.json"
 ```
 
-- **Never kill healthy long runs with short wall-clock `--timeout`**: Leave `--timeout 0` (the default) for substantial tasks; rely on `--idle-timeout` (default `600s`) plus Antigravity's `NotificationTimeoutSeconds` (`600`–`900s`).
-- **Shard very large batch workloads**: Split >8 repositories or >50 large files into 2–3 concurrent `codex_bridge.py run` sessions (distinct `--name` aliases) and synthesize in Gemini.
-- Pass `--image "<path>"` (repeatable) whenever Codex needs to inspect figures, diagrams, or UI screenshots.
+方案讨论通常两轮，第一轮 GPT 独立评估，第二轮审核 Gemini 合并方案。一次集中列出重要问题，仅剩实质阻断时再用最后一轮。第三轮后有分歧则保留证据请用户裁决。执行和成果审核另计，成果审核最多两次。不要重复 start、amend 或换会话来重置预算。
 
-### Stage 3: Independent 4-Axis Gemini Inspection (Never Trust Summaries or Regex Alone)
-After Codex finishes, check `orchestrator_gate` and inspect the **real deliverables** across **all 4 axes**:
-1. **Technical & Empirical Correctness**: Check `ok`, `workspace_audit.changed_files`, real diffs, code/math logic, and run verification tests/commands yourself.
-2. **User-Goal, Stance & Audience Fit (CRITICAL — Not Just Keyword Regexes!)**: Read the actual output from the end reader/user's seat. Does it actually accomplish *why* the user asked for it? Does it explain clearly and hold the intended constructive stance—or does it feel cold, defensive, disconnected, or missing its core explanatory purpose?
-3. **Sibling Completeness**: Verify every changed rule, symbol, parameter, or behavior was updated across all parallel places.
-4. **Human Readability & Visual Comfort**: Inspect rendered figures/PDFs/UI via `read_file` and check whether prose reads naturally and comfortably for a human reader.
+省略 `--request-file` 即查状态。按返回的 `stage` 和 `next` 推进，处理所有阻断意见。用真正的新证据解决分歧，反复出现同一争议时复查依据。确实需要用户决定时 `pause`，保留未通过状态。用户改变要求则 `amend`。勿通过低层 run、resume、review、board --ack 等跳过当前协作。
 
-### Stage 4: Directed Revision Loop (Gemini → Codex `resume`, Max 2 Rounds)
-Classify every defect found in Stage 3 into two strict tiers:
-- **Blocking (Must-Fix → bounce back via `resume`)**:
-  - Wrong logic/math/facts, failing tests, broken interfaces, incomplete sibling edits, **OR**
-  - **Goal / Stance / Explanatory-Logic Failure** (e.g., misses the user's real communicative purpose, lacks clear logical explanation, or solves the wrong framing).
-  Compile a focused Revision Spec ([prompt_contract.md](./references/prompt_contract.md) §2) with exact location/evidence, concrete target behavior, `Keep Unchanged` constraints, and a verification check.
-- **Gemini-Owned Polish & Authoring (Hold for Stage 5)**:
-  - Tone, prose flow, de-GPT-ification, cohesive storytelling, typography, layout aesthetics, and copy clarity—owned directly by Gemini in Stage 5 once the technical substance passes.
+**暂停必须当场告知。** 一旦返回 paused，立即向用户说明 user_notice、卡在哪一步、哪些结论尚未核验和是否需要决定，不要在长篇结尾才提。不得改由 codex exec、fork、resume 或临时脚本绕过。历史暂停仅代表当时那项任务。verify 表示实施后沙箱无法启动 Git Bash，在宿主已有授权内原样复测。未获成功回执时不得报通过。审核报告里隐去的示例只在本机核对。用户明确指定了本轮执行档位时仅在指定范围中选择，不能用较低档位替代。
 
-**Hard Loop Cap (`max_review_rounds = 2`)**: Allow at most **2 revision rounds** per task. If `review_loop_warning` triggers or blocking issues still remain after Round 2, stop looping and escalate cleanly to the user with concrete options and a recommendation.
-
-### Stage 5: Mandatory Gemini Final Authoring, Full Polish & Regression Re-Check → Deliver
-Once Codex's engineering substance passes Stage 3–4, **Gemini takes full ownership of the final deliverable**:
-1. **Full Final Authoring / Polish Pass (NO Superficial Patching)**:
-   - **Human-facing documents, prose, reports, letters, presentations, UI copy**: Rewrite/regenerate the full reader-facing text and presentation cleanly as Gemini—coherent, natural, comfortable to read, and directly aligned with the user's goal. **Swapping 2–3 opening sentences inside Codex's raw prose is forbidden and does NOT count as Stage 5.**
-   - **Code & data deliverables**: Simplify over-engineered GPT boilerplate, clarify comments/logs/UX messages, and ensure clean formatting without breaking verified logic.
-2. **Mandatory Post-Edit Regression Re-Check (Mechanically Enforced by `Stop` Hook)**:
-   - After Gemini's final edits, **re-run verification commands/tests and visually re-inspect rendered PDFs/figures/UI (`read_file`)** to prove zero regressions.
-   - If Gemini attempts to reply without inspecting Codex's output, without rewriting/polishing human-facing files Codex touched, or without re-verifying after its final edit, the bundled `Stop` hook (`hooks/quality_gate.py`) will block termination and force completion of the missed gate(s).
-3. **Plain-Language Delivery**: Never dump raw JSON, command logs, or defensive boilerplate. Lead with:
-   - **Core Conclusion**: Direct outcome and verified numbers upfront.
-   - **Deliverables**: Clickable paths to created/updated files or figures.
-   - **Material Assumptions / Blockers**: Only decision-relevant items (omit if none).
-   - **Next Options**: 1–3 concrete follow-ups only if further iteration is useful.
-
-## Guardrails
-
-- **Data Privacy**: Local Codex CLI sends prompts and read workspace context to OpenAI's backend. Never feed restricted, confidential, or regulated materials into Codex unless explicitly authorized by the user.
-- **No `codex mcp-server` Dependency**: Modern Codex CLI (`0.172.0+`) removed `codex mcp-server`; task execution uses `codex exec` / `resume` / `fork`, while `codex app-server --stdio` is used only for short-lived `account/rateLimits/read` quota lookups.
+5. **自己验收。** 使用本次返回的 handoff 路径或 history 中该步的 alias 核对交接，不取工作区最近一次。用 read_file 读每个最终文件。技术任务还要自己在同一工作目录单独执行约定的验证命令，等待退出码 0。若不满足需要，明确问题、证据和修法，用 `reject` 重新讨论。实质改动都须复审。对被退回的每个 R 编号复现症状并检查同类问题，在 audit 的 evidence 同时提交 C 和 R 证据。最终从使用者角度亲自走一遍核心场景。未能实测的部分和影响放在结论中，绝不拿测试总数代替实际使用。只在 `dual_approved=true` 时说双方通过。对话内的严谨文字原样交付 `approved_draft`，需要说明时另附简短说明。不得照搬 GPT 评语或用几句润色代替自己的论证。

@@ -35,17 +35,34 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bridge_core import (  # noqa: E402
+    FLAGSHIP_POLICIES,
     USER_CONFIG_FILENAME,
     BridgeTelemetryStore,
     build_codex_env,
     diff_workspace_snapshot,
     find_codex_binary,
+    flagship_worker,
     get_codex_home,
     now_iso,
     query_codex_quota,
     read_codex_models_catalog,
     resolve_telemetry_dir,
+    select_model,
     snapshot_workspace,
+)
+from context_sync import (  # noqa: E402
+    BOARD_MD_FILENAME,
+    HANDOFF_MD_FILENAME,
+    acknowledge_board_actions,
+    build_context_pack,
+    build_recommended_next_command,
+    find_legacy_workspace_dirs,
+    merge_legacy_sessions_data,
+    migrate_workspace_state,
+    read_verified_handoff,
+    read_workspace_board,
+    resolve_workspace_state_dir,
+    write_handoff_and_update_board,
 )
 
 # Ensure clean UTF-8 output on Windows consoles
@@ -214,29 +231,23 @@ def resolve_defaults() -> dict[str, Any]:
 
 
 def state_paths(workdir: Path, state_dir: str | None = None) -> tuple[Path, Path, Path]:
-    if state_dir:
-        base = Path(state_dir).expanduser().resolve()
-        ws_hash = hashlib.sha1(str(workdir.resolve()).encode("utf-8")).hexdigest()[:10]
-        ws_label = slugify(workdir.name or "workspace")[:24]
-        root = base / f"{ws_label}-{ws_hash}"
-    else:
-        root = workdir / STATE_DIR_NAME
-    sessions_file = root / "sessions.json"
-    runs_dir = root / "runs"
-    return root, sessions_file, runs_dir
+    return resolve_workspace_state_dir(workdir, state_dir)
 
 
 def load_sessions(workdir: Path, state_dir: str | None = None) -> dict[str, Any]:
     _, sessions_file, _ = state_paths(workdir, state_dir)
-    if not sessions_file.exists():
-        return {"version": 1, "last_alias": None, "sessions": {}}
-    try:
-        data = json.loads(sessions_file.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
-            return data
-    except (json.JSONDecodeError, OSError):
-        pass
-    return {"version": 1, "last_alias": None, "sessions": {}}
+    store: dict[str, Any] = {"version": 1, "last_alias": None, "sessions": {}}
+    if sessions_file.exists():
+        try:
+            data = json.loads(sessions_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+                store = data
+        except (json.JSONDecodeError, OSError):
+            pass
+    legacy_dirs = find_legacy_workspace_dirs(workdir, state_dir)
+    if legacy_dirs:
+        store, _ = merge_legacy_sessions_data(store, legacy_dirs)
+    return store
 
 
 @contextmanager
@@ -245,9 +256,9 @@ def sessions_lock(workdir: Path, state_dir: str | None = None, timeout_sec: floa
     root, _, _ = state_paths(workdir, state_dir)
     root.mkdir(parents=True, exist_ok=True)
     lock_file = root / "sessions.lock"
-    deadline = time.monotonic() + timeout_sec
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
     acquired = False
-    while time.monotonic() < deadline:
+    while True:
         try:
             fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
@@ -258,8 +269,11 @@ def sessions_lock(workdir: Path, state_dir: str | None = None, timeout_sec: floa
             try:
                 if time.time() - lock_file.stat().st_mtime > 30.0:
                     lock_file.unlink(missing_ok=True)
+                    continue
             except OSError:
                 pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out after {timeout_sec}s waiting for sessions lock: {lock_file}")
             time.sleep(0.05)
     try:
         yield
@@ -328,15 +342,23 @@ def read_prompt_text(args: argparse.Namespace) -> str:
     return text
 
 
-def wrap_prompt(raw_prompt: str, raw_mode: bool, *, phase: str = "implement") -> str:
+def wrap_prompt(
+    raw_prompt: str,
+    raw_mode: bool,
+    *,
+    phase: str = "implement",
+    context_text: str = "",
+) -> str:
     if raw_mode:
-        return raw_prompt
+        return (context_text + raw_prompt) if context_text else raw_prompt
     if phase == "revise":
         header = REVISION_CONTRACT_HEADER
     elif phase == "review":
         header = REVIEW_CONTRACT_HEADER
     else:
         header = EXECUTION_CONTRACT_HEADER
+    if context_text:
+        return header + "\n" + context_text + raw_prompt + "\n"
     return header + raw_prompt + "\n"
 
 
@@ -774,10 +796,13 @@ def build_codex_command(
         f'sandbox_mode="{sandbox}"',
         f'approval_policy="{approval}"',
     ]
+    is_windows = (platform_name or os.name) == "nt"
+    if is_windows and sandbox in ("workspace-write", "read-only"):
+        # Match the desktop preference without changing the user's saved configuration.
+        config_overrides.append("features.prefer_mxc=true")
     if effort:
         config_overrides.insert(0, f'model_reasoning_effort="{effort}"')
     if inherit_path:
-        is_windows = (platform_name or os.name) == "nt"
         path_key = "Path" if is_windows else "PATH"
         config_overrides.append(f"shell_environment_policy.set.{path_key}={json.dumps(inherit_path)}")
         config_overrides.append('shell_environment_policy.set.PYTHONUTF8="1"')
@@ -942,11 +967,12 @@ def execute_codex_turn(
     state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
     codex_bin = find_codex_binary(args.codex_bin or defaults["codex_bin"])
     raw_prompt = read_prompt_text(args)
+    from team_context import private_workspace
+    if private_workspace(workdir):
+        raise ValueError("Local-only workspace. Do not transmit private files or excerpts to remote Codex.")
 
     default_phase_by_mode = {"run": "implement", "resume": "revise", "review": "review", "fork": "explore"}
     effective_phase = getattr(args, "phase", None) or default_phase_by_mode.get(mode, "implement")
-    final_prompt = wrap_prompt(raw_prompt, raw_mode=args.raw_prompt, phase=effective_phase)
-
     is_review_phase = mode == "review" or effective_phase == "review"
 
     schema_file: Path | None = None
@@ -959,6 +985,43 @@ def execute_codex_turn(
     store = load_sessions(workdir, state_dir)
     sessions = store.setdefault("sessions", {})
     existing = sessions.get(alias, {})
+
+    auto_context_enabled = not bool(getattr(args, "no_auto_context", False))
+    explicit_ledger = getattr(args, "ledger", None)
+    extra_ctx_files = list(getattr(args, "context_file", None) or [])
+    if auto_context_enabled or explicit_ledger or extra_ctx_files:
+        ctx_pack = build_context_pack(
+            workdir,
+            state_dir=state_dir,
+            explicit_ledger=explicit_ledger,
+            extra_context_files=extra_ctx_files,
+            last_context_fingerprint=existing.get("last_context_fingerprint") if mode == "resume" else None,
+            force_include=bool(explicit_ledger or extra_ctx_files),
+            include_auto_sources=auto_context_enabled,
+            conversation_id=getattr(args, "conversation", None),
+        )
+    else:
+        ctx_pack = {
+            "included": False,
+            "delta_skipped": False,
+            "fingerprint": None,
+            "chars": 0,
+            "redacted_count": 0,
+            "ledger_path": None,
+            "board_path": None,
+            "sources": [],
+            "text": "",
+        }
+    context_sync_meta = {k: v for k, v in ctx_pack.items() if k != "text"}
+    if getattr(args, "workflow", None):
+        context_sync_meta.update(included=True, chars=len(raw_prompt), fingerprint=args.workflow["packet_sha256"],
+                                 sources=[{"kind": "selected_user_turns", "steps": args.workflow["user_steps"]}])
+    final_prompt = wrap_prompt(
+        raw_prompt,
+        raw_mode=args.raw_prompt,
+        phase=effective_phase,
+        context_text=ctx_pack["text"],
+    )
     parent_meta: dict[str, Any] = {}
     if mode in ("resume", "fork") and target_session_id:
         for meta in sessions.values():
@@ -985,6 +1048,28 @@ def execute_codex_turn(
         effective_effort = args.effort if args.effort is not None else defaults["effort"]
         effective_sandbox = args.sandbox if args.sandbox is not None else defaults["sandbox"]
 
+    if is_review_phase:
+        if args.sandbox not in (None, "read-only") or getattr(args, "add_dir", None):
+            raise ValueError("Audit sessions require read-only access without writable --add-dir.")
+        if args.config and any(re.match(r"\s*(?:sandbox|approval_policy|permissions|profile|model)", c) for c in args.config):
+            raise ValueError("Use explicit review settings. Permission overrides are not allowed.")
+        effective_sandbox = "read-only"
+    auto_worker = defaults["model"] in FLAGSHIP_POLICIES and not is_review_phase
+    if effective_model in FLAGSHIP_POLICIES or auto_worker:
+        catalog = getattr(args, "worker_catalog", None) or read_codex_models_catalog(
+            codex_bin=codex_bin, refresh=not is_review_phase)
+        if catalog.get("stale") and not is_review_phase:
+            raise ValueError("Cannot confirm the current flagship. Refresh the model catalog before execution.")
+        if is_review_phase:
+            flagship = select_model(catalog, "latest-flagship", effective_effort)
+        else:
+            flagship, effective_effort = flagship_worker(catalog, effective_effort)
+        if auto_worker and args.model and args.model not in FLAGSHIP_POLICIES and args.model != flagship:
+            raise ValueError(f"This worker requires {flagship}. Omit --model to select it automatically.")
+        if not is_review_phase and any(re.match(r"\s*(model|profile|model_reasoning_effort)\s*=", opt)
+                                       for opt in (args.config or [])):
+            raise ValueError("Use --effort for workers. The latest flagship and minimum high are enforced.")
+        effective_model = flagship
     effective_approval = args.approval if args.approval is not None else defaults["approval"]
     # Quality-first guard: never let a global ephemeral default break an active resume/fork session
     if args.ephemeral is not None:
@@ -1013,13 +1098,13 @@ def execute_codex_turn(
     revision_round = (prior_revisions + 1) if effective_phase == "revise" else prior_revisions
     max_review_rounds = int(defaults["max_review_rounds"])
     review_loop_warning: str | None = None
-    if effective_phase == "revise" and revision_round > max_review_rounds:
+    if not getattr(args, "workflow", None) and effective_phase == "revise" and revision_round > max_review_rounds:
         review_loop_warning = (
             f"Revision round {revision_round} exceeds the configured cap ({max_review_rounds}). "
             "Avoid infinite loops: escalate any remaining blocking issues to the user with clear options."
         )
     _, _, runs_dir = state_paths(workdir, state_dir)
-    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_dir = runs_dir / f"{stamp}_{alias}_t{turn_num}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1068,6 +1153,7 @@ def execute_codex_turn(
         ephemeral=effective_ephemeral,
         prompt_preview=raw_prompt,
         prompt_summary=extract_prompt_summary(raw_prompt),
+        workflow=getattr(args, "workflow", None),
     )
 
     before_snap = snapshot_workspace(workdir)
@@ -1082,15 +1168,23 @@ def execute_codex_turn(
     )
 
     t0 = time.monotonic()
-    exit_code, stdout_text, stderr_text, timeout_reason = _run_codex_streaming(
-        cmd,
-        prompt_text=final_prompt,
-        workdir=workdir,
-        env=env,
-        timeout_sec=int(args.timeout or 0),
-        idle_timeout_sec=effective_idle_timeout,
-        on_event=_on_live_event,
-    )
+    launch_error: str | None = None
+    try:
+        exit_code, stdout_text, stderr_text, timeout_reason = _run_codex_streaming(
+            cmd,
+            prompt_text=final_prompt,
+            workdir=workdir,
+            env=env,
+            timeout_sec=int(args.timeout or 0),
+            idle_timeout_sec=effective_idle_timeout,
+            on_event=_on_live_event,
+        )
+    except Exception as exc:
+        exit_code = 127 if isinstance(exc, FileNotFoundError) else 126
+        stdout_text = ""
+        stderr_text = ""
+        timeout_reason = None
+        launch_error = f"Failed to launch Codex subprocess ({type(exc).__name__}): {exc}"
     timed_out = timeout_reason is not None
     duration_sec = round(time.monotonic() - t0, 2)
     workspace_audit = diff_workspace_snapshot(workdir, before_snap)
@@ -1119,8 +1213,21 @@ def execute_codex_turn(
         except json.JSONDecodeError as exc:
             parse_warning = f"Could not parse last message as JSON: {exc}"
 
-    ok = (exit_code == 0) and (not timed_out) and bool(raw_last_message)
+    ok = (launch_error is None and exit_code == 0 and not timed_out and bool(raw_last_message)
+          and parse_warning is None and not parsed["errors"])
     error_parts: list[str] = []
+    if schema_file == DEFAULT_REVIEW_SCHEMA_PATH and report_obj is not None:
+        verdict = report_obj.get("verdict")
+        blocking = report_obj.get("blocking_issues")
+        if (not isinstance(blocking, list) or verdict not in {"approve", "request_changes"}
+                or (verdict == "approve") == bool(blocking) or not report_obj.get("checked_items")):
+            ok = False
+            error_parts.append("Incomplete or contradictory read-only review. Check evidence before retrying.")
+    if is_review_phase and workspace_audit.get("changed_files"):
+        ok = False
+        error_parts.append("Workspace changed during read-only review. Reconcile changes and audit again.")
+    if launch_error:
+        error_parts.append(launch_error)
     changed_count = len(workspace_audit.get("changed_files") or [])
     if timed_out:
         if timeout_reason == "idle_stall":
@@ -1149,8 +1256,8 @@ def execute_codex_turn(
         final_conclusion = raw_last_message[:240] if raw_last_message else ""
     elif isinstance(report_obj, dict):
         if is_review_phase:
-            final_status = report_obj.get("verdict") or ("completed" if ok else "failed")
-            final_conclusion = report_obj.get("summary") or raw_last_message[:240]
+            final_status = (report_obj.get("verdict") or "assessment") if ok else "failed"
+            final_conclusion = report_obj.get("summary") or report_obj.get("proposal") or raw_last_message[:240]
         else:
             final_status = report_obj.get("status") or ("completed" if ok else "failed")
             final_conclusion = report_obj.get("core_conclusion") or raw_last_message[:240]
@@ -1176,25 +1283,10 @@ def execute_codex_turn(
             if isinstance(report_obj.get("key_metrics"), list):
                 key_metrics_payload = report_obj["key_metrics"][:6]
 
-    telemetry.finish_call(
-        call_id,
-        ok=ok,
-        status=str(final_status or ("completed" if ok else "failed")),
-        session_id=resolved_session_id,
-        duration_sec=duration_sec,
-        usage=parsed["usage"],
-        changed_files=workspace_audit.get("changed_files") or [],
-        conclusion=final_conclusion,
-        error=error_str,
-        run_dir=str(run_dir),
-        verification=verification_payload,
-        key_metrics=key_metrics_payload,
-        review_summary=review_summary_payload,
-        timeout_reason=timeout_reason,
-    )
-
     changed_entries = workspace_audit.get("changed_files") or []
-    changed_paths = [str(item.get("path") or "") for item in changed_entries if isinstance(item, dict) and item.get("path")]
+    changed_paths = [
+        str(item.get("path") or "") for item in changed_entries if isinstance(item, dict) and item.get("path")
+    ]
     human_facing_files = [
         p for p in changed_paths if Path(p).suffix.lower() in HUMAN_FACING_EXTS
     ]
@@ -1202,10 +1294,10 @@ def execute_codex_turn(
     gate_checklist: list[str] = []
     if requires_gate:
         gate_checklist.append(
-            "Stage 3 Inspect: Read actual changed files/visuals and audit both technical accuracy AND user-goal/stance/readability fit (never rubber-stamp regex checks)."
+            "Stage 3 Inspect: Read handoff.md + actual changed files/visuals and audit both technical accuracy AND user-goal/stance/readability fit (never rubber-stamp regex checks)."
         )
         gate_checklist.append(
-            f"Stage 4 Revise: If facts, completeness, or communicative goal/stance fail, bounce back via `codex_bridge.py resume` (max {max_review_rounds} rounds)."
+            f"Stage 4 Revise: If facts, completeness, or communicative goal/stance fail, bounce back via warm `codex_bridge.py resume` (max {max_review_rounds} rounds)."
         )
         if human_facing_files:
             gate_checklist.append(
@@ -1224,8 +1316,26 @@ def execute_codex_turn(
         "required_next_steps": gate_checklist,
     }
 
+    verdict_val = report_obj.get("verdict") if (is_review_phase and isinstance(report_obj, dict)) else None
+    blocking_cnt = len(report_obj.get("blocking_issues") or []) if (is_review_phase and isinstance(report_obj, dict)) else 0
+    next_action_summary, recommended_next_cmd = build_recommended_next_command(
+        workdir=workdir,
+        alias=alias,
+        mode="review" if is_review_phase else mode,
+        ok=ok,
+        resumable=not effective_ephemeral,
+        timed_out=timed_out,
+        verdict=verdict_val,
+        blocking_count=blocking_cnt,
+        human_facing_files=human_facing_files,
+    )
+
+    if getattr(args, "workflow", None):
+        next_action_summary = "Check the bound team status. This result alone does not authorize delivery."
+        recommended_next_cmd = None
     envelope: dict[str, Any] = {
         "ok": ok,
+        "workflow": getattr(args, "workflow", None),
         "call_id": call_id,
         "mode": mode,
         "phase": effective_phase,
@@ -1240,6 +1350,11 @@ def execute_codex_turn(
         "revision_round": revision_round,
         "max_review_rounds": max_review_rounds,
         "review_loop_warning": review_loop_warning,
+        "context_sync": context_sync_meta,
+        "handoff_path": str(run_dir / HANDOFF_MD_FILENAME),
+        "board_path": str(state_paths(workdir, state_dir)[0] / BOARD_MD_FILENAME),
+        "next_action": next_action_summary,
+        "recommended_next_command": recommended_next_cmd,
         "orchestrator_gate": orchestrator_gate,
         "timestamp": now_iso(),
         "duration_sec": duration_sec,
@@ -1256,7 +1371,6 @@ def execute_codex_turn(
         "error": error_str,
         "run_dir": str(run_dir),
     }
-    result_file.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     with sessions_lock(workdir, state_dir):
         store = load_sessions(workdir, state_dir)
@@ -1279,6 +1393,8 @@ def execute_codex_turn(
         session_entry["resumable"] = not effective_ephemeral
         session_entry["last_status"] = final_status
         session_entry["last_conclusion"] = final_conclusion
+        if ctx_pack.get("fingerprint"):
+            session_entry["last_context_fingerprint"] = ctx_pack["fingerprint"]
         session_entry["turns"].append(
             {
                 "turn": turn_num,
@@ -1290,6 +1406,7 @@ def execute_codex_turn(
                 "ephemeral": effective_ephemeral,
                 "duration_sec": duration_sec,
                 "run_dir": str(run_dir),
+                "handoff_path": str(run_dir / HANDOFF_MD_FILENAME),
                 "status": session_entry["last_status"],
             }
         )
@@ -1297,6 +1414,38 @@ def execute_codex_turn(
         if not effective_ephemeral:
             store["last_alias"] = alias
         save_sessions(workdir, store, state_dir)
+
+    handoff_file, board_file = write_handoff_and_update_board(
+        workdir=workdir,
+        state_dir=state_dir,
+        run_dir=run_dir,
+        envelope=envelope,
+        sessions_store=store,
+        context_sync_meta=context_sync_meta,
+    )
+    envelope["handoff_path"] = str(handoff_file)
+    envelope["board_path"] = str(board_file)
+    result_file.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    telemetry.finish_call(
+        call_id,
+        ok=ok,
+        status=str(final_status or ("completed" if ok else "failed")),
+        session_id=resolved_session_id,
+        duration_sec=duration_sec,
+        usage=parsed["usage"],
+        changed_files=workspace_audit.get("changed_files") or [],
+        conclusion=final_conclusion,
+        error=error_str,
+        run_dir=str(run_dir),
+        verification=verification_payload,
+        key_metrics=key_metrics_payload,
+        review_summary=review_summary_payload,
+        timeout_reason=timeout_reason,
+        context_sync=context_sync_meta,
+        handoff_path=str(handoff_file),
+        board_path=str(board_file),
+    )
 
     return envelope
 
@@ -1399,10 +1548,13 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     defaults = resolve_defaults()
-    catalog = read_codex_models_catalog(codex_bin=args.codex_bin or defaults["codex_bin"])
+    catalog = read_codex_models_catalog(codex_bin=args.codex_bin or defaults["codex_bin"], refresh=args.refresh)
+    policy = defaults["model"]
     catalog["bridge_defaults"] = {
-        "model": defaults["model"] or "(codex config default)",
-        "effort": defaults["effort"] or "(codex config default)",
+        "model": select_model(catalog, policy, None) if policy in FLAGSHIP_POLICIES else policy or "(codex config default)",
+        "model_policy": policy,
+        "team_selection": "Gemini selects review_model, review_effort and work_effort per task. Workers require at least high.",
+        "effort": "Gemini selects high or above" if policy in FLAGSHIP_POLICIES else defaults["effort"] or "(codex config default)",
         "sandbox": defaults["sandbox"],
     }
     catalog["ok"] = True
@@ -1520,6 +1672,84 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_board(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    if args.ack or args.ack_all:
+        res = acknowledge_board_actions(
+            workdir,
+            alias=None if args.ack_all else args.ack,
+            clear_all=bool(args.ack_all),
+            state_dir=state_dir,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    info = read_workspace_board(workdir, state_dir=state_dir)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        if info["markdown"]:
+            print(info["markdown"])
+        else:
+            print(f"No Codex Bridge board yet for workspace: {workdir}")
+            if info["active_ledger"]:
+                print(f"Active synced ledger ready: {info['active_ledger']} ({info['active_ledger_origin']})")
+    return 0
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    pack = build_context_pack(
+        workdir,
+        state_dir=state_dir,
+        explicit_ledger=args.ledger,
+        extra_context_files=args.context_file or [],
+        force_include=True,
+    )
+    if args.json:
+        print(json.dumps(pack, ensure_ascii=False, indent=2))
+    else:
+        if pack["text"]:
+            print(pack["text"])
+        else:
+            print(f"No auto-sync context sources found for workspace: {workdir}")
+    return 0
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    store = load_sessions(workdir, state_dir)
+    res = read_verified_handoff(
+        workdir,
+        state_dir=state_dir,
+        sessions_store=store,
+        session=args.session,
+        turn=args.turn,
+    )
+    if not res.get("ok"):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 1
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res["markdown"])
+    return 0
+
+
+def cmd_migrate_state(args: argparse.Namespace) -> int:
+    defaults = resolve_defaults()
+    state_dir = args.state_dir if args.state_dir is not None else defaults["state_dir"]
+    workdir = Path(args.workdir).resolve()
+    res = migrate_workspace_state(workdir, state_dir=state_dir)
+    print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     defaults = resolve_defaults()
     eff_model = args.model if args.model is not None else defaults["model"]
@@ -1527,6 +1757,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     eff_sandbox = args.sandbox if args.sandbox is not None else defaults["sandbox"]
     eff_approval = args.approval if args.approval is not None else defaults["approval"]
     eff_allow_api = bool(defaults["allow_api_key"])
+    if eff_model in FLAGSHIP_POLICIES:
+        eff_model, eff_effort = flagship_worker(read_codex_models_catalog(codex_bin=defaults["codex_bin"]), eff_effort)
 
     report: dict[str, Any] = {
         "ok": True,
@@ -1538,9 +1770,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "auth_guard": "api_key_allowed" if eff_allow_api else "subscription_only",
         "effective_defaults": {
             "model": eff_model or "(codex config default)",
-            "effort": eff_effort or "(codex config default)",
-            "review_model": defaults["review_model"] or eff_model or "(codex config default)",
-            "review_effort": defaults["review_effort"] or eff_effort or "(codex config default)",
+            "effort": eff_effort or "Gemini selects per team task",
+            "team_worker_minimum": "high",
+            "review_model": defaults["review_model"] or "Gemini selects per team task",
+            "review_effort": defaults["review_effort"] or "Gemini selects per team task",
             "max_review_rounds": defaults["max_review_rounds"],
             "idle_timeout": defaults["idle_timeout"],
             "sandbox": eff_sandbox,
@@ -1591,7 +1824,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = run_check(strict_cmd)
     report["checks"]["version"] = ver
     report["checks"]["login_status"] = login
-    report["checks"]["strict_config"] = cfg
+    report["checks"]["strict_config"] = {"exit_code": cfg["exit_code"]}
     if (
         ver["exit_code"] != 0
         or login["exit_code"] != 0
@@ -1606,6 +1839,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def add_common_exec_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--conversation", help="Bind automatic ledger lookup to this Antigravity conversation")
     parser.add_argument("--workdir", default=".", help="Workspace directory for Codex execution (default: .)")
     parser.add_argument(
         "--state-dir",
@@ -1685,8 +1919,34 @@ def add_common_exec_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"Stall watchdog: terminate only if Codex emits zero output for N seconds (default: {DEFAULT_IDLE_TIMEOUT_SEC}; 0 = disabled; env: CODEX_BRIDGE_IDLE_TIMEOUT)",
     )
+    parser.add_argument(
+        "--ledger",
+        default=None,
+        help="Optional path to Antigravity memory_ledger.md to sync into Codex context (auto-detected by default; env: CODEX_BRIDGE_LEDGER)",
+    )
+    parser.add_argument(
+        "--context-file",
+        action="append",
+        default=[],
+        help="Additional read-only context/spec file(s) to inject into Codex's Shared Project Context pack",
+    )
+    parser.add_argument(
+        "--no-auto-context",
+        action="store_true",
+        help="Disable automatic shared project context pack injection (memory_ledger + bridge_board + AGENTS.md)",
+    )
+    parser.add_argument(
+        "--force-timeout",
+        action="store_true",
+        help="Explicitly allow a short wall-clock --timeout (< 300s) for specialized quick probes",
+    )
     parser.add_argument("-c", "--config", action="append", default=[], help="Extra Codex -c key=value overrides")
     parser.add_argument("--codex-bin", default=None, help="Explicit path to codex executable (env: CODEX_BRIDGE_CODEX_BIN)")
+
+
+def cmd_team(args: argparse.Namespace) -> int:
+    from team import run_team
+    return run_team(args, sys.modules[__name__])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1695,6 +1955,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Structured multi-turn bridge from Antigravity (Gemini) to local Codex CLI (GPT).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_team = sub.add_parser("team", help="Gemini-led, conversation-bound collaboration. Omit request for status.")
+    p_team.add_argument("--conversation", required=True, help="Current Antigravity conversation ID from host hook")
+    p_team.add_argument("--workdir", default=".")
+    p_team.add_argument("--state-dir", default=None)
+    p_team.add_argument("--request-file", help="Gemini-authored UTF-8 JSON exchange in the conversation scratch directory")
+    p_team.set_defaults(func=cmd_team)
 
     p_run = sub.add_parser("run", help="Start a new Codex execution session")
     add_common_exec_args(p_run)
@@ -1739,6 +2006,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.set_defaults(func=cmd_show)
 
     p_models = sub.add_parser("models", help="List locally available Codex models and reasoning levels")
+    p_models.add_argument("--refresh", action="store_true", help="Refresh the visible account catalog using codex debug models")
     p_models.add_argument("--codex-bin", default=None)
     p_models.set_defaults(func=cmd_models)
 
@@ -1761,6 +2029,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--include-sessions", action="store_true", help="Also include $CODEX_HOME/sessions rollout JSONL files")
     p_clean.add_argument("--apply", action="store_true", help="Actually delete matched cache items (default is dry-run)")
     p_clean.set_defaults(func=cmd_cleanup)
+
+    p_board = sub.add_parser("board", help="Show or acknowledge the workspace's live Codex Bridge orchestration board")
+    p_board.add_argument("--workdir", default=".", help="Workspace directory")
+    p_board.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_board.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown")
+    p_board.add_argument("--ack", default=None, help="Mark pending orchestrator actions for a specific alias as reviewed")
+    p_board.add_argument("--ack-all", action="store_true", help="Clear all pending orchestrator actions for this workspace")
+    p_board.set_defaults(func=cmd_board)
+
+    p_ctx = sub.add_parser("context", help="Preview the auto-synced Shared Project Context pack that Codex will receive")
+    p_ctx.add_argument("--workdir", default=".", help="Workspace directory")
+    p_ctx.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_ctx.add_argument("--ledger", default=None, help="Explicit memory_ledger.md path")
+    p_ctx.add_argument("--context-file", action="append", default=[], help="Extra context file(s)")
+    p_ctx.add_argument("--json", action="store_true", help="Output structured JSON metadata + text")
+    p_ctx.set_defaults(func=cmd_context)
+
+    p_ho = sub.add_parser("handoff", help="Show the compact Executive Handoff Brief (handoff.md) from the latest or named run")
+    p_ho.add_argument("--workdir", default=".", help="Workspace directory")
+    p_ho.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_ho.add_argument("--session", default=None, help="Session alias (default: most recent)")
+    p_ho.add_argument("--turn", type=int, default=None, help="Specific 1-based turn index")
+    p_ho.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ho.set_defaults(func=cmd_handoff)
+
+    p_mig = sub.add_parser("migrate-state", help="Consolidate legacy fragmented workspace state folders into canonical deterministic dir")
+    p_mig.add_argument("--workdir", default=".", help="Workspace directory")
+    p_mig.add_argument("--state-dir", default=None, help="Optional centralized state directory")
+    p_mig.set_defaults(func=cmd_migrate_state)
 
     p_doc = sub.add_parser("doctor", help="Verify local Codex CLI, login status, effective defaults, and strict config")
     p_doc.add_argument("--model", default=None)

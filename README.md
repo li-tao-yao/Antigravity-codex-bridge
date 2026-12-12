@@ -2,45 +2,33 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
-An **Antigravity Plugin & Skill** that lets **Antigravity (Gemini)** act as your conversational project manager, prompt compiler, verifier, and plain-language translator while driving your locally authenticated **Codex CLI (GPT)** as a background engine for scientific research, numerical simulation, data processing, figure generation, and heavy coding.
+Gemini owns user intent, planning, writing, inspection and presentation. Codex contributes an independent assessment, scoped technical work and read-only review.
 
 ---
 
-## Why This Workflow Exists
+## Desktop workflow
 
-- **Mechanically enforced Gemini-lead quality loop (`v2.4.2`)**: Bundles an always-active division-of-labor rule (`rules/AGENTS.md`), an `orchestrator_gate` payload on every `run`/`resume`/`fork`, and dual native Antigravity hooks (`hooks.json` → `hooks/quality_gate.py`): a `PreToolUse` upstream guard blocking direct delegation of final persuasive human-facing prose (e.g., rebuttal letters) to Codex write runs, plus a `Stop` hook (with `transcript_full.jsonl` + `telemetry.jsonl` zero-truncation lookup and triple anti-loop guard) verifying Stage 3 inspection, Stage 5 target-file authoring, and post-edit regression re-check.
-- **Best of both subscriptions, zero extra API keys**: Reuses your Gemini subscription (inside Antigravity) and your ChatGPT Plus/Pro subscription (via local `codex` CLI login). Strips `OPENAI_API_KEY` / `CODEX_API_KEY` from Codex subprocesses by default to prevent accidental pay-as-you-go billing.
-- **Eliminates robotic / defensive GPT output**: Every call pairs phase-specific contracts (`run` / `resume` / `review`) with strict `--output-schema` JSON enforcement and objective workspace file-change audits (Git SHA-1 + `diff --stat`, or non-Git filesystem snapshots).
-- **Built-in User-First MCP Apps Console & Quota Monitor (`v2.3`)**: Ships a zero-dependency Python stdio MCP server bundled directly in the plugin (`mcp_config.json`) exposing a right-pane **Codex Status** console (`aux_pane`) and left-sidebar **Codex Monitor** workbench (`global`) with distinct color-coded info blocks (model, workspace folder, full date/time), human-readable live progress and outcomes (hiding noisy raw shell dumps behind an optional expandable drawer), official subscription quota windows, and stall-watchdog (`--idle-timeout`) timeout diagnostics.
-- **Built for modern Codex CLI (`0.172.0+`)**: Uses the stable `codex exec` / `resume` / `fork` execution path for tasks (supporting `--image`, `fork`, and long-running background wakeups without MCP timeouts) and short-lived `codex app-server --stdio` RPC only for official quota queries (`account/rateLimits/read`).
-- **Workspace hygiene with quality-first caching**: Anchors `--workdir` to the active workspace and keeps sessions resumable by default (`ephemeral: false`) in `$CODEX_HOME`, with lossless `--prune-generated-images` and optional `--ephemeral` / `cleanup` on demand.
-- **Cross-platform, zero third-party runtime dependencies**: Pure Python 3.10+ standard library supporting Windows, macOS, and Linux (including Windows Store / macOS Desktop Codex auto-discovery).
+Version 4.2.0 brings a five-step progress view to Codex Status. A paused task shows the reason, the next action and its approval state together. Open the evidence section to check the actual models, source turns and retest. Codex Monitor groups timed calls by phase, with filters for changes and failures. The screenshots use synthetic data.
 
-> *Credit*: Official quota RPC (`account/rateLimits/read`), API-key guard, and Antigravity MCP Apps monitoring ideas were inspired by [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT).
+![Codex Monitor with a completed example](docs/dashboard.png)
 
----
+[Open the dark sidebar with a paused example](docs/sidebar.png)
 
-## Architecture
+The bridge surfaces pauses before delivery, preserves redacted rejection feedback, and lets Gemini independently verify an isolated Windows Git Bash startup failure without reopening the plan. The monitor checks artifact freshness and shows receipt evidence.
 
-```text
-You (natural language goals, messy ideas, sign-off)
-  │
-  ▼
-Antigravity / Gemini  [Lead Orchestrator, Designer, Reviewer, Final Polisher]
-  ├─ 1. Plan & Design: inspect context, design interfaces & acceptance criteria
-  │     (optional read-only `codex_bridge.py review` to challenge complex plans)
-  ├─ 2. Dispatch: send substantial blocks via `codex_bridge.py run` (resumable)
-  ├─ 3. Review & Revise Loop (max 2 rounds): inspect real diff/files/plots;
-  │     bounce Blocking defects back via `resume` (hold Polish items for Step 4)
-  ├─ 4. Final Polish Pass: Gemini refines copy/visuals/readability & re-verifies
-  └─ 5. Deliver: concise plain-language summary, metrics, and clickable paths
-  │
-  ▼
-Local Codex CLI / GPT  [Rigorous Executor & Read-Only Two-Tier Auditor]
-  └─ Runs anchored to active workspace (`workspace-write` / `read-only` / `--worktree`)
-```
+A normal discussion takes two rounds, one independent assessment and one merged-plan review. Only a material disagreement warrants a third. Three rounds is a hard limit per user request. Implementation is counted separately, with up to two final audits. Unresolved issues pause the task for a decision.
 
----
+The installed plugin exposes `codex_bridge_team` and `codex_bridge_team_status` through the `monitor` MCP service. Use the first tool for a single exchange and the second to wait or resume. Native host permissions apply. On Windows the bridge passes `features.prefer_mxc=true` to sandboxed Codex processes so that the CLI selects the supported backend under the existing policy.
+
+Use `/codex-bridge` with a natural-language request. Gemini handles routine work directly. For a rigorous text task Gemini writes the draft and GPT reviews it read-only. For engineering work, the two models first propose approaches independently. Gemini resolves disagreements and GPT checks the exact plan before an Astra worker may edit files.
+
+The `team` command binds each exchange to the current Antigravity conversation and its selected user steps. It records the plan, feedback, model choices, completed host reads, the agreed verification command and artifact hashes. Rejection reopens negotiation. A changed input, changed artifact or new user instruction invalidates previous approval. Gemini gives the final answer. Only `dual_approved=true` on the current version denotes joint acceptance. A Stop reminder cannot judge prose or retract a message.
+
+The worker requires the latest visible stable GPT flagship (currently GPT-6.3 Astra) and refreshes the CLI catalog before each implementation. If availability cannot be verified, work stays pending. Gemini chooses the reviewer and both GPT effort levels per task. The worker requires at least `high`, including resumed work. Reviews retain their independent effort selection. Codex Status and Codex Monitor show the phase, model, effort, decision and selection rationale. [Exchange format and examples](skills/codex-bridge/references/prompt_contract.md)
+
+Use only public or synthetic workspaces cleared for cloud processing. A `.codex-bridge-local-only` marker prevents bridge dispatch for that directory and its children. Keep private data and unpublished research local. State and receipts live under `collaboration/` in the bridge state directory. The existing low-level commands below remain available. Joint acceptance requires the host hooks and the team entry point.
+
+Design references include [PAL consensus](https://github.com/BeehiveInnovations/pal-mcp-server/blob/main/docs/tools/consensus.md), [CodexMCP](https://github.com/GuDaStudio/codexmcp), [Gemini Consultant](https://github.com/amu3dev/gemini-consultant-mcp) and [Antigravity Codex MCP](https://github.com/poliucode/antigravity-codex-mcp).
 
 ## Prerequisites
 
@@ -86,7 +74,7 @@ No personal model or hardware defaults are hardcoded in this repository. By defa
 
 | Variable | Description | Example |
 | :--- | :--- | :--- |
-| `CODEX_BRIDGE_MODEL` | Default Codex executor model slug | `gpt-6.2-astra` |
+| `CODEX_BRIDGE_MODEL` | Default Codex executor model slug | `latest-flagship` |
 | `CODEX_BRIDGE_EFFORT` | Default executor reasoning effort (`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`) | `xhigh` |
 | `CODEX_BRIDGE_REVIEW_MODEL` | Optional dedicated model for `review` audits (falls back to `MODEL`) | `gpt-6.2-sol` |
 | `CODEX_BRIDGE_REVIEW_EFFORT` | Optional reasoning effort for `review` audits (falls back to `EFFORT`) | `high` |
@@ -106,10 +94,7 @@ Create `~/.codex-bridge.json` (outside any git repo) to persist your personal de
 
 ```json
 {
-  "model": "gpt-6.2-astra",
-  "effort": "xhigh",
-  "review_model": "gpt-6.2-sol",
-  "review_effort": "high",
+  "model": "latest-flagship",
   "max_review_rounds": 2,
   "sandbox": "workspace-write",
   "ephemeral": false,
@@ -119,7 +104,7 @@ Create `~/.codex-bridge.json` (outside any git repo) to persist your personal de
 
 ---
 
-## Quick Usage
+## Low-level CLI examples
 
 ### Verify Environment
 

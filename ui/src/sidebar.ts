@@ -1,22 +1,27 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { renderPhaseBadge, renderQuotaRibbon, renderRunCard, renderRunDetailBody, renderStatusBadge } from "./components";
+import { topbar, emptyBanner, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderQuotaRibbon, renderRunCard,
+  renderRunDetailBody, renderStatusBadge, renderWorkflowOverview } from "./components";
 import {
   Lang,
   QuotaPayload,
   Snapshot,
   applyThemeFromContext,
+  callTitle,
   deriveWorkdirName,
   detectInitialLang,
+  displayedWorkflow,
+  paint,
   esc,
   fmtDateTime,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "2.4.2" }, {});
+const app = new App({ name: "Codex Status", version: "4.2.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let snapshotSyncedAt = Date.now();
 let quota: QuotaPayload | null = null;
 let loading = false;
+let stale = false;
 let pollTimer: number | null = null;
 let tickTimer: number | null = null;
 const openTraces = new Set<string>();
@@ -26,26 +31,16 @@ const TEXT = {
   zh: {
     title: "Codex 状态",
     refresh: "刷新",
-    running: "运行中",
-    idle: "空闲",
     idleHint: "当前空闲 · 派发 Codex 任务后将在此实时显示进展",
-    latest: "最近完成",
-    earlier: "历史记录",
-    session: "会话",
-    resumable: "可续聊",
-    ephemeral: "单次",
+    latest: "最近调用",
+    earlier: "更早的调用",
   },
   en: {
     title: "Codex Status",
     refresh: "Refresh",
-    running: "Active",
-    idle: "Idle",
     idleHint: "Idle · Live progress will appear here once a Codex task runs",
     latest: "Latest Run",
     earlier: "History",
-    session: "Session",
-    resumable: "Resumable",
-    ephemeral: "One-off",
   },
 };
 
@@ -61,88 +56,70 @@ function render(): void {
   const active = snapshot?.active_calls || [];
   const recent = snapshot?.recent_calls || [];
   const latest = recent[0] || null;
-  const earlier = recent.slice(1, 6);
-  const cfg = snapshot?.config;
+  const earlier = recent.slice(1);
+  const task = displayedWorkflow(snapshot);
 
-  root.innerHTML = `
+  if (!paint(root, `
     <div class="wrap narrow">
-      <div class="topbar">
-        <div class="brand">
-          <span class="brand-mark">CB</span>
-          <span class="title">${t.title}</span>
-          <span class="badge ${active.length ? "running" : "muted"}">
-            <span class="dot"></span>${active.length ? `${active.length} ${t.running}` : t.idle}
-          </span>
-        </div>
-        <div class="actions">
-          <button class="btn" id="btn-lang">${lang === "zh" ? "EN" : "中文"}</button>
-          <button class="btn" id="btn-refresh" ${loading ? "disabled" : ""}>${t.refresh}</button>
-        </div>
-      </div>
-
-      ${renderQuotaRibbon(quota, lang)}
-
+      ${topbar(lang,false,loading)}
+      ${stale && snapshot ? `<div class="connection">${lang==="zh"?"连接中断，显示上次数据":"Offline · Last known data"}</div>` : ""}
+      ${renderWorkflowOverview(task,lang) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
       ${
         active.length > 0
           ? active
-              .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), openTraces.has(c.call_id), lang))
+              .map((c) => renderRunCard(c, true, liveElapsed(c.elapsed_sec), openTraces.has(c.call_id), lang, task))
               .join("")
-          : `<div class="idle-strip"><span class="dot" style="color:var(--ok);"></span><span>${t.idleHint}</span></div>`
+          : ""
       }
 
+      ${renderQuotaRibbon(quota,lang)}
       ${
         latest
           ? `<div class="section-hdr"><span>${t.latest}</span></div>
-             ${renderRunCard(latest, false, null, openTraces.has(latest.call_id), lang)}`
+             ${renderRunCard(latest, false, null, openTraces.has(latest.call_id), lang, task)}`
           : ""
       }
 
       ${
         earlier.length > 0
           ? `<div class="section-hdr"><span>${t.earlier}</span><span>${earlier.length}</span></div>
-             ${earlier
+             <div class="past-calls">${earlier
                .map((r) => {
                  const open = expandedRecent.has(r.call_id);
                  const wd = deriveWorkdirName(r);
                  const dt = fmtDateTime(r.finished_at || r.started_at, lang);
                  return `
                    <div class="recent-item">
-                     <button class="recent-btn" data-toggle-recent="${esc(r.call_id)}">
+                     <button class="recent-btn" aria-expanded="${open}" data-toggle-recent="${esc(r.call_id)}">
                        <div class="recent-top">
                          <span class="card-title-group">
                            <span class="row-chev">${open ? "▾" : "▸"}</span>
-                           <strong style="font-size:12px;">${esc(r.alias || r.call_id)}</strong>
-                           ${renderPhaseBadge(r, lang)}
+                           ${task && task.task_id === r.workflow?.id ? "" : `<strong class="run-name">${esc(callTitle(r))}</strong>`}
+                           ${renderPhaseBadge(task && task.task_id === r.workflow?.id ? { ...r, workflow: { ...r.workflow!, route: undefined } } : r, lang)}
+                           ${renderOutcomeBadges(r, lang)}
                          </span>
                          ${renderStatusBadge(r, false, null, lang)}
                        </div>
                        <div class="recent-chips">
-                         <span class="c-chip model">${esc(r.model || "—")}</span>
+                         <span class="c-chip model">${esc(r.model || "—")} · ${esc(r.effort || "—")}</span>
                          ${wd ? `<span class="c-chip dir">${esc(wd)}</span>` : ""}
                          <span class="c-chip time">${esc(dt)}</span>
                        </div>
                      </button>
                      ${
                        open
-                         ? `<div class="recent-body">${renderRunDetailBody(r, false, openTraces.has(r.call_id), lang)}</div>`
+                         ? `<div class="recent-body">${renderRunDetailBody(r, false, openTraces.has(r.call_id), lang, task)}</div>`
                          : ""
                      }
                    </div>`;
                })
-               .join("")}`
+               .join("")}</div>`
           : ""
       }
 
-      ${
-        cfg
-          ? `<div class="files" style="margin-top:10px;">
-               <span class="c-chip model">${esc(cfg.model)} · ${esc(cfg.effort)}</span>
-               <span class="c-chip dir">${t.session}: ${cfg.ephemeral ? t.ephemeral : t.resumable}</span>
-             </div>`
-          : ""
-      }
+      ${renderConfig(snapshot?.config, lang)}
     </div>
-  `;
+  `)) return;
 
   document.getElementById("btn-lang")?.addEventListener("click", () => {
     lang = lang === "zh" ? "en" : "zh";
@@ -180,12 +157,13 @@ async function refreshSnapshot(): Promise<void> {
       name: "codex_bridge_app_snapshot",
       arguments: { limit: 12 },
     });
+    stale = !res?.structuredContent;
     if (res?.structuredContent) {
       snapshot = res.structuredContent as unknown as Snapshot;
       snapshotSyncedAt = Date.now();
     }
   } catch {
-    // Keep last snapshot on transient error
+    stale = true;
   } finally {
     loading = false;
     schedulePoll();
@@ -204,7 +182,8 @@ async function refreshQuota(force: boolean): Promise<void> {
       render();
     }
   } catch {
-    // Keep previous quota
+    quota = { available: false, ok: false, mode: "unavailable", windows: [] };
+    render();
   }
 }
 
@@ -214,7 +193,7 @@ async function refreshAll(forceQuota: boolean): Promise<void> {
 
 function schedulePoll(): void {
   if (pollTimer !== null) window.clearTimeout(pollTimer);
-  const hasActive = (snapshot?.active_calls?.length || 0) > 0;
+  const hasActive = (snapshot?.active_calls?.length || 0) > 0 || displayedWorkflow(snapshot)?.running;
   const delay = hasActive ? 1800 : 5000;
   pollTimer = window.setTimeout(() => {
     void refreshSnapshot();
@@ -255,6 +234,7 @@ async function boot(): Promise<void> {
   lang = detectInitialLang(app);
   render();
   startElapsedTicker();
+  window.setInterval(() => { if (!document.hidden) void refreshQuota(false); }, 60000);
   await refreshAll(false);
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "antigravity-codex-bridge-ui",
   "private": true,
-  "version": "2.4.2",
+  "version": "4.2.0",
   "type": "module",
   "scripts": {
     "build": "node build.mjs"
