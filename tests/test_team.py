@@ -216,6 +216,8 @@ class TeamTests(unittest.TestCase):
         self.team.handle(self.brief())
         self.agree()
         self.assertIn("planned_worker", self.calls[-1][1].prompt)
+        self.assertIn("user impact", self.calls[-1][1].prompt)
+        self.assertIn('"completed_roots": 0', self.calls[-1][1].prompt)
         self.assertNotIn('"worker_receipt":', self.calls[-1][1].prompt)
         self.send("work")
         self.receipts()
@@ -287,7 +289,7 @@ class TeamTests(unittest.TestCase):
         self.bad_report = {"status": "partial", "verification": {"verified": False},
                            "blockers": ["Windows 沙箱阻止 Git Bash，0xC0000022，未完成测试"]}
         pending = self.send("work")
-        self.assertEqual((pending["stage"], pending["discussions"]), ("verify", 2))
+        self.assertEqual((pending["stage"], pending["discussions"]), ("verify", 1))
         with self.assertRaisesRegex(ValueError, "read"):
             self.audit()
         self.receipts(1)
@@ -298,7 +300,7 @@ class TeamTests(unittest.TestCase):
         self.bad_report["blocking_issues"][0]["evidence"] = "synthetic password=example_data"
         verdict = self.audit()
         self.assertNotIn("example_data", json.dumps(verdict))
-        self.assertEqual((verdict["stage"], verdict["discussions"]), ("agree", 2))
+        self.assertEqual((verdict["stage"], verdict["discussions"]), ("agree", 1))
         self.assertIn("0xC0000022", self.calls[-1][1].prompt)
         self.assertFalse(verdict["dual_approved"])
         self.bad_report = None
@@ -397,7 +399,7 @@ class TeamTests(unittest.TestCase):
         self.assertFalse(result["running"])
         self.assertFalse(result["dual_approved"])
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(result["discussions"], 1)
+        self.assertEqual(result["discussions"], 0)
         self.assertNotIn("a" * 24, json.dumps(result))
         self.assertNotIn("last_result", result)
         self.assertEqual(result["pause_kind"], "privacy")
@@ -767,10 +769,607 @@ class TeamTests(unittest.TestCase):
         self.assertNotIn("approved_draft", stale)
         self.assertEqual(stale["stage"], "audit")
 
+
+    def test_second_bound_repository_only_after_real_acceptance(self):
+        other = self.base / "other"
+        other.mkdir()
+        tc.bind_host(dict(self.payload, workspacePaths=[str(self.root), str(other)]))
+        second = team.Collaboration(SimpleNamespace(conversation=self.cid,workdir=str(other),state_dir=self.state),cb)
+        self.team.handle(self.brief("write"))
+        with self.assertRaises(ValueError):
+            second.handle(self.brief("write"))
+        self.agree()
+        self.audit(draft="First output for acceptance")
+        self.send("finish",approve=True,reason="Reviewed the final result")
+        self.assertEqual(second.status()["stage"],"start")
+        start=second.handle(self.brief("write"))
+        self.assertEqual(start["stage"],"agree")
+        self.assertFalse(start["dual_approved"])
+        self.assertEqual(start["discussions"],0)
+        self.assertNotIn("First output for acceptance", self.calls[-1][1].prompt)
+        current=tc.read_json(second.path)
+        self.assertEqual(current["finished_roots"],[str(self.root)])
+        packet = self.calls[-1][1].prompt
+        self.assertIn('"completed_roots": 1',packet)
+        self.assertIn('"bound_roots": 2',packet)
+        self.assertNotIn(str(self.root),packet)
+        self.assertIn("current workdir",packet)
+        self.assertIn("Each other folder needs",packet)
+        self.assertIn("already evidenced",packet)
+
+    def test_separate_assessment_plan_and_bounded_repair(self):
+        start = self.team.handle(self.brief())
+        self.assertEqual((start["assessments"],start["discussions"]),(1,0))
+        self.fail_review=True
+        self.assertEqual(self.agree()["discussions"],1)
+        self.assertEqual(self.agree("include zero")["discussions"],2)
+        self.fail_review=False
+        self.assertEqual(self.agree("add negative cases")["discussions"],3)
+        self.assertEqual(self.send("work")["stage"],"audit")
+        self.receipts()
+        self.fail_review=True
+        a = self.audit()
+        self.assertEqual((a["stage"],a["discussions"],a["audits"]),("agree",3,1))
+        self.fail_review=False
+        repaired = self.agree("verify every boundary again")
+        self.assertEqual((repaired["repairs"], repaired["discussions"]),(1,3))
+        self.assertEqual(self.calls[-1][1].workflow["repair_round"],1)
+        self.send("work")
+        self.receipts()
+        self.assertEqual(self.audit()["audits"],2)
+        self.assertTrue(self.finish()["dual_approved"])
+
+    def test_repair_and_audit_limits_cannot_loop(self):
+        self.team.handle(self.brief("write"))
+        self.agree()
+        self.fail_review=True
+        self.assertEqual(self.audit(draft="first version")["stage"], "agree")
+        self.fail_review=False
+        self.agree("change the conclusion")
+        self.fail_review=True
+        end=self.audit(draft="new version")
+        self.assertEqual((end["stage"], end["paused_phase"], end["audits"]),("paused","audit",2))
+        self.assertIn("复核",end["problem_zh"])
+        self.assertFalse(end["dual_approved"])
+
+    def test_public_terms_only_and_localized_negative_evidence(self):
+        for sample in ("max_token: 4096","Cookie: SameSite=Lax","密码：无",'{"max_token":4096}'):
+            tc.check_shareable(sample,model_report=True)
+        for sample in ("Cookie: SameSite=Lax; sid=fixture","密码：无其他值","max_token: 10a",
+                       "Cookie: SameSite=Lax; another=denied", "token=123", "myToken='demo'"):
+            with self.assertRaises(ValueError,msg=sample):
+                tc.check_shareable(sample,model_report=True)
+        r = review(False)
+        r["blocking_issues"][0]["evidence"]="line 18 reproduced API_KEY=sample-only. Rerun case 8"
+        answer = team.checked_report(r,"audit")
+        evidence = answer["blocking_issues"][0]["evidence"]
+        self.assertNotIn("sample-only",evidence)
+        self.assertIn("line 18",evidence)
+        self.assertIn("Rerun case 8",evidence)
+        self.assertEqual(answer["verdict"],"request_changes")
+        tc.check_shareable(answer,model_report=True)
+        with self.assertRaises(ValueError):
+            team.checked_report(dict(review(),summary="token=fixture"),"audit")
+
+    def test_preflight_preserves_privacy_and_new_notice(self):
+        self.team.handle(self.brief())
+        self.bad_report = dict(review(),summary="token=fixture")
+        r = self.agree()
+        task=tc.read_json(self.team.path)
+        self.assertEqual(task["pause_kind"],"privacy")
+        self.assertEqual(r["pause_kind"],"privacy")
+        self.assertNotIn("fixture",json.dumps(r))
+        notice=team.pause_notice(dict(task,discussions=3))
+        self.assertNotIn("讨论次数",notice["next_zh"])
+
+    def test_pretool_read_only_queries_and_missing_live_input(self):
+        def decision(cmd):
+            return gate.evaluate_pre_tool_use(dict(self.payload,lastUserInput="",toolCall={
+                "name":"run_command","args":{"CommandLine":cmd}}))["decision"]
+        for query in ('git grep "codex exec"', "rg 'codex review' .", 'Select-String -Pattern "codex exec" -Path a.md'):
+            self.assertEqual(decision(query),"allow")
+        self.assertEqual(decision("codex exec run"),"deny")
+        self.assertEqual(decision('git grep "codex exec"; codex exec run'),"deny")
+        self.assertEqual(decision('rg "codex review" | codex exec run'),"deny")
+        tc.atomic_json(self.team.path,{"stage":"paused","turn":"before"})
+        with patch.object(gate,"transcript_context",side_effect=ValueError("missing request")):
+            self.assertEqual(decision("git status"),"allow")
+            self.assertEqual(decision("codex exec run"),"deny")
+
+    def test_workspace_roots_only_and_private_siblings(self):
+        root=self.base/"second"
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "Add Folder"):
+            tc.verified_binding(self.cid,root,self.state)
+        payload=dict(self.payload,workspacePaths=[str(self.root),str(root)])
+        tc.bind_host(payload)
+        self.assertEqual(len(tc.verified_binding(self.cid,root,self.state)["roots"]),2)
+        (root/".codex-bridge-local-only").touch()
+        with self.assertRaisesRegex(ValueError,"local-only|Local-only"):
+            tc.verified_binding(self.cid,self.root,self.state)
+
+    def test_task_projection_labels_disambiguation_and_blocker_privacy(self):
+        issue = {"issue":"Missing a catch-up event","location":"callback test","evidence":"NOT_DISPLAYED"}
+        task = dict(task_id="new",workdir=str(self.root), route="build", stage="paused",limit_reached=True,
+                    paused_phase="plan",discussions=3,feedback={"blocking_issues":[issue,dict(issue,issue="token=test-private")]},
+                    outputs=["one/module.py","two/module.py"]+[f"f{i}.py" for i in range(9)])
+        v=server._task_summary(task)
+        self.assertEqual(len(set(v["outputs"])),8)
+        self.assertEqual(v["outputs_count"],11)
+        self.assertIn("Missing a catch-up",str(v["blockers"]))
+        self.assertNotIn("NOT_DISPLAYED",str(v))
+        self.assertNotIn("test-private",str(v))
+        self.assertIn("方案",v["problem_zh"])
+        self.assertNotIn("复核次数",v["problem_zh"])
+        self.assertIn("方案",v["next_zh"])
+
+    def test_quota_reuses_recent_success_without_raw_transport_errors(self):
+        service=server.BridgeMonitorService()
+        good={"ok":True,"available":True,"mode":"chatgpt_official","windows":[{"remaining_percent":75,"resets_at":4102444800}]}
+        bad={"ok":False,"available":False,"mode":"unavailable","reason":"-32603 error sending request for url (internal.example)"}
+        with patch.object(bc,"query_codex_quota",side_effect=[bad,good,bad,good]):
+            outage=service.get_quota(force=True)
+            self.assertFalse(outage["available"])
+            self.assertNotIn("internal.example",str(outage))
+            self.assertFalse(service.get_quota(force=True).get("stale"))
+            cached=service.get_quota(force=True)
+            self.assertTrue(cached["stale"])
+            self.assertEqual(cached["windows"],good["windows"])
+            self.assertNotIn("internal.example",str(cached))
+            self.assertFalse(service.get_quota(force=True).get("stale"))
+
+    def test_mcp_supports_long_wait_with_bounded_submit(self):
+        mcp=server.StdioMcpServer()
+        self.addCleanup(mcp._pool.shutdown)
+        fake = Future()
+        self.addCleanup(fake.cancel)
+        args = dict(conversation=self.cid,workdir=str(self.root),request_json=json.dumps(self.brief()))
+        with patch.object(mcp._pool,"submit",return_value=fake),patch.object(fake,"result",side_effect=TimeoutError()) as wait:
+            self.assertTrue(mcp._team_call(args,True)["running"])
+            self.assertGreater(wait.call_args.kwargs["timeout"],2)
+            self.assertTrue(mcp._team_call(dict(args,wait_seconds=45),False)["running"])
+            self.assertEqual(wait.call_args.kwargs["timeout"],45)
+
+
+
+
+    def test_active_task_and_older_pauses_remain_distinguishable(self):
+        self.team.handle(self.brief())
+        self.send("pause",reason="need a fresh decision")
+        old=tc.read_json(self.team.path)
+        self.append("USER_INPUT","请以新版要求开始新的验收。")
+        fresh=self.team.handle(self.brief())
+        tc.atomic_json(self.team.folder/"ffffffffffff.json",dict(old,task_id="wrong-owner",stage="start"))
+        listed=server.recent_workflows(Path(self.state))
+        self.assertEqual([t["task_id"] for t in listed],[fresh["task_id"],old["task_id"]])
+        self.assertTrue(listed[1]["archived"])
+        self.assertFalse(listed[0].get("archived"))
+        self.assertNotIn("context",json.dumps(listed[1]))
+
+    def test_old_plan_pause_and_fix_hints_have_no_raw_data_echo(self):
+        item={"issue":"Missing negative case","suggested_fix":"Add empty input","evidence":"RAW_EXAMPLE"}
+        task={"stage":"paused","task_id":"a","paused_phase":"plan","route":"build","discussions":3,
+              "feedback":{"blocking_issues":[item,dict(item,suggested_fix="password=test-sample")]},
+              "limit_reached":True,"contract":{"goal":"x"*260}}
+        view=server._task_summary(task)
+        self.assertEqual(view["budget_version"],1)
+        self.assertEqual(view["goal_detail"],task["contract"]["goal"])
+        self.assertIn("Add empty input",str(view["fix_hints"]))
+        self.assertNotIn("test-sample",str(view))
+        self.assertNotIn("RAW_EXAMPLE",str(view))
+        task["pause_kind"]="privacy"
+        view=server._task_summary(task)
+        self.assertFalse(view["fix_hints"])
+        self.assertFalse(view["blockers"])
+
+    def test_rejection_numbering_survives_more_than_one_review_stage(self):
+        self.team.handle(self.brief())
+        self.agree()
+        self.send("work")
+        self.send("reject",reason="missing input case",fix="add a boundary example")
+        self.agree("include the boundary")
+        self.send("work")
+        self.receipts()
+        self.fail_review=True
+        self.audit()
+        stored=tc.read_json(self.team.path)
+        self.assertIn("missing input case",stored["regressions"]["R1"])
+        self.assertIn("off by one",stored["regressions"]["R2"])
+        self.fail_review=False
+        self.agree("also remove the offset")
+        self.send("work")
+        self.receipts()
+        self.audit()
+        self.assertIn("missing input case",self.calls[-1][1].prompt)
+        self.assertTrue(self.finish()["dual_approved"])
+
+    def test_quota_stale_deadline_auth_and_expired_cache(self):
+        service=server.BridgeMonitorService()
+        good={"ok":True,"available":True,"windows":[{"remaining_percent":80,"resets_at":20000}]}
+        bad={"ok":False,"available":False,"reason":"error sending request"}
+        auth={"ok":False,"available":False,"reason":"401 Unauthorized"}
+        with patch.object(bc,'query_codex_quota',side_effect=[good,bad,bad,good,auth,bad]), \
+             patch.object(server.time,'time',return_value=50),patch.object(server.time,'monotonic') as mono:
+            mono.return_value=100
+            self.assertTrue(service.get_quota()["available"])
+            mono.return_value=399
+            self.assertTrue(service.get_quota()["stale"])
+            mono.return_value=401
+            self.assertFalse(service.get_quota()["available"])
+            self.assertTrue(service.get_quota(force=True)["available"])
+            self.assertEqual(service.get_quota(force=True)["reason_code"],"auth")
+            self.assertFalse(service.get_quota(force=True)["available"])
+
+    def test_successful_test_delivery_does_not_erase_worker_product_blockers(self):
+        self.team.handle(self.brief())
+        self.agree()
+        self.bad_report = {"status":"completed", "verification":{"verified":True},
+                           "blockers":["actual product fails for zero", "negative case is wrong"]}
+        r=self.send("work")
+        self.assertEqual(r["stage"],"agree")
+        self.assertEqual(set(r["regressions"]), {"R1","R2"})
+        self.bad_report=None
+        self.agree("fix the reported boundaries")
+        self.assertIn("actual product fails for zero",self.calls[-1][1].prompt)
+        self.send("work")
+        self.receipts()
+        with self.assertRaisesRegex(ValueError, "evidence"):
+            self.send("audit", evidence={"C1":"test 2+2", "C2":"sample"})
+        self.assertEqual(self.audit()["stage"],"finish")
+        self.assertTrue(self.finish()["dual_approved"])
+
+
+    def test_read_only_punctuation_and_backslash_terminated_quoted_path(self):
+        for command, expected in [
+                ("rg 'codex exec|Start-Process' .","allow"),
+                ("rg 'codex exec|x > y' .","allow"),
+                (r"""rg 'codex exec|codex review' ".\" | codex exec demo""","deny"),
+                (r"""rg 'codex exec|codex review' ".\" | python codex_bridge.py run --prompt demo""","deny"),
+                ('rg "$(codex exec demo)" .',"deny")]:
+            decision=gate.evaluate_pre_tool_use(dict(self.payload,toolCall={"name":"run_command","args":{"CommandLine":command}}))
+            self.assertEqual(decision["decision"],expected,command)
+
+    def test_quota_timeout_without_exception_detail(self):
+        service=server.BridgeMonitorService()
+        good={"ok":True,"available":True,"mode":"chatgpt_official","windows":[{"remaining_percent":60}]}
+        with patch.object(bc,"query_codex_quota",side_effect=[good,TimeoutError()]):
+            service.get_quota(force=True)
+            last=service.get_quota(force=True)
+            self.assertTrue(last.get("stale"))
+            self.assertEqual(last["reason_code"],"timeout")
+
+
+    def assert_shell_decisions(self, cases, *, portable=True):
+        """Feed actual Parser.ParseInput output in a batch to avoid one shell launch per fixture."""
+        commands = [cmd for cmd,_ in cases]
+        native = gate._parse_powershell(commands)
+        if os.name == "nt" and (Path(os.environ["ProgramFiles"]) / "PowerShell/7/pwsh.exe").exists():
+            self.assertTrue(all(row is not None for row in native), "Native parser failed for a fixture")
+        for mode,parsed in (("PowerShell",native),("fallback",[None]*len(native))):
+            if mode=="fallback" and not portable:
+                continue
+            if mode=="PowerShell" and all(row is None for row in native):
+                continue
+            responses=dict(zip(commands,parsed))
+            with patch.object(gate,"_powershell_commands",side_effect=lambda cmd:responses[cmd]):
+                for line,expected in cases:
+                    with self.subTest(line=line,mode=mode):
+                        decision=gate.evaluate_pre_tool_use(dict(self.payload,toolCall={
+                            "name":"run_command","args":{"CommandLine":line}}))["decision"]
+                        self.assertEqual(decision,expected)
+
+    def test_native_nested_readers_ignore_their_own_search_text(self):
+        self.assert_shell_decisions([
+            ("'x' | ForEach-Object { rg 'codex exec|codex review' . }","allow"),
+            ("'x' | ForEach-Object { rg 'codex exec|version' . | codex exec demo }","deny"),
+            ("'x' | ForEach-Object { Select-String -Pattern 'codex exec|review' *.py }","allow"),
+            ("Write-Output 'codex exec demo'","allow"),
+            ("Write-Output $(codex 'exec' demo)","deny"),
+        ],portable=False)
+
+    def test_search_and_dispatch_matrix(self):
+        cases=[]
+        for base in ("rg", "git grep", "git -C . grep", "Select-String -Pattern"):
+            for quote in ("'", '"'):
+                for pattern in ("codex exec|codex review", "codex exec|Start-Process", "codex exec > x"):
+                    query = f"{base} {quote}{pattern}{quote}"
+                    cases.append((query,"allow"))
+                    for chain in (" | ","; "," && "):
+                        for launch in ("codex exec demo","python codex_bridge.py run --prompt demo"):
+                            command = query + chain + launch
+                            cases.append((command,"deny"))
+        self.assert_shell_decisions(cases)
+
+    def test_powershell_quoted_windows_directory_in_any_argument_position(self):
+        cases=[]
+        # In PowerShell a trailing backslash is part of the path, never a quote escape.
+        paths = (r'".\"',r'"C:\demo folder\"',r'".\\"',r"'.\'",r'"D:\data folder\\\"',r'"A|B\"')
+        for path in paths:
+            for flag in (""," -n"," --hidden --color never"," -g '*.py'"):
+                for base in (f"""rg 'codex exec|codex review' {path}{flag}""",
+                             f"""rg {path}{flag} 'codex exec|Start-Process'"""):
+                    self.assertEqual(gate._split_shell_segments(base),[base])
+                    cases.append((base,"allow"))
+                    for joiner in (" | ", " && ", "; "):
+                        for cmd in ("codex exec demo","python codex_bridge.py run --prompt demo"):
+                            line=base+joiner+cmd
+                            self.assertEqual(gate._split_shell_segments(line),[base,cmd])
+                            cases.append((line,"deny"))
+        self.assertEqual(gate._tokenize_segment(r'rg ".\" -n'),["rg",".\\","-n"])
+        self.assertEqual(gate._tokenize_segment('rg "a'+"`"+'"b|c" -n'),["rg",'a"b|c',"-n"])
+        self.assertEqual(gate._tokenize_segment("rg 'can''t|process' -n"),["rg","can't|process","-n"])
+        self.assert_shell_decisions(cases)
+
+    def test_literal_escaped_quotes_are_search_data_not_dispatch(self):
+        cases=[]
+        tick=chr(96)
+        for tool in ("rg", "git grep", "Select-String -Pattern"):
+            for term in ('"codex exec|'+tick+'""', '"'+tick+'"codex exec|x'+tick+'""',
+                         '"codex exec|""word"""', """'codex exec|"'""", "'codex exec|$(x)'",
+                         '"codex exec|a'+tick+'">b;Start-Process"', '"codex exec|a\'b"'):
+                query=tool+' '+term
+                cases.append((query,"allow"))
+                for suffix in (" | codex exec demo","; python codex_bridge.py run --prompt demo"):
+                    cases.append((query+suffix,"deny"))
+            for term in ('"$(codex exec demo)"', '"x'+tick+'"$(codex exec demo)"', '$(codex exec demo)'):
+                cases.append((tool+' '+term,"deny"))
+        self.assert_shell_decisions(cases)
+
+    def test_powershell_literal_metacharacters_and_quoted_subcommands(self):
+        cases=[]
+        tick=chr(96)
+        for tool in ("rg","git grep","Select-String -Pattern"):
+            for literal in (tick+"$(x)",tick+"$(codex exec fake)",tick+"|",tick+";",tick+"n",
+                            "@(demo)",tick+tick, '""',tick+'"',tick+"$",tick+"("):
+                line=tool+' "codex exec|'+literal+'"'
+                cases.append((line,"allow"))
+                cases.append((line+' | codex "exec" demo',"deny"))
+            for cmd in ('$(codex "exec" demo)',"$(codex 'exec' demo)",'"$(codex exec demo)"',
+                        "(codex exec demo)",'$(python codex_bridge.py "run" demo)'):
+                line=tool+" "+cmd
+                cases.append((line,"deny"))
+        self.assert_shell_decisions(cases)
+
+    def test_quoted_commands_use_decoded_argv(self):
+        cases=[]
+        for name in ("codex","codex.exe","codex.cmd","codex.ps1",r'& "C:\Tools Space\codex.exe"'):
+            for options in (""," --full-auto"," -m example"," --model 'some example'"):
+                for verb in ("exec","resume","review","fork","e"):
+                    for arg in (verb,'"'+verb+'"',"'"+verb+"'"):
+                        command=f"rg x | {name}{options} {arg} demo"
+                        cases.append((command,"deny"))
+        for command in ('codex "exec" --help','git grep "codex exec"','codex debug models',
+                        'codex "execution"','codex "reviewed"','codex "help" exec'):
+            cases.append((command,"allow"))
+        self.assert_shell_decisions(cases)
+
+    def test_plain_directory_avoids_unnecessary_git_launch(self):
+        folder=self.base / "non_repo"
+        folder.mkdir()
+        with patch.dict(os.environ, {},clear=True), patch.object(bc,"_run_git",return_value=None) as run:
+            before=bc.snapshot_workspace(folder)
+            (folder/"sample.md").write_text("content",encoding="utf8")
+            audit=bc.diff_workspace_snapshot(folder,before)
+            self.assertEqual(audit["changed_files"],[{"path":"sample.md","status":"added"}])
+            run.assert_not_called()
+            (folder/".git").write_text("gitdir: example",encoding="utf8")
+            sub=folder/"nested"
+            sub.mkdir()
+            bc.snapshot_workspace(sub)
+            run.assert_called_once_with(sub,["rev-parse","--show-toplevel"])
+            run.reset_mock()
+            os.environ["GIT_DIR"]="custom"
+            bc.snapshot_workspace(self.base)
+            run.assert_called_once()
+
+    def test_timing_preserves_command_and_end_to_end_cost(self):
+        store=bc.BridgeTelemetryStore(self.base/"cost")
+        with patch.object(bc.time,"time",return_value=10):
+            store.start_call(call_id="cost",mode="review",alias="audit",workdir=str(self.base),
+                             model="m",effort="high",sandbox="read-only",ephemeral=False,prompt_preview="inspect")
+        with patch.object(bc.time,"time",return_value=91.5):
+            store.finish_call("cost",ok=True,status="complete",session_id="local",duration_sec=30.9,
+                              usage=None,changed_files=[],conclusion=None,error=None,run_dir=str(self.base),
+                              snapshot_sec=50.2)
+        item=store.read_snapshot()["recent_calls"][0]
+        self.assertEqual((item["duration_sec"],item["total_sec"],item["snapshot_sec"]),(30.9,81.5,50.2))
+
+
+    def test_quoted_user_addressee_survives_every_exchange(self):
+        self.append("USER_INPUT","你读这个说明，自己写一句提示，交给 GPT 核查。")
+        self.team.handle(self.brief("write"))
+        self.agree()
+        self.audit(draft="请按说明办理。")
+        for _,options,_,_ in self.calls:
+            if options.workflow["stage"] not in ("consult","plan","audit"):
+                continue
+            text=options.prompt
+            self.assertIn("你读这个说明，自己写一句提示，交给 GPT 核查。",text)
+            self.assertIn('"addressed_to": "Gemini"',text)
+            self.assertIn('"prose_author": "Gemini"',text)
+            self.assertIn('"failure_policy":',text)
+            self.assertIn('"recipient_role": "read-only reviewer"',text)
+            self.assertIn("你",text)
+            self.assertIn("you",text)
+            self.assertEqual(options.sandbox,"read-only")
+
+    def test_worker_gets_scoped_role_without_reassigning_the_user_voice(self):
+        self.team.handle(self.brief())
+        self.agree()
+        self.send("work")
+        text=self.calls[-1][1].prompt
+        self.assertIn('"recipient_role": "technical implementer"',text)
+        self.assertIn('"prose_author": "Gemini"',text)
+        self.assertIn('"addressed_to": "Gemini"',text)
+
+
+    def test_mcp_does_not_lend_its_input_pipe_to_git_or_model_discovery(self):
+        done=SimpleNamespace(returncode=0,stdout='{"models":[]}')
+        with patch.object(bc.subprocess,"run",return_value=done) as run:
+            bc._run_git(self.root,["rev-parse","--show-toplevel"])
+            self.assertEqual(run.call_args.kwargs.get("stdin"),bc.subprocess.DEVNULL)
+            with patch.object(bc,"find_codex_binary",return_value="codex"),patch.object(bc,"get_codex_home",return_value=self.root):
+                bc.read_codex_models_catalog(codex_home=self.root,refresh=True)
+            self.assertEqual(run.call_count,2)
+            self.assertEqual(run.call_args.kwargs.get("stdin"),bc.subprocess.DEVNULL)
+
+    def test_powershell_markdown_continuation_and_command_subexpressions(self):
+        tick=chr(96)
+        fixtures=[
+            ("rg 'codex exec|"+tick+"codex review"+tick+"' .","allow"),
+            ("Select-String -Pattern 'codex exec|"+tick+"codex review"+tick+"' a.md","allow"),
+            ('rg x | codex '+tick+'\n"exec" demo',"deny"),
+            ('codex '+tick+'\r\n  "exec" demo',"deny"),
+            ('rg $(codex.ps1 "exec" demo)',"deny"),
+            ('rg $(codex e demo)',"deny"),
+            ('rg x | Select-String -Pattern $(codex.bat "review" demo)',"deny"),
+            ('rg $(python.exe -B codex_bridge.py "run" demo)',"deny"),
+            ("""rg '$(codex.ps1 "exec" demo)'""","allow"),
+        ]
+        for line,expected in fixtures:
+            with self.subTest(line=line):
+                decision=gate.evaluate_pre_tool_use(dict(self.payload,toolCall={
+                    "name":"run_command","args":{"CommandLine":line}}))["decision"]
+                self.assertEqual(decision,expected)
+
+
+    def test_search_flags_and_redirection_keep_queries_as_data(self):
+        cases=[]
+        term="'codex exec|codex review'"
+        for tool in ("rg --pretty", "rg --pre-glob '*.txt'", "rg --heading --color never", "rg --",
+                     "git grep", "git -c color.ui=never --no-pager grep -n", "git -C . --literal-pathspecs grep",
+                     "Select-String -Pattern","sls -Pattern", "findstr.exe /R", "grep --color=always"):
+            for redirection in ("", " 2>$null"," 2>&1"," *> $null"):
+                query=f"{tool} {term} plugin.json{redirection}"
+                for more in (""," | codex exec demo",' | codex "review" demo',
+                             " | python -B codex_bridge.py run --prompt demo"):
+                    line=query+more
+                    cases.append((line,"deny" if more else "allow"))
+        self.assert_shell_decisions(cases)
+        for query in ("rg --pre=convert x", "rg --pre tool x","git grep --open-files-in-pager=tool x"):
+            self.assertFalse(gate._lookup_only(query))
+        self.assertTrue(gate._lookup_only("rg -- '--pre' ."))
+
+
+    def test_word_boundaries_use_powershell_smart_quotes_and_redirects(self):
+        for left,right in (("“","”"),("‘","’"),('"','"'),("'","'")):
+            query=f"rg {left}codex exec|codex review{right} plugin.json"
+            self.assertFalse(gate._separate_dispatch(query,self.payload),query)
+            launch=f"rg x | codex {left}exec{right} demo"
+            self.assertTrue(gate._separate_dispatch(launch,self.payload),launch)
+        for prefix,verb in (("codex","exec"),("python -B skills/codex-bridge/scripts/codex_bridge.py","run")):
+            for op in ("2>&1", "2>$null"):
+                line=f"rg x | {prefix} {op} {verb} demo"
+                self.assertTrue(gate._separate_dispatch(line,self.payload),line)
+
+
+    def test_powershell_static_launchers_and_nested_searches(self):
+        query="rg --count 'codex exec|codex review' tests/test_team.py 2>&1"
+        cases=[("pwsh -NoProfile -Command { 'x' | ForEach-Object { "+query+" } }","allow"),
+               ('pwsh -NoProfile -Command "'+query+'"',"allow"),
+               ("pwsh -NoProfile -Command { "+query+" | codex e task }","deny"),
+               ("rg x | codex.exe --% exec demo","deny"),
+               ("rg x | codex.exe --% review demo","deny"),
+               ("rg x | codex.exe --% debug models","allow"),
+               ("Start-Process -FilePath codex.exe -ArgumentList @('debug','models')","allow")]
+        for exe in ("codex.exe","codex","codex.cmd"):
+            for arg in ("@('exec','demo')","‘exec’,‘demo’","'exec','demo'","'exec demo'"):
+                for command in ("Start-Process -FilePath "+exe+" -ArgumentList "+arg+" -Wait",
+                                "Start-Process -Wait -ArgumentList "+arg+" -FilePath "+exe,
+                                "Start-Process -FilePath:"+exe+" -ArgumentList:"+arg):
+                    cases.append((query+" | ForEach-Object { "+command+" }","deny"))
+        self.assert_shell_decisions(cases,portable=False)
+
+    def test_inline_hook_regression_loop_is_data(self):
+        text = """import sys
+sys.path.insert(0,'hooks')
+import quality_gate as gate
+for command in ['codex exec demo','codex review','rg codex']:
+    print(gate._parse_powershell([command]))
+    print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'CommandLine':command}}}))
+"""
+        check='python -B -c "'+text+'"'
+        self.assertFalse(gate._separate_dispatch(check,self.payload))
+        self.assertTrue(gate._separate_dispatch(check+" | codex review",self.payload))
+        real='python -B -c "'+text+"import subprocess; subprocess.run(['codex','exec','demo'])"+'"'
+        self.assertTrue(gate._separate_dispatch(real,self.payload))
+
+
+    def test_bound_launcher_parameters_nested_code_and_windows_native_tail(self):
+        prefix="rg 'version|codex exec' plugin.json | "
+        commands=[
+            "Start-Process -ArgumentList @('exec','demo') codex.exe -Wait",
+            "Start-Process -ArgumentList @('exec','demo') -FileP codex.exe -Wait",
+            "saps -Args @('review','demo') -Wait codex",
+            "Start-Process codex -ArgumentList @('-C',\"C:\\O'Brien\",'exec','demo')",
+            "codex.exe --% -C C:\\O'Brien exec demo",
+            "codex.exe --% -C \"C:\\O'Brien work\" review demo",
+            "pwsh -NoProfile -Command 'rg ''version|codex exec'' plugin.json | codex.exe 2> $null exec demo'",
+            "pwsh -c 'rg ''version|codex exec'' plugin.json | codex.exe 2>err.txt exec demo'",
+            "pwsh -c 'pwsh -c ''codex.exe 2> $null exec demo'''",
+        ]
+        cases=[(prefix+cmd,"deny") for cmd in commands]
+        cases.extend((prefix+"ForEach-Object { "+cmd+" }","deny") for cmd in commands[:4])
+        cases.extend([(prefix+"Start-Process -Args @('debug','models') -FileP codex -Wait","allow"),
+                      ("pwsh -NoProfile -Command 'rg ''version|codex exec'' plugin.json 2> $null'","allow"),
+                      ("pwsh -c 'rg ''codex exec|codex review'' plugin.json 2>err.txt'","allow")])
+        self.assert_shell_decisions(cases,portable=False)
+
+
+    def test_windows_native_arguments_are_bound_before_decoding_shell_commands(self):
+        cases=[]
+        for inner,result in (("codex.exe exec demo","deny"),("codex.exe 2>$null review demo","deny"),
+                             ("codex.exe 2> err.txt exec demo","deny"),("codex debug models","allow"),
+                             ("rg 'codex exec|version' plugin.json","allow")):
+            escaped=inner.replace("'","''")
+            launch="Start-Process -FilePath pwsh.exe -ArgumentList @('-NoProfile','-Command','\""+escaped+"\"') -Wait"
+            cases.append(("rg 'version|codex exec' plugin.json | ForEach-Object { "+launch+" }",result))
+            cases.append(('pwsh.exe --% -NoProfile -Command "'+inner+'"',result))
+        self.assert_shell_decisions(cases,portable=False)
+
+    def test_hook_self_test_data_is_not_dispatch(self):
+        # A nested mock payload used in a hook unit test is data, not a launch.
+        source = """import quality_gate as gate
+print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'CommandLine':'codex exec example'}}}))
+"""
+        for extra,deny in [("",False),("import subprocess; subprocess.run(['codex','exec','trial'])",True)]:
+            command = 'python -B -c "' + source + extra + '"'
+            self.assertEqual(gate._separate_dispatch(command,self.payload),deny)
+
+    def test_public_search_is_not_dispatch_but_piped_execution_is(self):
+        for command, expected in [
+            ("rg 'codex exec|codex review' .","allow"),
+            ('git grep "codex exec|codex fork" -- "*.py"',"allow"),
+            ("rg x . | python skills/codex-bridge/scripts/codex_bridge.py run --prompt demo","deny"),
+            ("rg x . | python codex_bridge.py run --prompt demo; python codex_bridge.py status","deny"),
+            ("rg 'codex exec|codex review' . | codex exec run","deny")]:
+            result=gate.evaluate_pre_tool_use(dict(self.payload,toolCall={"name":"run_command","args":{"CommandLine":command}}))
+            self.assertEqual(result["decision"],expected,command)
+
+    def test_no_second_unfiltered_issue_channel_and_long_disambiguation(self):
+        issue={"issue":"confidential demo"}
+        p = "public/"+"a"*164
+        task=dict(task_id="test",stage="agree",route="build",feedback={"blocking_issues":[issue]},
+                  outputs=[p+"left/stats.py",p+"right/stats.py"])
+        for limited in (True, False):
+            data=server._task_summary(dict(task,limit_reached=limited,stage="paused" if limited else "agree"))
+            self.assertNotIn("confidential demo",json.dumps(data))
+            self.assertEqual(len(set(data["outputs"])),2)
+            self.assertTrue(all(path.endswith("/stats.py") and len(path)<=160 for path in data["outputs"]))
+
+    def test_quota_reading_cannot_be_reused_beyond_actual_window(self):
+        service=server.BridgeMonitorService()
+        good={"ok":True, "available":True, "windows":[{"remaining_percent":80,"resets_at":205}]}
+        bad={"ok":False, "available":False, "reason":"error sending request"}
+        with patch.object(bc,"query_codex_quota",side_effect=[good,bad]), patch.object(server.time,"time",return_value=210):
+            service.get_quota(force=True)
+            self.assertFalse(service.get_quota(force=True).get("available"))
+
     def test_discussion_has_hard_three_call_limit_no_self_restart(self):
-        self.assertEqual(self.team.handle(self.brief())["discussions"], 1)
+        self.assertEqual(self.team.handle(self.brief())["discussions"], 0)
         self.fail_review = True
-        self.assertEqual(self.agree()["discussions"], 2)
+        self.assertEqual(self.agree()["discussions"], 1)
+        self.assertEqual(self.agree("first repair")["discussions"], 2)
         result = self.agree("reconcile evidence")
         self.assertEqual((result["stage"], result["discussions"]), ("paused", 3))
         self.assertTrue(result["last_result"]["blocking_issues"])
@@ -778,19 +1377,21 @@ class TeamTests(unittest.TestCase):
         for action in ("agree", "work", "finish", "amend", "start"):
             with self.assertRaisesRegex(ValueError, "limit reached"):
                 self.send(action)
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.calls), 4)
         self.append("USER_INPUT", "我决定调整边界，请按新要求开始。")
-        self.assertEqual(self.team.handle(self.brief())["discussions"], 1)
+        self.assertEqual(self.team.handle(self.brief())["discussions"], 0)
 
     def test_approved_round_three_cannot_mask_later_audit_failure(self):
         self.team.handle(self.brief("write"))
         self.fail_review = True
         self.agree()
+        self.agree("incorporate first counterexample")
         self.fail_review = False
         self.agree("resolve")
         self.fail_review = True
         result = self.audit(draft="draft with an error")
-        self.assertEqual(result["stage"], "paused")
+        self.assertEqual(result["stage"], "agree")
+        self.assertTrue(result["repair_pending"])
         self.assertFalse(result["dual_approved"])
         self.assertEqual((result["discussions"], result["audits"]), (3, 1))
 
@@ -1023,7 +1624,7 @@ class TeamTests(unittest.TestCase):
         mcp = server.StdioMcpServer()
         self.addCleanup(mcp._pool.shutdown)
         identity = {"conversation": self.cid, "workdir": str(self.root)}
-        params = dict(identity, request_json=json.dumps(self.brief()))
+        params = dict(identity, wait_seconds=1, request_json=json.dumps(self.brief()))
         barrier = threading.Event()
 
         def delayed(**kwargs):

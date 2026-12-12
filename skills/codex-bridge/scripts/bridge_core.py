@@ -220,6 +220,7 @@ def read_codex_models_catalog(
             exe = find_codex_binary(codex_bin, codex_home=base)
             proc = subprocess.run(
                 [exe, "debug", "models"],
+                stdin=subprocess.DEVNULL,
                 env=build_codex_env(),
                 capture_output=True,
                 text=True,
@@ -439,7 +440,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "4.2.0"},
+                        "clientInfo": {"name": "codex-bridge", "version": "4.3.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -460,6 +461,7 @@ def query_codex_quota(
     thread = threading.Thread(target=_worker, daemon=True)
     thread.start()
     thread.join(timeout=timeout_sec)
+    timed_out = thread.is_alive()
 
     try:
         proc.terminate()
@@ -470,7 +472,7 @@ def query_codex_quota(
         except Exception:
             pass
 
-    if thread.is_alive():
+    if timed_out:
         return {
             "ok": False,
             "available": False,
@@ -529,6 +531,9 @@ def _run_git(cwd: Path, args: list[str], timeout_sec: float = 10.0) -> subproces
     try:
         return subprocess.run(
             ["git", "-C", str(cwd), *args],
+            # Never share the MCP reader's blocking pipe with Git for Windows.
+            # Otherwise discovery can stall until the next JSON-RPC request.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -560,6 +565,21 @@ def _file_fingerprint(path: Path) -> tuple[int, int, str | None] | None:
 
 
 def _git_root(cwd: Path) -> Path | None:
+    # A regular checkout, submodule or linked worktree has a .git marker.
+    # Avoid launching a Git helper for plain folders. Preserve Git discovery
+    # for explicit layouts and when filesystem permissions are ambiguous.
+    if not any(key in os.environ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+        directory = cwd.resolve()
+        for parent in (directory, *directory.parents):
+            try:
+                (parent / ".git").lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            break
+        else:
+            return None
     proc = _run_git(cwd, ["rev-parse", "--show-toplevel"])
     if proc and proc.returncode == 0 and proc.stdout.strip():
         return Path(proc.stdout.strip())
@@ -912,6 +932,7 @@ class BridgeTelemetryStore:
         context_sync: dict[str, Any] | None = None,
         handoff_path: str | None = None,
         board_path: str | None = None,
+        snapshot_sec: float | None = None,
     ) -> None:
         with _file_lock(self.lock_file):
             active = self._read_active_unlocked()
@@ -923,6 +944,8 @@ class BridgeTelemetryStore:
             if final_files:
                 metrics["files_touched"] = max(int(metrics.get("files_touched") or 0), len(final_files))
 
+            finished = time.time()
+            total = finished - entry.get("started_at_ts", finished)
             record = {
                 "call_id": call_id,
                 "mode": entry.get("mode"),
@@ -941,7 +964,9 @@ class BridgeTelemetryStore:
                 "status": status,
                 "started_at": entry.get("started_at"),
                 "finished_at": now_iso(),
-                "finished_at_ts": time.time(),
+                "finished_at_ts": finished,
+                "total_sec": round(max(duration_sec, total), 2),
+                "snapshot_sec": snapshot_sec,
                 "duration_sec": duration_sec,
                 "usage": usage or entry.get("usage"),
                 "changed_files": final_files,

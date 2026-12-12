@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { topbar, emptyBanner, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderQuotaRibbon, renderRunCard,
+import { renderTaskSwitcher, topbar, emptyBanner, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderQuotaRibbon, renderRunCard,
   renderRunDetailBody, renderStatusBadge, renderWorkflowOverview } from "./components";
 import {
   Lang,
@@ -15,9 +15,10 @@ import {
   fmtDateTime,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "4.2.0" }, {});
+const app = new App({ name: "Codex Status", version: "4.3.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
+let picked = "";
 let snapshotSyncedAt = Date.now();
 let quota: QuotaPayload | null = null;
 let loading = false;
@@ -53,17 +54,20 @@ function render(): void {
   const root = document.getElementById("root");
   if (!root) return;
   const t = TEXT[lang];
-  const active = snapshot?.active_calls || [];
-  const recent = snapshot?.recent_calls || [];
+  const choices = snapshot?.workflows || [];
+  if (picked && !choices.some(row => row.task_id === picked)) picked = "";
+  const active = (snapshot?.active_calls || []).filter(c => !picked || c.workflow?.id === picked);
+  const recent = (snapshot?.recent_calls || []).filter(c => !picked || c.workflow?.id === picked);
   const latest = recent[0] || null;
   const earlier = recent.slice(1);
-  const task = displayedWorkflow(snapshot);
+  const task = choices.find(row => row.task_id === picked) || displayedWorkflow(snapshot);
 
   if (!paint(root, `
     <div class="wrap narrow">
       ${topbar(lang,false,loading)}
+      ${renderTaskSwitcher(choices, picked, lang)}
       ${stale && snapshot ? `<div class="connection">${lang==="zh"?"连接中断，显示上次数据":"Offline · Last known data"}</div>` : ""}
-      ${renderWorkflowOverview(task,lang) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
+      ${renderWorkflowOverview(task,lang,!!picked) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
       ${
         active.length > 0
           ? active
@@ -121,6 +125,11 @@ function render(): void {
     </div>
   `)) return;
 
+  document.getElementById("task-picker")?.addEventListener("change", (event) => {
+    picked = (event.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("task-follow")?.addEventListener("click", () => { picked = ""; render(); });
   document.getElementById("btn-lang")?.addEventListener("click", () => {
     lang = lang === "zh" ? "en" : "zh";
     render();
@@ -179,8 +188,10 @@ async function refreshQuota(force: boolean): Promise<void> {
     });
     if (res?.structuredContent) {
       quota = res.structuredContent as unknown as QuotaPayload;
-      render();
+    } else {
+      quota = {available:false,ok:false,mode:"unavailable",windows:[]};
     }
+    render();
   } catch {
     quota = { available: false, ok: false, mode: "unavailable", windows: [] };
     render();
@@ -234,7 +245,8 @@ async function boot(): Promise<void> {
   lang = detectInitialLang(app);
   render();
   startElapsedTicker();
-  window.setInterval(() => { if (!document.hidden) void refreshQuota(false); }, 60000);
+  window.setInterval(() => { if (!document.hidden && (!quota?.available || quota.stale)) void refreshQuota(false); }, 15000);
+  window.setInterval(() => { if (!document.hidden && quota?.available && !quota.stale) void refreshQuota(false); }, 60000);
   await refreshAll(false);
 }
 

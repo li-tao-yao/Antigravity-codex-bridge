@@ -2,7 +2,7 @@
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
   "description": "Gemini-led task routing, independent GPT assessment, plan agreement, technical execution or Gemini writing, revision and version-bound dual acceptance. Uses the local Codex subscription and live model catalog.",
-  "version": "4.2.0",
+  "version": "4.3.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "li-tao-yao",

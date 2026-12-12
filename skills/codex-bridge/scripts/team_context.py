@@ -56,12 +56,54 @@ def private_workspace(root: Path) -> bool:
                for p in (root, *root.parents))
 
 
+class PrivateMaterial(ValueError):
+    """Typed signal for the collaboration state; never attach raw content."""
+
+
+# These exact policy examples are accepted only in reports, not arbitrary user material.
+# An appended cookie, another assignment, or a value with a suffix does not match.
+_PUBLIC_REPORT_TERM = re.compile(
+    r"""(?<![\w-])(?:["']?max_tokens?["']?\s*[:=]\s*[1-9]\d{0,7}|"""
+    r"""cookie\s*:\s*SameSite=(?:Lax|Strict|None)|密码\s*[:：]\s*无)"""
+    r"""(?=$|[，。！\x60}\]]|[.](?:\s|$))""",re.I)
+
+
+def mask_report_text(value: str) -> str:
+    """Preserve independently safe sentences of a rejection. Never turn it into an approval."""
+    hidden = "示例已隐去。"
+    if re.search(r"-----BEGIN|-----END|[\r\n]|[\x00-\x08]", value, re.I):
+        return hidden
+    # Split only on sentence boundaries outside quotes; discard the whole affected sentence.
+    # If mixed quoting or quoted data obscures boundaries, do not retain fragments.
+    if any(ch in value for ch in "\"'{}[]“”‘’"):
+        return hidden
+    safe = []
+    for piece in re.split(r"(?<=[。！？])|(?<=[.!?])\s+", value):
+        if not piece:
+            continue
+        try:
+            check_shareable(piece, model_report=True)
+        except PrivateMaterial:
+            match = _CREDENTIAL.search(piece)
+            prefix = piece[:match.start()] if match else ""
+            try:
+                check_shareable(prefix, model_report=True)
+            except PrivateMaterial:
+                prefix = ""
+            safe.append(prefix + hidden)
+        else:
+            safe.append(piece)
+    return " ".join(safe) or hidden
+
+
 def check_shareable(value, *, model_report: bool = False) -> None:
     # Scan individual strings as well: JSON escaping can hide a line-start assignment
     # or a quoted key embedded inside a report. Keep the object scan for JSON keys.
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    if model_report:
+        text = _PUBLIC_REPORT_TERM.sub("[technical setting]", text)
     if (not model_report and SENSITIVE.search(text)) or _CREDENTIAL.search(text) or redact_secrets(text)[1]:
-        raise ValueError("Potential private material. Keep this task local. No dispatch.")
+        raise PrivateMaterial("Potential private material. Keep this task local. No dispatch.")
     if isinstance(value, (dict, list)):
         for part in value.values() if isinstance(value, dict) else value:
             check_shareable(part, model_report=model_report)
@@ -70,6 +112,8 @@ def check_shareable(value, *, model_report: bool = False) -> None:
 def check_exchange_packet(packet: dict) -> None:
     """Only bridge-owned report slots may quote policy examples. Never skip credential checks."""
     strict = dict(packet)
+    if "repeat_checks" in strict:
+        check_shareable(strict.pop("repeat_checks"), model_report=True)
     if "independent_proposal" in strict:
         check_shareable(strict.pop("independent_proposal"), model_report=True)
     for key in ("merged", "agreed"):
@@ -114,9 +158,14 @@ def bind_host(payload: dict, state_dir: str | None = None) -> dict:
 
 def verified_binding(conversation: str, workdir: Path, state_dir: str | None) -> dict:
     data = read_json(conversation_dir(conversation, state_dir) / "binding.json")
-    if data.get("conversation") != conversation or not any(
-            workdir.is_relative_to(Path(w)) for w in data.get("roots", [])):
+    roots = data.get("roots") or []
+    if data.get("conversation") != conversation or not roots:
         raise ValueError("No host binding for this conversation and workspace. Check PreInvocation and --workdir.")
+    if not any(workdir.resolve().is_relative_to(Path(w)) for w in roots):
+        raise ValueError("No host binding for this workdir. 在项目菜单 Project Settings → Folders → Add Folder 添加目标仓库，"
+                         "然后新开对话核对目录。不要添加整个父目录。")
+    if len(roots) > 1 and any(private_workspace(Path(w)) or private_workspace(Path(w).resolve()) for w in roots):
+        raise PrivateMaterial("Local-only project. Reopen the public folder alone in a new conversation.")
     art = Path(data["artifact_dir"]).resolve()
     tr = Path(data["transcript"]).resolve()
     if art.name != conversation or tr != art / ".system_generated" / "logs" / "transcript.jsonl":
@@ -524,14 +573,66 @@ def _fresh(created, modified: float) -> bool:
 
 
 def _zero_exit(content: str) -> bool:
-    header = content.partition("Command output:")[0]
-    return re.findall(r"(?m)^Command exited with code ([^\r\n]+?)\.\s*$", header) == ["0"]
+    header, marker, output = content.partition("Command output:")
+    if not marker:
+        output = content
+    if re.findall(r"(?m)^Command exited with code ([^\r\n]+?)\.\s*$", header) != ["0"]:
+        return False
+    # Discovery can exit zero even if the pattern selected no tests.
+    return not re.search(r"(?im)^\s*(?:Ran 0 tests?\b|(?:[ℹ#]\s*)?tests\s*[: ]\s*0\b|"
+                         r"no tests (?:ran|collected)\b|FAILED \((?:errors|failures)=|"
+                         r"={2,}\s*(?:no tests ran|0 passed|[1-9]\d* failed)\b)", output)
+
+
+def _covers(intervals: set, total: int) -> bool:
+    """Intervals use the half-open convention, including host byte offsets."""
+    through = 0
+    for start, end in sorted(intervals):
+        if start > through:
+            return False
+        through = max(through, end)
+    return through == total
+
+
+def _read_complete(args: dict, content: str, path: Path, ranges: dict) -> bool:
+    """Merge fresh reads by version, then by exact line span and byte range."""
+    if not content.strip() or re.search(r"(?i)<truncated \d+ (?:characters|bytes|chars)>|\[output truncated\]", content):
+        return False
+    header = next((line.strip() for line in content[:1024].splitlines() if line.strip()
+                   and not re.match(r"^(?:Created|Completed) At:", line)), "")
+    chunk = re.match(r"Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes "
+                     r"(\d+)-(\d+) of (\d+) in this line range(?:\.|,)", header, re.I)
+    line_range = re.fullmatch(r"Showing lines (\d+)-(\d+) of (\d+)", header, re.I)
+    if not chunk and not line_range:
+        if re.search(r"(?i)partial read|truncated at the|^showing (?:lines|bytes)", header):
+            return False
+        # Retain compatibility only for legacy unsliced reads with no truncation signal.
+        return not any(k in args for k in ("StartLine","EndLine","ByteOffset","start_line","end_line","limit","offset"))
+    start, end, total = map(int,(chunk or line_range).groups()[:3])
+    if not (0 < start <= end <= total):
+        return False
+    stamp = (path.stat().st_mtime_ns, total)
+    if path not in ranges or ranges[path][0] != stamp:
+        ranges[path] = stamp, set(), {}
+    _, spans, pieces = ranges[path]
+    if chunk:
+        low, high, length = map(int,chunk.groups()[3:])
+        if not 0 <= low < high <= length:
+            return False
+        if "ByteOffset" in args and str(args["ByteOffset"]).strip('"') != str(low):
+            return False
+        partial = pieces.setdefault((start,end,length),set())
+        partial.add((low,high))
+        if not _covers(partial,length):
+            return False
+    spans.add((start-1,end))
+    return _covers(spans,total)
 
 
 def inspect_receipts(binding: dict, workdir: Path, task: dict) -> dict:
     """Match completed host tool results to the corresponding planner call, never GPT's own log."""
     files = {relative_file(workdir, n): n for n in task["outputs"]}
-    read, authored = {}, {}
+    read, authored, ranges = {}, {}, {}
     check = task.get("check", "")
     modified = {p: p.stat().st_mtime for p in files if p.is_file()}
     newest_change = max(modified.values(), default=0)
@@ -575,11 +676,12 @@ def inspect_receipts(binding: dict, workdir: Path, task: dict) -> dict:
         if not target:
             continue
         if name == "read_file":
-            if path in modified and _fresh(created, modified[path]):
+            if path in modified and _fresh(created, modified[path]) and _read_complete(args, content, path, ranges):
                 read[target] = index
         else:
             authored[target] = index
             read.pop(target, None)
+            ranges.pop(path, None)
             verified = waiting_for = None
     # Whole-second clocks cannot disambiguate a subsequent rewrite within
     # the same second. Never reuse receipts for a known different snapshot.

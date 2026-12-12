@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { topbar, icon, emptyBanner, renderTiming, renderQuotaRibbon, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderRunCard, renderRunDetailBody, renderStatusBadge, renderWorkflowOverview } from "./components";
+import { renderTaskSwitcher, topbar, icon, emptyBanner, renderTiming, renderQuotaRibbon, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderRunCard, renderRunDetailBody, renderStatusBadge, renderWorkflowOverview } from "./components";
 import {
   CallRecord,
   Lang,
@@ -19,9 +19,10 @@ import {
   normalizePhase,
 } from "./shared";
 
-const app = new App({ name: "Codex Monitor", version: "4.2.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "4.3.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
+let picked = "";
 let snapshotSyncedAt = Date.now();
 let quota: QuotaPayload | null = null;
 let busy = false;
@@ -123,7 +124,8 @@ function renderOverviewStats(): string {
   ];
   return `<section class="stats"><div class="totals">${stats.map(([name,note,caption])=>`<div>
     <span>${esc(name)}</span><strong>${esc(note)}</strong><small>${esc(caption)}</small></div>`).join("")}</div>
-    <div class="details-grid">${renderQuotaRibbon(quota,lang)}${renderTiming(snapshot?.recent_calls||[],lang)}</div>
+    ${picked ? `<small class="global-label">${lang==="zh"?"累计数据与订阅额度覆盖全部任务，下方耗时和记录仅含所选任务。":"Totals and quota are global. Time and history reflect the selected task."}</small>` : ""}
+    <div class="details-grid">${renderQuotaRibbon(quota,lang)}${renderTiming((snapshot?.recent_calls||[]).filter(c=> !picked || c.workflow?.id===picked),lang)}</div>
     ${models.length || cf ? `<details class="breakdown" data-key="usage"><summary>${lang==="zh"?"模型分布与缓存明细":"Model and cache details"}${icon("chevron")}</summary>
       <div>${models.map(([name,n])=>`<span>${esc(name)} × ${esc(n)}</span>`).join("")}
       ${cf ? `<span>${t.sqliteLbl} ${fmtBytes(cf.sqlite?.bytes)} · ${t.imagesLbl} ${fmtBytes(cf.generated_images?.bytes)}</span>`:""}</div></details>`:""}
@@ -147,17 +149,20 @@ function render(): void {
   if (!root) return;
   const t = TEXT[lang];
   const cfg = snapshot?.config;
-  const task = displayedWorkflow(snapshot);
-  const active = snapshot?.active_calls || [];
-  const recent = snapshot?.recent_calls || [];
+  const choices = snapshot?.workflows || [];
+  if (picked && !choices.some(row => row.task_id === picked)) picked = "";
+  const active = (snapshot?.active_calls || []).filter(c => !picked || c.workflow?.id === picked);
+  const recent = (snapshot?.recent_calls || []).filter(c => !picked || c.workflow?.id === picked);
+  const task = choices.find(row => row.task_id === picked) || displayedWorkflow(snapshot);
   const filtered = recent.filter(matchesFilter);
 
   if (!paint(root, `
     <div class="wrap monitor">
       ${topbar(lang,true,busy)}
+      ${renderTaskSwitcher(choices, picked, lang)}
       ${stale && snapshot ? `<div class="connection">${lang==="zh"?"连接中断，显示上次数据":"Offline · Last known data"}</div>` : ""}
       <div class="summary-grid">
-        ${renderWorkflowOverview(task,lang) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
+        ${renderWorkflowOverview(task,lang,!!picked) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
         ${renderOverviewStats()}
       </div>
 
@@ -250,10 +255,15 @@ function render(): void {
       ${renderConfig(cfg, lang)}
       <footer class="clear-area">${confirmClear ? `<span>${lang==="zh"?"清空本地调用记录？协作记录和文件保留。":"Clear local call history? Files and workflows are kept."}</span>
       <button class="btn" id="btn-cancel">${lang==="zh"?"取消":"Cancel"}</button>` : ""}
-      <button class="btn danger" id="btn-clear" ${busy?"disabled":""}>${icon("bin")}${confirmClear?(lang==="zh"?"确认清空":"Confirm"):t.clear}</button></footer>
+      <button class="btn danger" id="btn-clear" ${busy || !!picked?"disabled":""}>${icon("bin")}${confirmClear?(lang==="zh"?"确认清空":"Confirm"):t.clear}</button></footer>
     </div>
   `)) return;
 
+  document.getElementById("task-picker")?.addEventListener("change", (event) => {
+    picked = (event.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("task-follow")?.addEventListener("click", () => { picked = ""; render(); });
   document.getElementById("btn-lang")?.addEventListener("click", () => {
     lang = lang === "zh" ? "en" : "zh";
     render();
@@ -304,6 +314,7 @@ async function refreshAll(forceQuota: boolean): Promise<void> {
     if (snapRes?.structuredContent) {
       snapshot = snapRes.structuredContent as unknown as Snapshot;
       snapshotSyncedAt = Date.now();
+      render();
     }
     quota = (await quotaRes)?.structuredContent as unknown as QuotaPayload || { available: false, ok: false, mode: "unavailable", windows: [] };
   } catch {

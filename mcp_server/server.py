@@ -37,10 +37,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 import context_sync as cs  # noqa: E402
-from team import AUDIT_LIMIT, DISCUSSION_LIMIT, NEXT, Collaboration, discussion_count, pause_notice  # noqa: E402
-from team_context import digest, material_changed, private_workspace, read_json  # noqa: E402
+from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, round_counts, pause_notice  # noqa: E402
+from team_context import check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
 
-SERVER_INFO = {"name": "monitor", "version": "4.2.0"}
+SERVER_INFO = {"name": "monitor", "version": "4.3.0"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"
@@ -119,12 +119,13 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_team",
         "title": "Submit one Gemini and Codex exchange",
-        "description": "Submit one action for public or synthetic tasks. Discuss twice, at most 3 rounds. Gemini selects reviewer and efforts per task. The latest GPT flagship implements declared files only, minimum high effort. Never pass secrets or confidential content. If running, wait via codex_bridge_team_status. If paused, immediately tell the user why and stop dispatch.",
+        "description": "Submit one action for public or synthetic tasks. One independent assessment, normally one merged-plan check (max 3), separate bounded repair checks and max 2 audits. Gemini selects reviewer and efforts per task. The latest GPT flagship implements declared files only, minimum high effort. Never pass secrets or confidential content. If running, wait via codex_bridge_team_status. If paused, immediately tell the user why and stop dispatch.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conversation": {"type": "string", "description": "Exact active Antigravity conversation ID"},
                 "workdir": {"type": "string", "description": "Absolute working directory in this conversation"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 45, "default": 15},
                 "request_json": {"type": "string", "description": "One JSON object per prompt_contract.md. Use the newest revision."},
             },
             "required": ["conversation", "workdir", "request_json"],
@@ -135,12 +136,12 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_team_status",
         "title": "Current Gemini and Codex exchange",
-        "description": "Read the active conversation's decisions, user steps and verification receipts. Immediately report any user_notice to the user. Requires the active conversation ID and its workdir.",
+        "description": "Read the active conversation's decisions, user steps and verification receipts. Immediately report any user_notice to the user. For a running exchange use wait_seconds=45. Requires the active conversation ID and its workdir.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conversation": {"type": "string"}, "workdir": {"type": "string"},
-                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 20, "default": 0},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 45, "default": 0},
             },
             "required": ["conversation", "workdir"],
             "additionalProperties": False,
@@ -252,7 +253,52 @@ def _owners(base: Path):
 def _summary_text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
+    try:
+        check_shareable(value, model_report=True)
+    except ValueError:
+        return "已隐藏可能敏感的内容"
     return cs.redact_secrets(value)[0][:limit]
+
+
+def _distinct_labels(outputs: list) -> list[str]:
+    """Only reveal a parent suffix when a basename is ambiguous. Never expose a drive or root."""
+    paths = []
+    for name in outputs:
+        if not isinstance(name, str):
+            continue
+        relative = name.replace("\\", "/")
+        parts = relative.split("/")
+        if relative.startswith("/") or ":" in relative or ".." in parts:
+            parts = parts[-1:]
+        paths.append([part for part in parts if part and part != "."] or ["…"])
+    labels = []
+    for parts in paths[:8]:
+        for n in range(1, len(parts) + 1):
+            suffix = "/".join(parts[-n:])
+            if sum("/".join(item[-n:]).casefold() == suffix.casefold() for item in paths) == 1:
+                break
+        label = _summary_text(suffix, len(suffix))
+        if len(label) > 160:
+            label = digest(label)[:10] + "…" + label[-149:]
+        labels.append(label)
+    return labels
+
+
+def _issue_previews(blockers: list, privacy: bool) -> list[str]:
+    if privacy:
+        return []
+    result = []
+    for item in blockers[:4]:
+        issue = item.get("issue") if isinstance(item, dict) else item
+        if not isinstance(issue, str) or not issue.strip():
+            continue
+        try:
+            check_shareable(issue)
+        except ValueError:
+            result.append("此项需在本地核对，原文已隐藏。")
+            continue
+        result.append(_summary_text(" ".join(issue.split()), 144))
+    return result
 
 
 def _task_summary(task: dict) -> dict:
@@ -264,13 +310,16 @@ def _task_summary(task: dict) -> dict:
     if feedback.get("worker"):
         blockers = feedback["worker"].get("blockers") or blockers
     problem = task.get("problem")
-    if not problem and blockers:
-        problem = blockers[0].get("issue") if isinstance(blockers[0], dict) else blockers[0]
+    notice = pause_notice(task) if stage == "paused" else {}
+    previews = _issue_previews(blockers, notice.get("pause_kind") == "privacy")
+    if notice.get("pause_kind") == "privacy":
+        problem = notice["problem_zh"]
+    elif not problem and previews:
+        problem = previews[0]
     if not problem and stage == "agree":
         problem = feedback.get("gemini")
     outputs = task.get("outputs") or []
     running = bool(task.get("inflight"))
-    notice = pause_notice(task) if stage == "paused" else {}
     inputs, snapshot = contract.get("inputs") or {}, task.get("snapshot") or {}
     if stage in {"finish", "complete"} and (inputs or snapshot) and task.get("workdir"):
         try:
@@ -290,11 +339,18 @@ def _task_summary(task: dict) -> dict:
         "verify": "执行环境无法启动 Git Bash，等待 Gemini 在宿主独立复测。",
         "paused": "先解决阻断问题，再由 Gemini 更新任务并恢复协作。",
     }.get(stage)
-    if task.get("limit_reached"):
+    if problem and stage != "paused" and previews and problem == previews[0]:
+        problem = "请核对以下退回项。" if not running else None
+    if task.get("limit_reached") and notice.get("pause_kind") != "privacy":
         next_step = "Wait for the user's decision. Do not restart this request."
         next_zh = "已达本轮上限，等待用户裁决后再继续。"
-        if blockers and isinstance(blockers[0], dict) and blockers[0].get("issue"):
-            problem = blockers[0]["issue"]
+        if previews:
+            problem = previews[0]
+    goal = _summary_text(contract.get("goal") or task.get("goal") or task.get("reason"), 800)
+    try:
+        check_shareable(problem or "")
+    except ValueError:
+        problem = "此项需在本地核对，原文已隐藏。"
     return {
         "task_id": task["task_id"], "workdir_name": Path(task.get("workdir") or "").name,
         "route": task.get("route"), "stage": stage, "running": running,
@@ -304,15 +360,17 @@ def _task_summary(task: dict) -> dict:
         "user_steps": [key for key in (contract.get("user_words") or {}) if re.fullmatch(r"U[0-9]+", key)],
         "check_step": receipts.get("check_step"), "reads_count": len(receipts.get("reads") or {}),
         "dual_approved": stage == "complete" and not running and bool(task.get("approval") or task.get("dual_approved")),
-        "goal": _summary_text(contract.get("goal") or task.get("goal") or task.get("reason"), 160),
-        "discussions": discussion_count(task), "discussion_limit": DISCUSSION_LIMIT,
-        "audits": task.get("audits", 0), "audit_limit": AUDIT_LIMIT,
+        "goal": goal[:160], "goal_detail": goal if len(goal)>160 else None,
+        **round_counts(task), "repair_pending": bool(task.get("repairing") and stage == "agree"),
         "models": {k: _summary_text(models.get(k), 360 if k == "reason" else 80) or None
                    for k in ("worker", "work_effort", "reviewer", "review_effort", "reason")},
         "criteria_count": len(task.get("criteria") or contract.get("criteria") or {}) + len(task.get("regressions") or {}),
         "outputs_count": len(outputs),
-        "outputs": [_summary_text(Path(name.replace("\\", "/")).name, 160)
-                    for name in outputs[:8] if isinstance(name, str)],
+        "outputs": _distinct_labels(outputs),
+        "blockers": previews, "assessed": bool(task.get("independent")),
+        "fix_hints": _issue_previews([b["suggested_fix"] for b in blockers[:4]
+                                      if isinstance(b, dict) and b.get("suggested_fix")],
+                                     notice.get("pause_kind") == "privacy"),
         "problem": _summary_text(problem, 240) or None,
         "blocking_count": len(blockers), "advisory_count": len(feedback.get("advisory_notes") or []),
         "next": _summary_text(next_step, 300), "next_zh": _summary_text(notice.get("next_zh") or next_zh, 300),
@@ -322,22 +380,39 @@ def _task_summary(task: dict) -> dict:
 
 
 def recent_workflows(directory: Path) -> list[dict]:
-    """Project a small, allowlisted view of active tasks. History files and transcripts stay out."""
+    """Expose a bounded projection, including previous tasks in the same conversation."""
     recent = []
-    for owner in _owners(directory / "collaboration"):
-        task = _safe_task(owner / "active.json")
+
+    def add(task, archived):
         if (not task.get("workdir") or not isinstance(task.get("task_id"), str)
                 or task.get("route") not in ("build", "write", "direct")):
-            continue
+            return
         try:
             view = _task_summary(task)
             stamp = view["updated_at"]
-            sort_key = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if stamp else 0
-            recent.append((sort_key, view))
+            key = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if stamp else 0
+            view["archived"] = archived
+            if archived:
+                view.update(running=False, running_phase=None)
+            recent.append((key, view))
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
-            continue  # One incomplete local record must not hide other tasks.
+            return  # One incomplete record must not hide other tasks.
+
+    for owner in _owners(directory / "collaboration"):
+        active = _safe_task(owner / "active.json")
+        add(active, False)
+        if not active.get("task_id"):
+            continue
+        try:
+            archive = [p for p in owner.iterdir() if re.fullmatch(r"[0-9a-f]{12}\.json",p.name)
+                       and p.stem != active["task_id"] and not p.is_symlink()]
+            for path in sorted(archive, key=lambda p: p.lstat().st_mtime_ns, reverse=True)[:4]:
+                prior = _safe_task(path)
+                if prior.get("task_id") == path.stem and prior.get("stage") in {"complete","direct","paused"}:
+                    add(prior, True)
+        except OSError:
+            continue
     recent.sort(key=lambda pair: pair[0], reverse=True)
-    # A slow active call can be older than five finished tasks.
     return [view for index, (_, view) in enumerate(recent) if index < 5 or view["running"]]
 
 
@@ -387,7 +462,8 @@ def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = 
             indexed = {}
             for event in events:
                 phase = event.get("stage")
-                count += int(phase in ("consult", "plan"))
+                count += int((phase == "plan" and not event.get("repair_round")) or
+                             (phase == "consult" and task.get("budget_version") != 2))
                 audit_round += int(phase == "audit")
                 indexed[event.get("call_id")] = (event, count, audit_round)
             # A running call has a telemetry row before it has a completed GPT event.
@@ -395,7 +471,8 @@ def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = 
                 event, current, audit = indexed.get(call_id, ({}, summary["discussions"], summary["audits"]))
                 meta = row.get("workflow") or {}
                 phase = event.get("stage") or meta.get("stage") or (task.get("inflight") or {}).get("phase")
-                meta.update(id=task_id, stage=phase, round=meta.get("round", current), limit=DISCUSSION_LIMIT,
+                meta.update(id=task_id, stage=phase, budget_version=summary["budget_version"],
+                            repair_round=meta.get("repair_round") or event.get("repair_round"), repair_limit=REPAIR_LIMIT, round=meta.get("round", current), limit=DISCUSSION_LIMIT,
                             pause_kind=summary["pause_kind"], problem_zh=summary["problem_zh"],
                             goal=summary["goal"], route=summary["route"] or meta.get("route"),
                             audits=summary["audits"], audit_limit=AUDIT_LIMIT,
@@ -415,6 +492,7 @@ def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = 
 class BridgeMonitorService:
     def __init__(self) -> None:
         self._quota_lock = threading.Lock()
+        self._quota_good: tuple[float, dict[str, Any]] | None = None
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._footprint: tuple[float, Path, dict[str, Any]] | None = None
         self._task_owners: dict[str, str] = {}
@@ -490,7 +568,7 @@ class BridgeMonitorService:
             "review_effort": defaults.get("review_effort") or "Gemini 按任务选择",
             "max_review_rounds": int(defaults.get("max_review_rounds") or 2),
             "discussion_limit": DISCUSSION_LIMIT,
-            "audit_limit": AUDIT_LIMIT,
+            "audit_limit": AUDIT_LIMIT, "repair_limit": REPAIR_LIMIT, "budget_version": 2,
             "idle_timeout": int(defaults.get("idle_timeout") if defaults.get("idle_timeout") is not None else 600),
             "sandbox": defaults.get("sandbox") or cb.DEFAULT_SANDBOX,
             "ephemeral": bool(defaults.get("ephemeral")),
@@ -503,20 +581,58 @@ class BridgeMonitorService:
         return snap
 
     def get_quota(self, *, force: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
+        # Single-flight within a server. Failed probes never replace the last good reading.
+        requested_at = time.monotonic()
         with self._quota_lock:
             cached = self._quota_cache
-        if not force and cached is not None and (now - cached[0]) < 60.0:
-            return dict(cached[1])
-        defaults = cb.resolve_defaults()
-        res = bc.query_codex_quota(
-            codex_bin=defaults.get("codex_bin"),
-            allow_api_key=bool(defaults.get("allow_api_key")),
-            timeout_sec=15.0,
-        )
-        with self._quota_lock:
-            self._quota_cache = (time.monotonic(), res)
-        return dict(res)
+            if cached:
+                age = requested_at - cached[0]
+                ttl = 60 if cached[1].get("ok") and not cached[1].get("stale") else 15
+                valid = (not cached[1].get("stale") or
+                         self._quota_good and requested_at - self._quota_good[0] < 300)
+                if (age < 0 or (not force and age < ttl)) and valid and not self._expired(cached[1]):
+                    return dict(cached[1])
+            defaults = cb.resolve_defaults()
+            try:
+                res = bc.query_codex_quota(codex_bin=defaults.get("codex_bin"),
+                                           allow_api_key=bool(defaults.get("allow_api_key")), timeout_sec=12.0)
+            except TimeoutError:
+                res = {"ok":False, "mode":"timeout"}
+            except (OSError, ValueError, RuntimeError) as exc:
+                res = {"ok":False, "mode":"unavailable", "reason":str(exc)}
+            now = time.monotonic()
+            if res.get("available") and res.get("windows") and res.get("ok"):
+                self._quota_good = (now, dict(res))
+            else:
+                msg = str(res.get("reason") or "").lower()
+                code = "unavailable"
+                if res.get("mode") == "api_key" or defaults.get("allow_api_key"):
+                    code = "api_key"
+                elif any(x in msg for x in ("unauthorized","authentication","sign in","401","403")):
+                    code = "auth"
+                elif res.get("mode") == "timeout" or "timed out" in msg:
+                    code = "timeout"
+                elif any(x in msg for x in ("error sending request","network","connect","dns","transport")):
+                    code = "network"
+                messages = {"api_key":"No subscription window in this billing mode.",
+                            "auth":"Check the Codex sign-in status.", "timeout":"Quota lookup timed out.",
+                            "network":"Quota service temporarily unreachable.", "unavailable":"Quota unavailable."}
+                res = {"ok":False, "available":False, "windows":[], "reason_code":code,
+                       "mode":code, "reason":messages[code], "retry_after_sec":15}
+                previous = self._quota_good
+                if code in ("auth", "api_key"):
+                    self._quota_good = None
+                elif (code in ("timeout", "network") and previous and now - previous[0] < 300
+                      and not self._expired(previous[1])):
+                    res = {**previous[1], "ok":False, "available":True, "stale":True,
+                           "reason_code":code, "reason":messages[code], "retry_after_sec":15}
+            self._quota_cache = (now, res)
+            return dict(res)
+
+    @staticmethod
+    def _expired(payload: dict) -> bool:
+        return any(isinstance(w.get("resets_at"), (int,float)) and 0 < w["resets_at"] <= time.time()
+                   for w in payload.get("windows", []))
 
     def get_models(self) -> dict[str, Any]:
         defaults = cb.resolve_defaults()
@@ -577,7 +693,8 @@ def read_ui_html(uri: str) -> str:
 def _format_quota_text(q: dict[str, Any]) -> str:
     if not q.get("available"):
         return f"Codex quota unavailable ({q.get('mode')}): {q.get('reason') or 'unknown'}"
-    parts = [f"Plan: {q.get('plan_type') or 'unknown'}"]
+    parts = ["Last known reading (offline)"] if q.get("stale") else []
+    parts += [f"Plan: {q.get('plan_type') or 'unknown'}"]
     for w in q.get("windows") or []:
         parts.append(
             f"{w['label']}: {w['remaining_percent']}% remaining ({w['used_percent']}% used, resets {w.get('resets_at_local') or 'n/a'})"
@@ -593,6 +710,7 @@ class StdioMcpServer:
         self._write_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-team")
         self._jobs: dict[str, tuple[str, Future]] = {}
+        self._jobs_lock = threading.Lock()
 
     @staticmethod
     def _live_progress(instance: Collaboration) -> dict | None:
@@ -629,35 +747,37 @@ class StdioMcpServer:
             raise ValueError("Use an absolute workdir from the active workspace.")
         instance = Collaboration(request, cb)
         key = request.conversation
-        job = self._jobs.get(key)
-        if submit:
-            data = json.loads(args["request_json"])
-            if not isinstance(data, dict):
-                raise ValueError("request_json must encode one action object.")
-            signature = digest([str(instance.root), data])
-            if job and not job[1].done() and job[0] != signature:
-                raise ValueError("Previous action is running. Check team status instead of queuing more work.")
-            if not job or job[1].done():
-                if len(self._jobs) >= 32:
-                    self._jobs = {k: value for k, value in self._jobs.items() if not value[1].done()}
-                job = (signature, self._pool.submit(instance.handle, data))
-                self._jobs[key] = job
-        wait = 2 if submit else min(20, max(0, int(args.get("wait_seconds") or 0)))
+        with self._jobs_lock:
+            job = self._jobs.get(key)
+            if submit:
+                data = json.loads(args["request_json"])
+                if not isinstance(data, dict):
+                    raise ValueError("request_json must encode one action object.")
+                signature = digest([str(instance.root), data])
+                if job and not job[1].done() and job[0] != signature:
+                    raise ValueError("Previous action is running. Check team status instead of queuing more work.")
+                if not job or job[1].done():
+                    if len(self._jobs) >= 32:
+                        self._jobs = {k: value for k, value in self._jobs.items() if not value[1].done()}
+                    job = (signature, self._pool.submit(instance.handle, data))
+                    self._jobs[key] = job
+        wait = min(45, max(0, int(args.get("wait_seconds", 15 if submit else 0) or 0)))
         if job:
             try:
                 job[1].result(timeout=wait)
             except FutureTimeout:
                 if not job[1].done():
                     pending = {"running": True, "dual_approved": False,
-                               "next": "Wait via codex_bridge_team_status with wait_seconds=20. Do not resubmit."}
+                               "next": "Wait via codex_bridge_team_status with wait_seconds=45. Do not resubmit."}
                     progress = self._live_progress(instance)
                     if progress:
                         pending["live_progress"] = progress
                     return pending
                 raise
             finally:
-                if job[1].done():
-                    self._jobs.pop(key, None)
+                with self._jobs_lock:
+                    if job[1].done() and self._jobs.get(key) is job:
+                        self._jobs.pop(key, None)
         # Always recalculate validity from current files and user turns.
         return instance.status()
 
@@ -808,7 +928,19 @@ class StdioMcpServer:
         except Exception as exc:
             return {"isError": True, "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}]}
 
+    def _reply(self, msg):
+        reply = self.handle_request(msg)
+        if reply is not None:
+            self._send(reply)
+
     def serve_forever(self) -> None:
+        # Keep quota I/O and long polls off the stdio reader so the UI can keep refreshing.
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="bridge-wait") as waiters:
+            self._read_loop(waiters)
+
+    def _read_loop(self, waiters):
+        slow = {"codex_bridge_team", "codex_bridge_team_status", "codex_bridge_app_quota",
+                "codex_bridge_quota", "codex_bridge_monitor", "codex_bridge_models"}
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -819,9 +951,11 @@ class StdioMcpServer:
                 continue
             if not isinstance(msg, dict):
                 continue
-            reply = self.handle_request(msg)
-            if reply is not None:
-                self._send(reply)
+            params = msg.get("params")
+            if msg.get("method") == "tools/call" and isinstance(params, dict) and params.get("name") in slow:
+                waiters.submit(self._reply, msg)
+            else:
+                self._reply(msg)
 
 
 def main() -> int:

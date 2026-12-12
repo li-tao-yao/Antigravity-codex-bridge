@@ -8,7 +8,13 @@ Gemini owns user intent, planning, writing, inspection and presentation. Codex c
 
 ## Desktop workflow
 
-Version 4.2.0 brings a five-step progress view to Codex Status. A paused task shows the reason, the next action and its approval state together. Open the evidence section to check the actual models, source turns and retest. Codex Monitor groups timed calls by phase, with filters for changes and failures. The screenshots use synthetic data.
+Version 4.3.0 adds a task picker, compact goals, blocker summaries and visible stale quota warnings. A failed quota lookup does not stop a task. The monitor caches valid readings for up to five minutes during a transient outage, until the first window resets.
+
+The monitor uses end-to-end call time and separates material preparation overhead from Codex command time. Git and catalog checks use independent input handles. User requests are addressed to Gemini by default, so quoted second-person instructions retain their original recipient.
+
+During collaboration, the command hook distinguishes ordinary searches from a separate Codex invocation. On Windows with PowerShell 7 in the standard installation directory, the hook reads command structure with the local ParseInput API. Proposed commands are passed as inert text. A portable tokenizer is available when native parsing is unavailable. Aliases, dynamic code, other shells and arbitrary wrappers have limited coverage. Rely on host permissions and the operating system sandbox for access control.
+
+Version 4.2.0 introduced a five-step progress view to Codex Status. A paused task shows the reason, the next action and its approval state together. Open the evidence section to check the actual models, source turns and retest. Codex Monitor groups timed calls by phase, with filters for changes and failures. The screenshots use synthetic data.
 
 ![Codex Monitor with a completed example](docs/dashboard.png)
 
@@ -16,7 +22,9 @@ Version 4.2.0 brings a five-step progress view to Codex Status. A paused task sh
 
 The bridge surfaces pauses before delivery, preserves redacted rejection feedback, and lets Gemini independently verify an isolated Windows Git Bash startup failure without reopening the plan. The monitor checks artifact freshness and shows receipt evidence.
 
-A normal discussion takes two rounds, one independent assessment and one merged-plan review. Only a material disagreement warrants a third. Three rounds is a hard limit per user request. Implementation is counted separately, with up to two final audits. Unresolved issues pause the task for a decision.
+GPT gives one independent assessment. A merged plan normally needs one review, with at most three for substantive disagreements. Repair proposals have a separate limit of two, and final audits have a limit of two. A rejection still requires an agreed fix, a retest and explicit approval from each side. Older activity entries retain the original counters.
+
+For two repositories, use Project Settings → Folders → Add Folder and start a fresh conversation. Choose the actual repository as workdir. Finish one root before moving to another, and keep local-only folders separate. Submit waits up to 15 seconds by default. Use team status with wait_seconds=45 while running.
 
 The installed plugin exposes `codex_bridge_team` and `codex_bridge_team_status` through the `monitor` MCP service. Use the first tool for a single exchange and the second to wait or resume. Native host permissions apply. On Windows the bridge passes `features.prefer_mxc=true` to sandboxed Codex processes so that the CLI selects the supported backend under the existing policy.
 

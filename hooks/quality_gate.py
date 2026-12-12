@@ -24,10 +24,12 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
@@ -178,46 +180,59 @@ def _strip_heredocs_and_inline_code(cmdline: str) -> str:
     return cleaned
 
 
-def _split_shell_segments(cmdline: str) -> list[str]:
-    """Split shell command on `&&`, `||`, `;`, or newlines strictly OUTSIDE quotes."""
-    segments: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
+def _shell_units(text: str):
+    """Yield raw text, value, quoted/escaped flag and a possible shell expression flag."""
+    text = text.translate(str.maketrans("‘’‚‛“”„‟", "''''\"\"\"\""))
+    quote = None
     i = 0
-    n = len(cmdline)
-    while i < n:
-        ch = cmdline[i]
-        if quote is not None:
-            buf.append(ch)
-            # Backslash or PowerShell backtick escape inside double quotes
-            if quote == '"' and ch in ("\\", "`") and i + 1 < n:
-                i += 1
-                buf.append(cmdline[i])
-            elif ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch in (";", "\n", "\r"):
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
-            i += 1
-            continue
-        if (ch == "&" and i + 1 < n and cmdline[i + 1] == "&") or (ch == "|" and i + 1 < n and cmdline[i + 1] == "|"):
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
+    while i < len(text):
+        ch = text[i]
+        if quote is None and (not i or text[i-1].isspace()) and ch in "*123456>":
+            redirect = re.match(r"(?:[1-6*])?>>?(?:&[1-6]|\$null)(?=$|[\s|;&])", text[i:], re.I)
+            if redirect:
+                i += len(redirect[0])
+                continue
+        following = text[i+1:i+2]
+        if quote != "'" and ch == "\x60" and following:
+            if following in ("\n", "\r"):
+                i += 3 if text.startswith("\r\n", i + 1) else 2
+                continue
+            # PowerShell escapes the following character, including a dollar
+            # sign. The escaped dollar cannot introduce a subexpression.
+            yield text[i:i+2], following, True, False
             i += 2
             continue
-        buf.append(ch)
+        expression = ((quote != "'" and ch == "$" and following == "(")
+                      or (quote is None and ch == "("))
+        if quote is not None:
+            if ch == quote and following == quote:
+                yield text[i:i+2], quote, True, False
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                yield ch, "", True, False
+            else:
+                yield ch, ch, True, expression
+        elif ch in ("'", '"'):
+            quote = ch
+            yield ch, "", True, False
+        else:
+            yield ch, ch, False, expression
         i += 1
+
+
+def _split_shell_segments(cmdline: str) -> list[str]:
+    """Split pipelines and command chains, retaining raw quoted arguments for inspection."""
+    segments, buf = [], []
+    for raw, word, literal, _ in _shell_units(cmdline):
+        if not literal and word in (";", "\n", "\r", "|", "&"):
+            segment = "".join(buf).strip()
+            if segment:
+                segments.append(segment)
+            buf.clear()
+        else:
+            buf.append(raw)
     tail = "".join(buf).strip()
     if tail:
         segments.append(tail)
@@ -225,40 +240,15 @@ def _split_shell_segments(cmdline: str) -> list[str]:
 
 
 def _tokenize_segment(segment: str) -> list[str]:
-    """Tokenize a single shell command segment safely on Windows and POSIX,
-    preserving quoted `--opt="path with spaces"` tokens intact.
-    """
-    tokens: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(segment)
-    while i < n:
-        ch = segment[i]
-        if quote is not None:
-            if quote == '"' and ch == "\\" and i + 1 < n and segment[i + 1] == '"':
-                buf.append('"')
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-                i += 1
-                continue
-            buf.append(ch)
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            i += 1
-            continue
-        if ch.isspace():
+    """Apply the same literal boundaries as the command splitter."""
+    tokens, buf = [], []
+    for _, word, literal, _ in _shell_units(segment):
+        if not literal and word.isspace():
             if buf:
                 tokens.append("".join(buf))
-                buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
+                buf.clear()
+        else:
+            buf.append(word)
     if buf:
         tokens.append("".join(buf))
     return tokens
@@ -309,63 +299,70 @@ def parse_codex_bridge_invocation(cmdline: str) -> dict[str, Any] | None:
         if not tokens:
             continue
 
-        script_idx = -1
-        if _is_codex_bridge_script(tokens[0]):
-            script_idx = 0
-        elif _is_python_exe(tokens[0]):
-            # Skip python interpreter flags before the script path; reject `-c` / `-m` / `-`
-            i = 1
-            while i < len(tokens):
-                t = _strip_quotes(tokens[i])
-                if t in ("-c", "-m", "-"):
-                    break
-                if t.startswith("-"):
-                    i += 2 if t in ("-W", "-X") else 1
-                    continue
-                if _is_codex_bridge_script(t):
-                    script_idx = i
-                break
-
-        if script_idx < 0:
-            continue
-
-        # Strictly pick the first positional token immediately after `codex_bridge.py`
-        subcmd: str | None = None
-        subcmd_idx = -1
-        for j in range(script_idx + 1, len(tokens)):
-            t = _strip_quotes(tokens[j])
-            if not t:
-                continue
-            if t.startswith("-"):
-                continue
-            subcmd = t.lower()
-            subcmd_idx = j
-            break
-
-        if not subcmd:
-            continue
-
-        rest = tokens[subcmd_idx + 1 :]
-        opts: dict[str, str] = {}
-        k = 0
-        while k < len(rest):
-            tok = _strip_quotes(rest[k])
-            if tok in ("--prompt", "--prompt-file", "--workdir", "--sandbox", "--name", "--session", "--state-dir", "--timeout", "--ledger", "--conversation", "--request-file"):
-                if k + 1 < len(rest):
-                    opts[tok] = _strip_quotes(rest[k + 1])
-                    k += 2
-                    continue
-            elif tok == "--force-timeout":
-                opts["--force-timeout"] = "1"
-            elif tok.startswith(("--prompt=", "--prompt-file=", "--workdir=", "--sandbox=", "--name=", "--session=", "--state-dir=", "--timeout=", "--ledger=", "--conversation=", "--request-file=")):
-                key, val = tok.split("=", 1)
-                opts[key] = _strip_quotes(val)
-            k += 1
-
-        last_match = {"subcmd": subcmd, "options": opts, "tokens": tokens}
-
+        match = _bridge_argv(tokens)
+        if match:
+            last_match = match
     return last_match
 
+
+def _bridge_argv(tokens: list[str]) -> dict[str, Any] | None:
+    """Consume the same decoded arguments from the native and portable parsers."""
+    if not tokens:
+        return None
+    script_idx = -1
+    if _is_codex_bridge_script(tokens[0]):
+        script_idx = 0
+    elif _is_python_exe(tokens[0]):
+        # Skip python interpreter flags before the script path; reject `-c` / `-m` / `-`
+        i = 1
+        while i < len(tokens):
+            t = _strip_quotes(tokens[i])
+            if t in ("-c", "-m", "-"):
+                break
+            if t.startswith("-"):
+                i += 2 if t in ("-W", "-X") else 1
+                continue
+            if _is_codex_bridge_script(t):
+                script_idx = i
+            break
+
+    if script_idx < 0:
+        return None
+
+    # Strictly pick the first positional token immediately after `codex_bridge.py`
+    subcmd: str | None = None
+    subcmd_idx = -1
+    for j in range(script_idx + 1, len(tokens)):
+        t = _strip_quotes(tokens[j])
+        if not t:
+            continue
+        if t.startswith("-"):
+            continue
+        subcmd = t.lower()
+        subcmd_idx = j
+        break
+
+    if not subcmd:
+        return None
+
+    rest = tokens[subcmd_idx + 1 :]
+    opts: dict[str, str] = {}
+    k = 0
+    while k < len(rest):
+        tok = _strip_quotes(rest[k])
+        if tok in ("--prompt", "--prompt-file", "--workdir", "--sandbox", "--name", "--session", "--state-dir", "--timeout", "--ledger", "--conversation", "--request-file"):
+            if k + 1 < len(rest):
+                opts[tok] = _strip_quotes(rest[k + 1])
+                k += 2
+                continue
+        elif tok == "--force-timeout":
+            opts["--force-timeout"] = "1"
+        elif tok.startswith(("--prompt=", "--prompt-file=", "--workdir=", "--sandbox=", "--name=", "--session=", "--state-dir=", "--timeout=", "--ledger=", "--conversation=", "--request-file=")):
+            key, val = tok.split("=", 1)
+            opts[key] = _strip_quotes(val)
+        k += 1
+
+    return {"subcmd": subcmd, "options": opts, "tokens": tokens}
 
 def _extract_codex_write_subcmd(tool_call: dict[str, Any]) -> dict[str, Any] | None:
     name = str(tool_call.get("name") or "").lower()
@@ -638,13 +635,15 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
     folder = conversation_dir(cid)
     task = read_json(folder / "active.json")
     user_input = str(payload.get("lastUserInput") or "")
+    if not user_input:
+        user_input, _ = _turn_request(payload, task)
     explicit = TEAM_REQUEST.search(user_input) or requires_joint_review(user_input)
     active = bool(task and task["stage"] not in ("direct", "complete", "paused"))
     if not active and not explicit and task.get("stage") != "paused":
         # Keep another conversation's board, pending actions and thread aliases out of this chat.
         return {} if Path(binding["transcript"]).is_file() else None
     root = Path(task["workdir"] if task else binding["roots"][0])
-    if private_workspace(root):
+    if private_workspace(root) or any(private_workspace(Path(w)) for w in binding["roots"]):
         if stopping or payload.get("invocationNum"):
             return {}
         note = "当前工作区仅限本地。禁止将材料、摘录、数据和改写交给云端模型。说明未做外部复核。"
@@ -689,14 +688,18 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
     if not stopping and task.get("inflight") and same_window:
         return {}
     atomic_json(marker, {"sig": sig, "turn": turn, "checkpoint": checkpoint})
+    if not active and not current and len(binding["roots"]) > 1:
+        root = Path(binding["roots"][0])
     command = f'python "{SCRIPTS_DIR / "codex_bridge.py"}" team --workdir "{root}" --conversation "{cid}"'
     note = (f"[codex-bridge team] 当前任务由 Gemini 主控和最终表达。{next_step}\n"
             f"请读 {SCRIPTS_DIR.parent / 'SKILL.md'}。首选 MCP codex-bridge_monitor，"
             f"conversation={cid}，workdir={root}。codex_bridge_team 提交 request_json，"
-            f"codex_bridge_team_status 等待结果（wait_seconds=20）。revision={revision or 'new'}。"
+            f"codex_bridge_team_status 等待结果（wait_seconds=45）。revision={revision or 'new'}。"
             f"CLI 兼容状态命令 {command}\n"
             "简单任务直接完成。需要合作时核对原话、选模型和深度、先独立讨论。"
             "只有 dual_approved=true 才能宣称共同通过，暂停立即告知。勿用旧 run/review、codex exec 或脚本绕过。")
+    if len(binding["roots"]) > 1:
+        note += " 当前多目录项目可用根目录：" + "、".join(binding["roots"]) + "。按目标仓库显式指定 workdir，逐仓验收。不要默认使用首个目录。"
     if stopping:
         return {"decision": "continue", "reason": f"{GATE_MARKER} {note}"}
     if same_window:
@@ -834,10 +837,338 @@ def evaluate_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _without_test_data(segment: str) -> str:
+    """Inspect inline Python hook tests without treating their literal mock payload as a tool call."""
+    if "evaluate_pre_tool_use" not in segment or "-c" not in segment or "$(" in segment:
+        return segment
+    tokens = _tokenize_segment(segment)
+    if not tokens or not _is_python_exe(tokens[0]) or "-c" not in tokens:
+        return segment
+    index = tokens.index("-c") + 1
+    if index != len(tokens) - 1 or len(tokens[index]) > 32768:
+        return segment
+    try:
+        tree = ast.parse(tokens[index])
+        # A parameterized dispatch fixture may build its payload in a loop.
+        # Recognize only pure hook inspection with a short list of known calls.
+        calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+        imports = {alias.name for n in ast.walk(tree) if isinstance(n, ast.Import) for alias in n.names}
+        fixture_calls = {"gate.evaluate_pre_tool_use", "quality_gate.evaluate_pre_tool_use"}
+        if (calls & fixture_calls and imports <= {"sys", "json", "quality_gate"}
+                and not any(isinstance(n, ast.ImportFrom) for n in ast.walk(tree))
+                and calls <= fixture_calls | {"print", "sys.path.insert", "enumerate", "zip", "list", "str",
+                                              "json.dumps", "gate._parse_powershell", "gate._powershell_commands",
+                                              "gate._split_shell_segments", "gate._tokenize_segment",
+                                              "gate._separate_dispatch", "gate._lookup_only"}):
+            return "python -c hook_fixture"
+        for call in ast.walk(tree):
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "evaluate_pre_tool_use" and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id in ("gate","quality_gate") and len(call.args) == 1
+                    and isinstance(call.args[0], ast.Dict)):
+                continue
+            for node in ast.walk(call.args[0]):
+                if not isinstance(node, ast.Dict):
+                    continue
+                for key, value in zip(node.keys, node.values):
+                    if (isinstance(key, ast.Constant) and key.value == "CommandLine"
+                            and isinstance(value, ast.Constant) and isinstance(value.value, str)):
+                        value.value = "fixture"
+        return ast.unparse(tree)
+    except (ValueError, TypeError, SyntaxError, RecursionError, AttributeError):
+        return segment
+
+
+def _lookup_only(segment: str) -> bool:
+    """Treat a literal query as data. A pipeline, substitution or shell invocation is not a query."""
+    # Pipelines and chains have already been separated. A redirection (such
+    # as 2>$null or 2>&1) does not turn a literal search into an invocation.
+    return (not any(expression for _, _, _, expression in _shell_units(segment))
+            and _lookup_argv(_tokenize_segment(segment)))
+
+
+def _lookup_argv(parts: list[str]) -> bool:
+    """Classify executable options separately from strings being searched."""
+    if not parts:
+        return False
+    program = re.split(r"[\\/]", parts[0])[-1]
+    tool = Path(program).stem.casefold()
+    # After --, even option-shaped tokens are search terms or path arguments.
+    options = parts[1:parts.index("--")] if "--" in parts else parts[1:]
+    if tool == "git":
+        i = 0
+        while i < len(options):
+            word = options[i]
+            if word in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+                i += 2
+            elif word.startswith("-"):
+                i += 1
+            else:
+                break
+        return i < len(options) and options[i].casefold() == "grep" and not any(
+            word.startswith(("--open-files-in-pager", "--ext-diff", "-O")) for word in options[i + 1:])
+    if tool in {"rg", "ripgrep"}:
+        return not any(word == "--pre" or word.startswith("--pre=") for word in options)
+    return tool in {"grep", "egrep", "fgrep", "findstr", "select-string", "sls", "get-content", "gc", "cat"}
+
+
+def _turn_request(payload, task):
+    text = str(payload.get("lastUserInput") or "").strip()
+    fingerprint = None
+    if not text or task.get("stage") == "paused":
+        try:
+            binding = bind_host(payload)
+            if binding and not any(private_workspace(Path(root)) for root in binding["roots"]):
+                turns, _ = transcript_context(binding)
+                latest = turns[max(turns)]
+                text = text or latest
+                fingerprint = digest([max(turns), latest])
+        except (ValueError, OSError, KeyError, TypeError):
+            pass
+    return text, fingerprint
+
+
+# The only executable program is fixed. Proposed commands go to ParseInput
+# as UTF-8 data. There is no script block evaluation, dot sourcing or expansion.
+_PS_COMMANDS = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$texts = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()) -NoEnumerate
+function Read-BridgeLiteral($item) {
+    if ($null -eq $item) { return }
+    if ($item -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+        ($item -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and
+         !$item.NestedExpressions.Count)) { $item.Value; return }
+    if ($item -is [System.Management.Automation.Language.ArrayLiteralAst] -or
+        $item -is [System.Management.Automation.Language.ArrayExpressionAst] -or
+        $item -is [System.Management.Automation.Language.ParenExpressionAst]) {
+        foreach ($leaf in $item.FindAll({param($n)
+            $n -is [System.Management.Automation.Language.StringConstantExpressionAst]
+        }, $true)) { $leaf.Value }
+        return
+    }
+    $item.Extent.Text
+}
+
+function Get-BridgeCommandNodes([string]$source) {
+    $tokens = $errors = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw 'Incomplete command' }
+    $commands = $tree.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]}, $true)
+    foreach ($cmd in $commands) {
+        $block = $false
+        $launcher = $cmd.GetCommandName() -in @('Start-Process','start','saps','Microsoft.PowerShell.Management\Start-Process')
+        if ($launcher) {
+            # Let PowerShell bind positional, named, abbreviated and array arguments.
+            $bound = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($cmd).BoundParameters
+            $words = @(
+                Read-BridgeLiteral $bound['FilePath'].Value
+                Read-BridgeLiteral $bound['ArgumentList'].Value
+            )
+        } else {
+            $words = @(foreach ($item in $cmd.CommandElements) {
+                if ($item -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                    $block = $true
+                    continue
+                }
+                Read-BridgeLiteral $item
+            })
+        }
+        [pscustomobject]@{raw=$cmd.Extent.Text; words=$words; block=$block; launcher=$launcher}
+    }
+}
+
+$result = @(foreach ($text in $texts) {
+    try { $items = @(Get-BridgeCommandNodes $text) }
+    catch { $items = $null }
+    [pscustomobject]@{items=$items}
+})
+[Console]::Out.Write((ConvertTo-Json -InputObject $result -Depth 7 -Compress))
+"""
+
+
+def _parse_ps_layer(commands: list[str], timeout: float) -> list[list[dict] | None]:
+    """Native command elements exclude redirections and include nested expressions."""
+    unavailable = [None] * len(commands)
+    if os.name != "nt":
+        return unavailable
+    exe = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PowerShell/7/pwsh.exe"
+    if not exe.is_file():
+        return unavailable
+    try:
+        result = subprocess.run([str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _PS_COMMANDS],
+                                input=json.dumps(commands).encode("utf-8"), capture_output=True, timeout=timeout,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode:
+            return unavailable
+        entries = json.loads(result.stdout)
+        if not isinstance(entries, list) or len(entries) != len(commands):
+            return unavailable
+        for i, entry in enumerate(entries):
+            items = entry.get("items") if isinstance(entry, dict) else None
+            if isinstance(items, list) and all(
+                isinstance(r, dict) and isinstance(r.get("raw"), str) and isinstance(r.get("words"), list)
+                and all(isinstance(v, str) for v in r["words"]) for r in items
+            ):
+                unavailable[i] = items
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        pass
+    return unavailable
+
+
+def _parse_powershell(commands: list[str]) -> list[list[dict] | None]:
+    """Resolve each interpreter boundary in its real order, within the hook timeout."""
+    import time
+    deadline = time.monotonic() + 5.0
+    result = _parse_ps_layer(commands, 4)
+    frontier = [(i, node) for i, nodes in enumerate(result) for node in nodes or []]
+    for _ in range(4):
+        inner = []
+        for index, row in frontier:
+            if row.get("block"):
+                continue  # Native script blocks already have child CommandAst nodes.
+            argv = _native_words(row["words"], row.get("launcher", False))
+            if len(argv) < 2:
+                continue
+            program = Path(argv[0]).stem.casefold()
+            pos = None
+            if program in {"powershell", "pwsh"}:
+                pos = next((i+1 for i, opt in enumerate(argv)
+                            if re.fullmatch(r"-(?:c|co|com|comm|comma|comman|command|cwa|commandwithargs)",
+                                            opt, re.I)), None)
+            elif program in {"iex", "invoke-expression"}:
+                pos = 2 if argv[1].casefold() == "-command" else 1
+            if pos and pos < len(argv):
+                inner.append((index, row, " ".join(argv[pos:])))
+        remaining = deadline - time.monotonic()
+        if not inner or remaining < .2:
+            break
+        # Parse the words the launched shell will actually see. A quoted
+        # native argument is code only after Windows removes the outer quotes.
+        batches = _parse_ps_layer([command for _, _, command in inner], remaining)
+        frontier = []
+        for (index, parent, _), nodes in zip(inner, batches):
+            if nodes is None:
+                continue
+            parent["block"] = True
+            result[index].extend(nodes)
+            frontier.extend((index, node) for node in nodes)
+    return result
+
+
+def _powershell_commands(command: str) -> list[dict] | None:
+    if len(command) > 65536 or "codex" not in command.casefold():
+        return None
+    return _parse_powershell([command])[0]
+
+
+def _native_tail(source: str) -> list[str]:
+    """After --% and Start-Process, Windows owns quoting. Apostrophes are literal."""
+    if not source.strip():
+        return []
+    if os.name == "nt":
+        import ctypes
+        split = ctypes.windll.shell32.CommandLineToArgvW
+        split.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        count = ctypes.c_int()
+        words = split("program " + source, ctypes.byref(count))
+        if words:
+            try:
+                return list(words[1:count.value])
+            finally:
+                free = ctypes.windll.kernel32.LocalFree
+                free.argtypes = [ctypes.c_void_p]
+                free.restype = ctypes.c_void_p
+                free(words)
+    return [w.strip('"') for w in re.findall(r'(?:[^\s"]|"[^"]*")+', source)]
+
+
+def _native_words(argv: list[str], launcher: bool = False) -> list[str]:
+    if not argv:
+        return []
+    if launcher:
+        return argv[:1] + _native_tail(" ".join(argv[1:]))
+    if "--%" in argv:
+        pos = argv.index("--%")
+        return argv[:pos] + _native_tail(" ".join(argv[pos + 1:]))
+    return argv
+
+
+def _dispatch_argv(argv: list[str]) -> bool:
+    """Recognize the executable and its first positional verb after shell decoding."""
+    if not argv or argv[-1] in ("--help", "-h"):
+        return False
+    program = re.split(r"[\\/]", argv[0])[-1].casefold()
+    if program not in {"codex", "codex.exe", "codex.cmd", "codex.ps1", "codex.bat"}:
+        return False
+    with_value = {"-m", "--model", "-c", "--config", "-p", "--profile", "-s", "--sandbox",
+                  "-a", "--ask-for-approval", "-C", "--cd", "--add-dir", "--enable", "--disable",
+                  "--local-provider", "-i", "--image", "--remote", "--remote-auth-token-env"}
+    i = 1
+    while i < len(argv):
+        word = argv[i]
+        if word in with_value:
+            i += 2
+        elif word.startswith("-"):
+            i += 1
+        else:
+            return word.casefold() in {"exec", "e", "resume", "fork", "review"}
+    return False
+
+
 def _separate_dispatch(command: str, payload: dict) -> bool:
     """Catch direct CLI launches and local scratch launchers used instead of the active team."""
-    pattern = r"(?i)(?:^|[\\/ \t'\"&;|])codex(?:\.exe|\.cmd)?['\"]?\s+(?:(?:--?[\w-]+)(?:[= ]\S+)?\s+){0,8}(?:exec|resume|fork|review)\b"
-    if re.search(pattern, command) and not re.search(r"(?:^|\s)(?:--help|-h)\s*$", command):
+    pattern = r"(?i)(?:^|[\\/ \t'\"&;|(])codex(?:\.exe|\.cmd|\.ps1|\.bat)?['\"]?\s+(?:(?:--?[\w-]+)(?:[= ]\S+)?\s+){0,8}['\"]?(?:exec|e|resume|fork|review)\b"
+    parsed = _powershell_commands(command)
+    inspected = []
+    if parsed is not None:
+        segments = []
+        # Every nested command is a separate AST node. Do not reinterpret literal
+        # search data as a second command, even if it contains shell punctuation.
+        for row in parsed:
+            argv = _native_words(row["words"], row.get("launcher", False))
+            if _dispatch_argv(argv):
+                return True
+            bridge = _bridge_argv(argv)
+            if (bridge and bridge["subcmd"] in {"run", "resume", "fork", "review"}
+                    and argv[-1] not in ("-h", "--help")):
+                return True
+            if not argv or _lookup_argv(argv):
+                continue
+            inspected.append(argv)
+            # Nodes such as ForEach-Object contain other commands' source text.
+            # Those children were classified independently. Only inspect code
+            # arguments of actual interpreter/launcher commands a second time.
+            program = Path(argv[0]).stem.casefold()
+            if row.get("block"):
+                continue
+            if program in {"pwsh", "powershell", "iex", "invoke-expression"}:
+                start = next((n + 1 for n, v in enumerate(argv) if v.casefold() in ("-c", "-command")), 1)
+                nested = " ".join(argv[start:])
+                segments.extend(_without_test_data(part) for part in _split_shell_segments(nested)
+                                if not _lookup_only(part))
+            elif ((_is_python_exe(argv[0]) and "-c" in argv)
+                    or program in {"cmd", "sh", "bash", "zsh", "node", "env", "wsl", "sudo", "xargs"}):
+                segments.append(_without_test_data(row["raw"]))
+    else:
+        segments = [_without_test_data(part) for part in _split_shell_segments(command) if not _lookup_only(part)]
+    if not segments and not inspected:
+        return False
+    for part in segments:
+        if _dispatch_argv(_tokenize_segment(part)):
+            return True
+        invocation = parse_codex_bridge_invocation(part)
+        if (invocation and invocation["subcmd"] in ("run", "resume", "fork", "review")
+                and not re.search(r"(?:^|\s)(?:--help|-h)\s*$", part)):
+            return True
+    # Handle nested PowerShell command expressions after a query. Do not
+    # use the query's decoded arguments as the outer command.
+    nested_bridge = r"""(?i)\(\s*(?:(?:python[\d.]*|py)(?:\.exe)?\s+(?:-[\w-]+\s+)*)?['"]?(?:[^\s()]*[\\/])?codex_bridge\.py['"]?\s+['"]?(?:run|resume|fork|review)\b"""
+    if any(re.search(nested_bridge, part) for part in segments):
+        return True
+    command = "; ".join(segments)
+    if any(re.search(pattern, part) and not re.search(r"(?:^|\s)(?:--help|-h)\s*$", part) for part in segments):
         return True
     if (re.search(r"(?i)\b(?:subprocess|Popen|spawn|execFile|Start-Process)\b", command)
             and re.search(r"""(?i)['"]codex(?:\.exe)?['"]\s*,""", command)
@@ -847,8 +1178,7 @@ def _separate_dispatch(command: str, payload: dict) -> bool:
     if not art or Path(art).name != payload.get("conversationId"):
         return False
     scratch = (Path(art) / "scratch").absolute()
-    for segment in _split_shell_segments(command):
-        parts = _tokenize_segment(segment)
+    for parts in inspected or [_tokenize_segment(segment) for segment in _split_shell_segments(command)]:
         for word in parts:
             path = Path(word)
             if path.suffix.lower() not in {".py", ".ps1", ".cmd", ".bat", ".sh", ".js", ".mjs"}:
@@ -905,14 +1235,11 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     cid = payload.get("conversationId")
     if cmdline and cid:
         task = read_json(conversation_dir(cid) / "active.json")
-        text = str(payload.get("lastUserInput") or "")
+        text, fingerprint = _turn_request(payload, task)
         requested = TEAM_REQUEST.search(text) or requires_joint_review(text)
         managed = task.get("stage") in ("agree", "work", "verify", "audit", "finish", "start")
-        if task.get("stage") == "paused" and not requested:
-            binding = bind_host(payload)
-            if binding:
-                turns, _ = transcript_context(binding)
-                managed = task.get("turn") == digest([max(turns), turns[max(turns)]])
+        if task.get("stage") == "paused":
+            managed = fingerprint is None or task.get("turn") == fingerprint
         if (requested or managed) and _separate_dispatch(cmdline, payload):
             return {"decision": "deny", "reason": "本次协作必须通过 team。暂停时先告知用户，勿另起 Codex 调用绕过验收。"}
     any_codex = parse_codex_bridge_invocation(cmdline) if cmdline else None

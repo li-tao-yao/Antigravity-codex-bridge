@@ -43,7 +43,7 @@ test("recorded state does not replace the actual outcome or verification", () =>
   for (const label of ["已暂停", "需修改 (2 阻断)", "3 建议"]) assert.ok(badges.includes(label), label);
   const accepted = ui.renderOutcomeBadges({ workflow: { ...flow, problem: null, recorded_stage: "complete", dual_approved: true },
     review_summary: { verdict: "approve" } }, "zh");
-  assert.match(accepted, /该版已双审.*审查通过/);
+  assert.match(accepted, /产物已双审.*审查通过/);
   for (const verified of [true, false]) {
     const html = ui.renderOutcomeBadges({ workflow: { ...flow, problem: null, recorded_stage: "finish" }, verification: { verified } }, "zh");
     assert.match(html, /待 Gemini 验收/);
@@ -55,7 +55,7 @@ test("missing approval, blockers and pauses cannot become joint acceptance", () 
   const complete = { recorded_stage: "complete", stage: "audit" };
   for (const record of [{ workflow: complete }, { workflow: { ...complete, dual_approved: true }, status: "blocked" },
     { ...call, workflow: { ...complete, dual_approved: true } }]) {
-    assert.doesNotMatch(ui.renderOutcomeBadges(record, "zh"), /该版已双审/);
+    assert.doesNotMatch(ui.renderOutcomeBadges(record, "zh"), /产物已双审/);
   }
   for (const stage of ["paused", "complete", "agree"]) {
     const html = ui.renderWorkflowOverview({ ...task, stage, dual_approved: true }, "zh");
@@ -79,7 +79,7 @@ test("call usage distinguishes reported zeroes from missing data and never adds 
   const html = ui.renderRunDetailBody({ usage: { input_tokens: 150, cached_input_tokens: 70, output_tokens: 0 } }, false, false, "zh");
   for (const label of ["Token 150", "输入 150", "缓存 70", "输出 0"]) assert.ok(html.includes(label), label);
   assert.match(ui.renderRunDetailBody({}, false, false, "zh"), /用量未上报/);
-  assert.match(ui.renderQuotaRibbon({ available: false, reason: "<offline>" }, "zh"), /&lt;offline&gt;/);
+  assert.doesNotMatch(ui.renderQuotaRibbon({ available: false, reason: "<offline>" }, "zh"), /offline/);
 });
 
 test("call details include route, audit ordinal, sandbox, session and escaped problem", () => {
@@ -246,7 +246,7 @@ test("time chart separates plan, implementation and review, ignoring missing dur
   const record = (stage, duration_sec) => ({ workflow: { stage }, duration_sec });
   const html = ui.renderTiming([record("consult", 1), record("plan", 1), record("work", 5),
     record("audit", 3), record("audit", 0), record("work", -1), record("plan", undefined)], "zh");
-  for (const label of ["最近 4 次", "width:20%", "width:50%", "width:30%", "方案讨论", "技术实施", "成果复核"])
+  for (const label of ["最近 4 次", "width:10%", "width:50%", "width:30%", "独立评估", "方案讨论", "技术实施", "成果复核"])
     assert.ok(html.includes(label), label);
   assert.equal(ui.renderTiming([], "en"), "");
 });
@@ -256,4 +256,64 @@ test("single quota ring shows the remaining value once and labels its period", (
   assert.ok(html.includes("每周额度剩余"));
   assert.equal((html.match(/>82%</g) || []).length, 1);
   assert.doesNotMatch(html, /剩余 82%/);
+});
+
+test("bounded full title, separate rounds, real blocker previews and overflow count", () => {
+  const html = ui.renderWorkflowOverview({...task, budget_version:2, assessments:1, repairs:1,
+    goal:"长标题".repeat(35), blockers:["Check lag <test>"], pause_kind:"limit", paused_phase:"plan"},"zh");
+  for (const label of ["goal-more","展开目标","方案待确认","Check lag &lt;test&gt;","独立评估 ✓","返工核对 1/2","+10"]) assert.ok(html.includes(label), label);
+  assert.doesNotMatch(html, /<test>/);
+  assert.doesNotMatch(ui.renderPhaseBadge({workflow:{stage:"consult",budget_version:2,round:0,limit:3}}, "zh"), /0\/3/);
+  assert.match(ui.renderPhaseBadge({workflow:{stage:"plan",repair_round:1}}, "zh"), /返工核对 1\/2/);
+});
+
+test("quota failures do not expose internal service details, expired data has a visible label", () => {
+  const hint = ui.renderQuotaRibbon({ available:false, reason:"-32603 invalid endpoint" }, "zh");
+  assert.doesNotMatch(hint,/32603|endpoint/);
+  assert.match(hint,/重试/);
+  assert.match(ui.renderQuotaRibbon({ available:true, stale:true, windows:[{label:"7d",remaining_percent:36}] }, "zh"),/上次成功读取/);
+});
+
+test("both views can pin a task and automatically recover when it expires", async () => {
+  for (const name of ["sidebar","dashboard"]) {
+    const { root, buttons, snapshot, flush } = await mount(name,"light");
+    snapshot.workflows = [task, {...task,task_id:"other",goal:"Pinned demo"}];
+    buttons["btn-refresh"](); await flush();
+    assert.match(root.innerHTML,/task-picker/);
+    buttons["task-picker"]({target:{value:"other"}});
+    assert.match(root.innerHTML,/Pinned demo/);
+    assert.match(root.innerHTML,/恢复跟随/);
+    snapshot.workflows=[task]; buttons["btn-refresh"](); await flush();
+    assert.doesNotMatch(root.innerHTML,/Pinned demo|恢复跟随/);
+  }
+});
+test("legacy counters, earlier tasks and repair hints stay explicit; privacy pauses hide both fields", () => {
+  const history = {...task, archived:true, budget_version:1, fix_hints:["Try <counterexample>"],blockers:["blocked"]};
+  const view = ui.renderWorkflowOverview(history,"zh",true);
+  for (const value of ["历史任务","含评估","查看修正建议","Try &lt;counterexample&gt;"]) assert.ok(view.includes(value),value);
+  assert.doesNotMatch(ui.renderWorkflowOverview({...history,pause_kind:"privacy"},"zh"),/Try|counterexample|blocked/);
+  const live=ui.renderWorkflowOverview({...task,budget_version:2,assessments:1,assessed:false,stage:"start",running:true},"zh");
+  assert.doesNotMatch(live,/独立评估 ✓/);
+});
+test("a signed review is distinguished from a release decision and repairs have separate timing", () => {
+  const approved = { ...task, goal:"复审当前组件",stage:"complete",dual_approved:true,blocking_count:0,problem:null };
+  assert.match(ui.renderWorkflowOverview(approved,"zh"),/请看复审结论/);
+  const chart=ui.renderTiming([{duration_sec:20,workflow:{stage:"plan",repair_round:1}},
+    {duration_sec:60,workflow:{stage:"consult"}}],"zh");
+  assert.match(chart,/返工核对/);
+  assert.match(chart,/独立评估/);
+  assert.doesNotMatch(chart,/方案讨论/);
+});
+
+test("use end-to-end call time without double-counting Codex or legacy overhead", () => {
+  const call={total_sec:81.5, duration_sec:30.9, snapshot_sec:50.2, workflow:{stage:"work"}};
+  assert.match(ui.renderStatusBadge(call,false,null,"zh"),/1m 22s/);
+  const body=ui.renderRunDetailBody(call,false,false,"zh");
+  for(const label of ["Codex 31s", "工作区检查 50s"]) assert.ok(body.includes(label),label);
+  const old={started_at:"2026-01-01T00:00:00Z",finished_at:"2026-01-01T00:01:00Z",duration_sec:40};
+  assert.match(ui.renderStatusBadge(old,false,null,"zh"),/1m 0s/);
+  assert.match(ui.renderTiming([call],"zh"),/1m 22s/);
+  assert.match(ui.renderStatusBadge({duration_sec:119.9},false,null,"en"),/2m 0s/);
+  assert.match(ui.renderStatusBadge({duration_sec:13,total_sec:-2},false,null,"en"),/13s/);
+  assert.doesNotMatch(ui.renderRunDetailBody({duration_sec:4},false,false,"zh"),/工作区检查/);
 });

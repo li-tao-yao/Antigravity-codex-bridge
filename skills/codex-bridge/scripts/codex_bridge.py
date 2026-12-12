@@ -1156,7 +1156,9 @@ def execute_codex_turn(
         workflow=getattr(args, "workflow", None),
     )
 
+    snapshot_start = time.monotonic()
     before_snap = snapshot_workspace(workdir)
+    snapshot_sec = round(time.monotonic() - snapshot_start, 3)
 
     def _on_live_event(evt: dict[str, Any]) -> None:
         upd = extract_live_event_update(evt, workdir=workdir)
@@ -1433,6 +1435,7 @@ def execute_codex_turn(
         status=str(final_status or ("completed" if ok else "failed")),
         session_id=resolved_session_id,
         duration_sec=duration_sec,
+        snapshot_sec=snapshot_sec,
         usage=parsed["usage"],
         changed_files=workspace_audit.get("changed_files") or [],
         conclusion=final_conclusion,
@@ -1800,7 +1803,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     env = build_codex_env(allow_api_key=eff_allow_api)
 
     def run_check(cmd: list[str]) -> dict[str, Any]:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env)
         return {"exit_code": p.returncode, "stdout": p.stdout.strip(), "stderr": p.stderr.strip()}
 
     ver = run_check([codex_bin, "--version"])

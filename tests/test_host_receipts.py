@@ -161,3 +161,47 @@ class HostReceiptTests(unittest.TestCase):
                 tc.user_turns(self.binding)
             self.log.write_text("\n".join(rows), "utf8")
             self.assertEqual(tc.user_turns(self.binding), {0: "prior", 2: "new"})
+    def test_partial_read_requires_all_ranges_and_no_truncation(self):
+        (self.root/"out").write_text("one\ntwo\nthree\n","utf8")
+        self.task["outputs"]=["out"]
+        a=self.plan(dict(name="read_file",args=dict(Path="out",StartLine=1,EndLine=1)))
+        b=self.plan(dict(name="read_file",args=dict(Path="out",StartLine=2,EndLine=3)))
+        head=self.result("Showing lines 1-1 of 3\n1: one")
+        tail=self.result("Showing lines 2-3 of 3\n2: two\n3: three")
+        self.assertFalse(self.inspect(a,head)["reads"])
+        self.assertFalse(self.inspect(a,self.result("truncated"))["reads"])
+        self.assertFalse(self.inspect(a,head,a,head)["reads"])
+        self.assertTrue(self.inspect(a,head,b,tail)["reads"])
+        self.assertTrue(self.inspect(b,tail,a,head)["reads"])
+        self.assertFalse(self.inspect(a,head,b,self.result("Showing lines 2-3 of 3\n<truncated 120 bytes>"))["reads"])
+
+    def test_empty_test_process_never_authorizes_submission(self):
+        for output in ("Ran 0 tests in 0.000s\nOK", "no tests ran in 0.01s", "ℹ tests 0","Ran 2 tests in 1s\nFAILED (errors=1)"):
+            done=self.result("Command exited with code 0.\nCommand output:\n"+output)
+            self.assertIsNone(self.inspect(self.plan(self.run_cmd()), done)["check_step"], output)
+    def test_missing_delimiter_and_inline_truncation_are_not_receipts(self):
+        output="Command exited with code 0.\nRan 0 tests in 0.000s\nOK"
+        self.assertIsNone(self.inspect(self.plan(self.run_cmd()),self.result(output))["check_step"])
+        (self.root/"out").write_text("one\ntwo\nthree\n","utf8")
+        self.task["outputs"]=["out"]
+        read=self.plan(dict(name="read_file",args=dict(Path="out")))
+        head=self.result("Showing lines 1-1 of 3\n1: one")
+        tail=self.result("Showing lines 2-3 of 3\n2: tw<truncated 50 bytes>o\n3: three")
+        self.assertFalse(self.inspect(read,head,read,tail)["reads"])
+    def test_host_byte_limit_requires_contiguous_bytes_for_every_line_range(self):
+        self.task["outputs"]=["out"]
+        (self.root/"out").write_text("a"*48000 + "\n"+"b"*400+"\nlast\n", encoding="utf-8")
+        def read(offset=0):
+            return self.plan(dict(name="read_file",args=dict(Path="out", StartLine=1, EndLine=2, ByteOffset=offset)))
+        def chunk(start,end,limit=48402):
+            suffix=", truncated at the 46080-byte limit. To read the rest, retry." if end<limit else "."
+            return self.result(f"Partial read (lines 1-2 of 3). Showing bytes {start}-{end} of {limit} in this line range"+suffix+"\ntext")
+        whole=self.plan(dict(name="read_file",args=dict(Path="out")))
+        last=self.result("Showing lines 3-3 of 3\n3: last")
+        self.assertFalse(self.inspect(whole,chunk(0,46080))["reads"])
+        self.assertFalse(self.inspect(whole,self.result("Partial read ... truncated at the 46080-byte limit"))["reads"])
+        self.assertFalse(self.inspect(whole,chunk(0,46080),read(46081),chunk(46081,48402),whole,last)["reads"])
+        self.assertFalse(self.inspect(whole,chunk(0,46080),read(46080),chunk(46080,48400,48400),whole,last)["reads"])
+        self.assertFalse(self.inspect(whole,chunk(0,46080),read(46080),chunk(46080,48402))["reads"])
+        self.assertEqual(self.inspect(whole,chunk(0,46080),read(46080),chunk(46080,48402),
+                                      whole,last)["reads"],{"out":5})

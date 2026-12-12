@@ -48,6 +48,15 @@ export type PauseKind = "privacy" | "limit" | "interrupted" | "manual";
 export type TeamStage = "start" | "agree" | "work" | "verify" | "audit" | "finish" | "complete" | "paused" | "direct";
 
 export interface WorkflowSummary {
+  assessments?: number;
+  budget_version?: number;
+  repairs?: number;
+  repair_limit?: number;
+  repair_pending?: boolean;
+  blockers?: string[];
+  fix_hints?: string[];
+  archived?: boolean;
+  assessed?: boolean;
   task_id: string;
   workdir_name: string;
   route: Route;
@@ -62,6 +71,7 @@ export interface WorkflowSummary {
   check_step?: number | null;
   reads_count?: number;
   goal: string;
+  goal_detail?: string;
   discussions: number;
   discussion_limit: number;
   audits: number;
@@ -91,6 +101,9 @@ export interface CallRecord {
     id?: string;
     stage: "consult" | "plan" | "work" | "audit";
     round: number;
+    budget_version?: number;
+    repair_round?: number;
+    repair_limit?: number;
     limit: number;
     goal: string;
     selection_reason: string;
@@ -126,6 +139,8 @@ export interface CallRecord {
   finished_at?: string;
   elapsed_sec?: number;
   duration_sec?: number;
+  total_sec?: number;
+  snapshot_sec?: number;
   current_step?: string;
   prompt_summary?: string;
   prompt_preview?: string;
@@ -170,7 +185,9 @@ export interface Snapshot {
     review_model?: string;
     review_effort?: string;
     max_review_rounds?: number;
+    budget_version?: number;
     discussion_limit?: number;
+    repair_limit?: number;
     audit_limit?: number;
     min_work_effort?: string;
     idle_timeout?: number;
@@ -226,6 +243,8 @@ export function paint(root: HTMLElement, html: string): boolean {
 }
 
 export interface QuotaPayload {
+  reason_code?: string;
+  stale?: boolean;
   ok: boolean;
   available: boolean;
   mode: string;
@@ -261,7 +280,8 @@ export function fmtTokens(n: number | undefined): string {
 }
 
 export function fmtDuration(sec: number | undefined): string {
-  const s = Math.max(0, Number(sec || 0));
+  const raw = Math.max(0, Number(sec || 0));
+  const s = raw >= 10 ? Math.round(raw) : raw;
   if (s >= 3600) {
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
