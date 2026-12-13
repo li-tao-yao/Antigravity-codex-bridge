@@ -1,6 +1,7 @@
+import { bindStudio } from "./studio";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { renderTaskSwitcher, topbar, emptyBanner, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderQuotaRibbon, renderRunCard,
-  renderRunDetailBody, renderStatusBadge, renderWorkflowOverview } from "./components";
+  renderRunDetailBody, renderStatusBadge, projectOverview } from "./components";
 import {
   Lang,
   QuotaPayload,
@@ -13,9 +14,10 @@ import {
   paint,
   esc,
   fmtDateTime,
+  fmtDuration,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "4.3.0" }, {});
+const app = new App({ name: "Codex Status", version: "5.0.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let picked = "";
@@ -67,7 +69,7 @@ function render(): void {
       ${topbar(lang,false,loading)}
       ${renderTaskSwitcher(choices, picked, lang)}
       ${stale && snapshot ? `<div class="connection">${lang==="zh"?"连接中断，显示上次数据":"Offline · Last known data"}</div>` : ""}
-      ${renderWorkflowOverview(task,lang,!!picked) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
+      ${projectOverview(task,lang,!!picked,snapshot?.config?.workflow_version,snapshot?.preflight) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
       ${
         active.length > 0
           ? active
@@ -125,6 +127,15 @@ function render(): void {
     </div>
   `)) return;
 
+  bindStudio(root,lang,async task_id=>{
+    const result = await app.callServerTool({name:"codex_bridge_app_end_iterations",arguments:{task_id}});
+    if (result.isError || !result.structuredContent?.ok) throw Error("Could not end iterations");
+    await refreshSnapshot();
+  }, async task_id=>{
+    const response = await app.callServerTool({name:"codex_bridge_app_preview",arguments:{task_id}});
+    if (response.isError || !response.structuredContent) throw Error("No preview");
+    return response.structuredContent;
+  });
   document.getElementById("task-picker")?.addEventListener("change", (event) => {
     picked = (event.target as HTMLSelectElement).value;
     render();
@@ -144,6 +155,11 @@ function render(): void {
       if (!id) return;
       if (openTraces.has(id)) openTraces.delete(id);
       else openTraces.add(id);
+      // The latest result can move to a collapsed row on the next poll.
+      if (latest?.call_id === id || active.some(call => call.call_id === id)) {
+        if (openTraces.has(id)) expandedRecent.add(id);
+        else expandedRecent.delete(id);
+      }
       render();
     });
   });
@@ -206,17 +222,23 @@ function schedulePoll(): void {
   if (pollTimer !== null) window.clearTimeout(pollTimer);
   const hasActive = (snapshot?.active_calls?.length || 0) > 0 || displayedWorkflow(snapshot)?.running;
   const delay = hasActive ? 1800 : 5000;
+  if (document.hidden) return;
   pollTimer = window.setTimeout(() => {
-    void refreshSnapshot();
+    if (!document.hidden) void refreshSnapshot();
   }, delay);
 }
 
 function startElapsedTicker(): void {
   if (tickTimer !== null) window.clearInterval(tickTimer);
   tickTimer = window.setInterval(() => {
-    if ((snapshot?.active_calls?.length || 0) > 0) {
-      render();
-    }
+    if (document.hidden || !snapshot?.active_calls?.length) return;
+    const active = new Map(snapshot.active_calls.map(c => [c.call_id, c.elapsed_sec]));
+    document.getElementById("root")?.querySelectorAll<HTMLElement>("[data-live-elapsed]").forEach(node => {
+      const id = node.dataset.liveElapsed!;
+      if (!active.has(id)) return;
+      const time = fmtDuration(liveElapsed(active.get(id)));
+      if (time !== node.textContent) node.textContent = time;
+    });
   }, 1000);
 }
 
@@ -245,6 +267,9 @@ async function boot(): Promise<void> {
   lang = detectInitialLang(app);
   render();
   startElapsedTicker();
+  document.addEventListener?.("visibilitychange", () => {
+    if (!document.hidden) void refreshSnapshot();
+  });
   window.setInterval(() => { if (!document.hidden && (!quota?.available || quota.stale)) void refreshQuota(false); }, 15000);
   window.setInterval(() => { if (!document.hidden && quota?.available && !quota.stale) void refreshQuota(false); }, 60000);
   await refreshAll(false);

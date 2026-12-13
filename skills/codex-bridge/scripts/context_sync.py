@@ -7,10 +7,13 @@ Zero third-party dependencies; cross-platform (Windows / macOS / Linux).
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
 import re
+import zlib
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,164 @@ MAX_RULES_CHARS = 1000
 MAX_EXTRA_CONTEXT_CHARS = 2400
 MAX_TOTAL_CONTEXT_CHARS = 11200
 
+
+def _setting(key: str, value: str, operator: str = "[:=：]") -> str:
+    """Bound the entire field and value, including JSON/YAML scalar quotes."""
+    def scalar(pattern: str) -> str:
+        return rf"""(?:{pattern}|"{pattern}"|'{pattern}')"""
+    return rf"{scalar(key)}[ \t]*{operator}[ \t]*{scalar(value)}"
+
+
+# These are complete, non-secret examples, never a blanket exemption for a
+# field name. Use the very same pattern for context redaction and both senders.
+_PUBLIC_TERM = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:" + "|".join((
+        _setting("max_tokens?", r"[1-9][0-9]{0,7}"),
+        _setting("secret_scan", "(?:enabled|disabled)"),
+        _setting("cookie_policy", "strict"),
+        _setting("cookie", "SameSite=(?:Lax|Strict|None)", "[:：]"),
+        _setting("密码", "无", "[:：]"),
+    )) + r")", re.I)
+_TERM_END = re.compile(r"[ \t]*(?:$|[\r\n，。！？、)）}\]（(|]|[.](?:\s|$)|(?<=\s)#(?=\s|$))")
+_NEXT_JSON_FIELD = re.compile(r"""\s*,\s*["'][^"'\r\n]+["'][ \t]*:""")
+QUOTE_PAIRS = {'"': '"', "'": "'", "\x60": "\x60", "“": "”", "‘": "’", "「": "」", "『": "』"}
+_OPENERS = "".join(QUOTE_PAIRS)
+_CLOSERS = "".join(QUOTE_PAIRS.values())
+_SESSION_NAME = r"(?:sid|session(?:[_-]?id)?|jsessionid|phpsessid|account)"
+_ASSIGNMENT = rf"[{_CLOSERS}*_]*\s*[:=：]\s*"
+_SESSION_FIELD = re.compile(rf"(?<![A-Za-z0-9_.-]){_SESSION_NAME}{_ASSIGNMENT}", re.I)
+_SESSION_SUFFIX = re.compile(
+    rf"\s*(?:[,，、。；;#|]\s*)?[{_OPENERS}*]*{_SESSION_NAME}{_ASSIGNMENT}", re.I)
+_SETTING_SEPARATOR = re.compile(r"[ \t]*,[ \t]*")
+
+
+_PROSE = re.compile(r"[ \t]+(?=[^\W_])(?![\w.-]+[ \t]*[:=：])")
+_CONTAINERS = {"{": "}", "[": "]", "(": ")"}
+
+
+def _public_end(text, match):
+    end = match.end()
+    before = text[match.start() - 1] if match.start() else ""
+    wrapped = before in QUOTE_PAIRS
+    if wrapped:
+        close = QUOTE_PAIRS[before]
+        if not text.startswith(close, end):
+            # The quote may enclose explanatory prose as well as the setting.
+            if not _PROSE.match(text, end) or _SESSION_SUFFIX.match(text, end):
+                return False
+            end = _quoted_end(text, match.start() - 1)
+            if end == len(text) or "\n" in text[match.end():end]:
+                return False
+        end += 1
+    if _SESSION_SUFFIX.match(text, end):
+        return False
+    if _TERM_END.match(text, end):
+        return True
+    if (match[0][0] in "\"'" or wrapped) and _NEXT_JSON_FIELD.match(text, end):
+        return True
+    if end < len(text) and "\u3400" <= text[end] <= "\u9fff":
+        return wrapped or "密码" not in match[0]
+    return bool(_PROSE.match(text, end))
+
+
+def _boundaries(text: str, start: int = 0):
+    """Yield structural delimiters only. Quotes in a header end at its newline."""
+    quote = None
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch in "\r\n":
+            quote, escaped = None, False
+            yield i, ch
+        elif escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in QUOTE_PAIRS:
+            if ch != "'" or i == 0 or not text[i - 1].isalnum():
+                quote = QUOTE_PAIRS[ch]
+        elif ch in "{}[]()":
+            yield i, ch
+
+
+def _structured_end(text: str, start: int) -> int:
+    """Consume one complete composite value. Fail closed for broken nesting."""
+    stack = []
+    for i, ch in _boundaries(text, start):
+        if ch in _CONTAINERS:
+            stack.append(_CONTAINERS[ch])
+        elif ch in "}])":
+            if not stack or stack.pop() != ch:
+                return len(text)
+            if not stack:
+                return i + 1
+    return len(text)
+
+
+def _linked_fields(text: str, settings: list[re.Match[str]]) -> set[int]:
+    """Use the same quote-aware scanner for headers and nested JSON objects."""
+    if not settings:
+        return set()
+    sessions = {m.start() for m in _SESSION_FIELD.finditer(text)}
+    if not sessions:
+        return set()
+    scopes = [0]
+    fields = {}
+    tokens = _boundaries(text)
+    token = next(tokens, None)
+    for pos in sorted(sessions | {m.start() for m in settings}):
+        while token and token[0] < pos:
+            index, ch = token
+            if ch == "{":
+                scopes.append(index + 1)
+            elif ch == "}" and len(scopes) > 1:
+                scopes.pop()
+            elif ch in "\r\n" and len(scopes) == 1:
+                scopes[0] = index + 1
+            token = next(tokens, None)
+        fields.setdefault(scopes[-1], set()).add(pos)
+    return {pos for group in fields.values() if group & sessions and group - sessions for pos in group}
+
+
+def setting_view(text: str) -> tuple[str, set[int]]:
+    """Return the public view and positions that require joint masking."""
+    settings = list(_PUBLIC_TERM.finditer(text))
+    linked = _linked_fields(text, settings)
+    spans = []
+    next_start = None
+    for match in reversed(settings):
+        if match.start() in linked:
+            continue
+        separator = _SETTING_SEPARATOR.match(text, match.end())
+        if _public_end(text, match) or (separator and separator.end() == next_start):
+            next_start = match.start()
+            spans.append(match.span())
+    if not spans:
+        return text, linked
+    view = list(text)
+    for start, end in spans:
+        view[start:end] = re.sub(r"\w", "~", text[start:end])
+    return "".join(view), linked
+
+
+def public_setting_view(text: str) -> str:
+    return setting_view(text)[0]
+
+
+def closed_example(text: str, end: int) -> bool:
+    """Only prose or a real delimiter may follow a closed sensitive example."""
+    if end == len(text):
+        return True
+    if _SESSION_SUFFIX.match(text, end):
+        return False
+    if text[end].isspace():
+        return not re.match(rf"[ \t]*(?:[+@#$%]|[{_OPENERS}])", text[end:])
+    return bool(re.match(r"""(?:[\u3400-\u9fff]|[.,:!?，。！？;；](?=\s|$)|[}\])）])""", text[end:]))
+
+
 _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
@@ -38,21 +199,197 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"\b(AIza[0-9A-Za-z_-]{25,})\b"), "[REDACTED_GOOGLE_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}"), r"\1[REDACTED_TOKEN]"),
-    # JSON / YAML quoted secret keys e.g. "password": "secret123", "api_key": "..."
-    (
-        re.compile(
-            r'(?i)(["\'][A-Za-z0-9_.-]*(?:api_?key|secret|token|password|passwd|cookie|private_?key)[A-Za-z0-9_.-]*["\']\s*:\s*["\'])([^"\']{4,})(["\'])'
-        ),
-        r"\1[REDACTED]\3",
-    ),
-    # Unquoted KEY=VALUE / KEY: VALUE lines (including Markdown bullets & backticks)
-    (
-        re.compile(
-            r"(?im)((?:^|[ \t\-*+`])(?:export\s+)?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|COOKIE|PRIVATE_KEY)[A-Z0-9_]*`?[ \t]*[:=][ \t]*)([^\s#\"'`]{6,}|\"[^\"]{4,}\"|'[^']{4,}')"
-        ),
-        r"\1[REDACTED]",
-    ),
 ]
+
+# The outer quote may enclose an assignment, its key or its value. For
+# a quoted value consume escaped delimiters, or hide through EOF if unclosed.
+_CREDENTIAL_NAME = (r"(?:(?:api|private)[_ -]?key|secret(?:_scan)?|token|password|passwd|"
+                    r"cookie(?:_policy)?|max_tokens?|jsessionid|phpsessid|session[_-]id)")
+_LOCAL_NAME = r"(?:密钥|密码|口令|私钥|令牌)"
+CREDENTIAL_ASSIGNMENT = rf"(?:(?<![A-Za-z0-9_])[A-Za-z0-9_]{{0,64}}{_CREDENTIAL_NAME}|{_LOCAL_NAME}){_ASSIGNMENT}"
+_FIELD = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?P<name>[A-Za-z0-9_.-]*{_CREDENTIAL_NAME}[A-Za-z0-9_.-]*"
+    rf"|_*{_LOCAL_NAME}|(?P<session>{_SESSION_NAME})){_ASSIGNMENT}", re.I)
+_EXACT_FIELD = re.compile(rf"(?:{_CREDENTIAL_NAME}|{_LOCAL_NAME})\Z", re.I)
+_BARE_VALUE = re.compile(rf"[^\s{_OPENERS}{_CLOSERS}]+")
+_HEADER_STEP = re.compile(rf"[\r\n]|(?:{_SESSION_NAME}|{_CREDENTIAL_NAME}|{_LOCAL_NAME}){_ASSIGNMENT}", re.I)
+
+
+def _quoted_end(text: str, start: int) -> int:
+    """Index of the matching delimiter, or EOF for an unclosed value."""
+    closing = QUOTE_PAIRS[text[start]]
+    cursor = start + 1
+    while cursor < len(text) and text[cursor] != closing:
+        cursor += 2 if text[cursor] == "\\" else 1
+    return min(cursor, len(text))
+
+
+def _header_end(text: str, cursor: int) -> int:
+    """Follow assignments and quoted values across breaks, stopping before unrelated lines."""
+    while cursor < len(text):
+        if text[cursor] in _CONTAINERS:
+            cursor = _structured_end(text, cursor)
+        elif text[cursor] in QUOTE_PAIRS:
+            cursor = _quoted_end(text, cursor) + 1
+        step = _HEADER_STEP.search(text, cursor)
+        if not step:
+            break
+        if step[0] in "\r\n":
+            suffix = _SESSION_SUFFIX.match(text, step.start())
+            if not suffix:
+                return step.start()
+            step = suffix
+        cursor = step.end()
+    return len(text)
+
+
+def _assigned_values(text: str):
+    view, linked = setting_view(text)
+    cursor = 0
+    while match := _FIELD.search(view, cursor):
+        cursor = match.end()
+        if match["session"] and match.start() not in linked:
+            continue
+        if cursor == len(view):
+            break
+        field = match["name"].strip("_").lower()
+        before = view[match.start() - 1] if match.start() else ""
+        outer = QUOTE_PAIRS.get(before)
+        quoted_key = outer and outer in match[0]
+        # Once a policy example fails validation, protect all following
+        # fields on its line. Include decorated and multi-attribute headers.
+        if (field in {"cookie", "set-cookie", "cookie_policy", "secret_scan", "max_token", "max_tokens", "密码"}
+                or view[cursor] == "\\" or (outer and not quoted_key)
+                or (view[cursor] in _CLOSERS and view[cursor] not in QUOTE_PAIRS)):
+            end = _header_end(view, cursor)
+            if end > cursor:
+                yield cursor, end
+                cursor = end
+            continue
+        if view[cursor] in _CONTAINERS:
+            end = _structured_end(view, cursor)
+            yield cursor, end
+            cursor = end
+        elif view[cursor] in QUOTE_PAIRS:
+            start = cursor + 1
+            cursor = _quoted_end(view, cursor)
+            if cursor < len(view) and not closed_example(view, cursor + 1):
+                cursor = _header_end(view, cursor + 1)
+                yield start, cursor
+            else:
+                if cursor > start:
+                    yield start, cursor
+                cursor += 1
+        elif value := _BARE_VALUE.match(view, cursor):
+            cursor = value.end()
+            if cursor < len(view) and view[cursor] in _OPENERS + _CLOSERS:
+                cursor = _header_end(view, cursor)
+                yield value.start(), cursor
+            elif match["session"] or len(value[0]) >= 6 or _EXACT_FIELD.search(field):
+                yield value.span()
+
+
+_JSON_CONTROLS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+_JSON_ESCAPE = re.compile(r"""\\(?:u([0-9A-Fa-f]{4})|(["'/\\nrtbf]))""")
+
+
+def _decode_escape(match: re.Match[str]) -> str:
+    if match[1]:
+        return chr(int(match[1], 16))
+    return _JSON_CONTROLS.get(match[2], match[2])
+
+
+_JSON_DECODER = json.JSONDecoder()
+_JSON_START = re.compile(r'["{\[]')
+_SAFE_UNICODE = re.compile(r"\\u(?!0022|005c|000a|000d)([0-9a-f]{4})", re.I)
+_MAX_LAYERS = 6
+
+
+def _escaped_private(text: str, *, recheck_masked: bool = False) -> bool:
+    """Inspect JSON values in their original scopes. Never expose decoded text."""
+    if "\\" not in text:
+        return False
+
+    def unsafe(value):
+        return (any(pattern.search(value) for pattern, _ in _SECRET_PATTERNS)
+                or any(not recheck_masked or value[a:b] != "[REDACTED]"
+                       for a, b in _assigned_values(value)))
+
+    def inspect(value, depth):
+        if isinstance(value, str):
+            return unsafe(value) or ("\\" in value and scan(value, depth))
+        if not isinstance(value, (dict, list)):
+            return False
+        # Render the complete object before checking the individual leaves.
+        # Quotes and braces inside a string retain their JSON semantics.
+        if unsafe(json.dumps(value, ensure_ascii=False)):
+            return True
+        children = value.values() if isinstance(value, dict) else value
+        return any(inspect(child, depth) for child in children)
+
+    def scan(value, depth):
+        if depth >= _MAX_LAYERS:
+            return bool(_JSON_ESCAPE.search(value))
+        value = value.strip()
+        cursor = 0
+        remainder = []
+        while start := _JSON_START.search(value, cursor):
+            try:
+                obj, end = _JSON_DECODER.raw_decode(value, start.start())
+            except ValueError:
+                remainder.append(value[cursor:start.end()])
+                cursor = start.end()
+                continue
+            if inspect(obj, depth + 1):
+                return True
+            if start.start() == 0 and end == len(value):
+                return False
+            remainder.append(value[cursor:start.start()])
+            # Protect complete embedded objects from the fallback for
+            # incomplete log fragments. Preserve quoted keys and values.
+            remainder.append(value[start.start():end] if isinstance(obj, str) else " ")
+            cursor = end
+        remainder.append(value[cursor:])
+        fragment = "".join(remainder)
+        if "\\" not in fragment:
+            return False
+        safe = _SAFE_UNICODE.sub(_decode_escape, fragment)
+        if safe != fragment and unsafe(safe):
+            return True
+        decoded = _JSON_ESCAPE.sub(_decode_escape, fragment)
+        return decoded != fragment and (unsafe(decoded) or scan(decoded, depth + 1))
+
+    try:
+        return scan(text, 0)
+    except RecursionError:
+        return True
+
+
+def _redaction_blocks(text: str):
+    """Keep multiline objects intact, including continued session headers."""
+    start = 0
+    stack = []
+    for i, ch in _boundaries(text):
+        if ch in "{[":
+            if not stack and start < i:
+                yield text[start:i]
+                start = i
+            stack.append(_CONTAINERS[ch])
+        elif ch in "}]" and stack:
+            if stack[-1] != ch:
+                break
+            stack.pop()
+            if not stack and not _SESSION_SUFFIX.match(text, i + 1):
+                yield text[start:i + 1]
+                start = i + 1
+        elif ch in "\r\n" and not stack:
+            if ch == "\r" and text[i + 1:i + 2] == "\n":
+                continue
+            if not _SESSION_SUFFIX.match(text, i):
+                yield text[start:i + 1]
+                start = i + 1
+    if start < len(text):
+        yield text[start:]
 
 
 def normalize_workdir_key(workdir: Path | str) -> str:
@@ -309,9 +646,41 @@ def redact_secrets(text: str) -> tuple[str, int]:
         return "", 0
     out = text
     total = 0
+    # Inspect escaped JSON before replacing fields. Removing even one field
+    # first could disconnect its session value from the policy on a later line.
+    if "\\" in text and ("{" in text or "[" in text):
+        blocks = []
+        for block in _redaction_blocks(text):
+            if _escaped_private(block):
+                blocks.append("[REDACTED]" + block[len(block.rstrip("\r\n")):])
+                total += 1
+            else:
+                blocks.append(block)
+        out = "".join(blocks)
     for pattern, repl in _SECRET_PATTERNS:
         out, n = pattern.subn(repl, out)
         total += n
+    parts = []
+    start = 0
+    for left, right in _assigned_values(out):
+        parts.extend((out[start:left], "[REDACTED]"))
+        start = right
+        total += 1
+    if parts:
+        out = "".join(parts) + out[start:]
+    # Check the remaining log envelope even when a plain assignment was
+    # already masked on the same line. Decoded offsets are not source offsets.
+    if _escaped_private(out):
+        safe = []
+        for line in _redaction_blocks(out):
+            if _escaped_private(line):
+                safe.append("[REDACTED]" + line[len(line.rstrip("\r\n")):])
+                total += 1
+            else:
+                safe.append(line)
+        out = "".join(safe)
+        if _escaped_private(out, recheck_masked=bool(parts)):
+            return "[REDACTED]", total + 1
     return out, total
 
 
@@ -668,38 +1037,55 @@ def build_context_pack(
 # Per-Run Executive Handoff Brief & Persistent Workspace Orchestration Board
 # ---------------------------------------------------------------------------
 
+def write_event_log(path: Path, events: str) -> Path:
+    """Store a complete UTF-8 log. Small logs stay directly readable."""
+    raw = events.encode("utf-8")
+    if len(raw) >= 8192:
+        compressed = gzip.compress(raw, compresslevel=1, mtime=0)
+        if len(compressed) <= len(raw) * 0.9:
+            path = path.with_suffix(path.suffix + ".gz")
+            raw = compressed
+    path.write_bytes(raw)
+    return path
+
+
+def event_milestone(event: dict) -> str | None:
+    """Use the same recovery checkpoints for live parsing and archived logs."""
+    if event.get("type") != "item.completed" or not isinstance(event.get("item"), dict):
+        return None
+    item = event["item"]
+    kind = item.get("type")
+    if kind == "command_execution":
+        cmd = str(item.get("command") or "").strip().replace("\n", " ")[:110]
+        return f"cmd(exit={item.get('exit_code')}): {cmd}"
+    if kind == "file_change" and isinstance(item.get("changes"), list):
+        paths = [str(c["path"]) for c in item["changes"] if isinstance(c, dict) and c.get("path")]
+        if paths:
+            return f"file_change: {', '.join(paths[:4])}"
+    if kind == "reasoning":
+        txt = str(item.get("text") or "").strip().replace("\n", " ")[:110]
+        if txt:
+            return f"thought: {txt}"
+    return None
+
+
 def _extract_tail_milestones_from_events(events_log: Path, limit: int = 8) -> list[str]:
-    if not events_log.is_file():
-        return []
-    milestones: list[str] = []
+    if events_log.suffix != ".gz" and not events_log.is_file():
+        events_log = events_log.with_suffix(events_log.suffix + ".gz")
+    opener = gzip.open if events_log.suffix == ".gz" else open
+    milestones = deque(maxlen=limit)
     try:
-        for line in events_log.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if not s or not s.startswith("{"):
-                continue
-            try:
-                evt = json.loads(s)
-            except ValueError:
-                continue
-            etype = str(evt.get("type") or "")
-            item = evt.get("item") if isinstance(evt.get("item"), dict) else {}
-            itype = str(item.get("type") or "")
-            if etype == "item.completed" and itype == "command_execution":
-                cmd = str(item.get("command") or "").strip().replace("\n", " ")[:110]
-                ec = item.get("exit_code")
-                milestones.append(f"cmd(exit={ec}): {cmd}")
-            elif etype == "item.completed" and itype == "file_change":
-                changes = item.get("changes") or []
-                paths = [str(c.get("path") or "") for c in changes if isinstance(c, dict) and c.get("path")]
-                if paths:
-                    milestones.append(f"file_change: {', '.join(paths[:4])}")
-            elif etype == "item.completed" and itype == "reasoning":
-                txt = str(item.get("text") or "").strip().replace("\n", " ")[:110]
-                if txt:
-                    milestones.append(f"thought: {txt}")
-    except OSError:
+        with opener(events_log, "rt", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and (step := event_milestone(event)):
+                    milestones.append(step)
+    except (OSError, EOFError, zlib.error):
         return []
-    return milestones[-limit:]
+    return list(milestones)
 
 
 def build_recommended_next_command(
@@ -770,6 +1156,7 @@ def write_handoff_and_update_board(
     envelope: dict[str, Any],
     sessions_store: dict[str, Any],
     context_sync_meta: dict[str, Any],
+    event_tail: list[str] | None = None,
 ) -> tuple[Path, Path]:
     """Write `<run_dir>/handoff.md` and update `<ws_state_dir>/bridge_board.md` + `board.json`."""
     resolved = workdir.expanduser().resolve()
@@ -797,7 +1184,7 @@ def write_handoff_and_update_board(
     key_metrics = list(report.get("key_metrics") or []) if phase != "review" else []
     verification = report.get("verification") if isinstance(report.get("verification"), dict) else None
     conclusion = str((report.get("summary") or report.get("proposal") or "") if phase == "review"
-                     else (report.get("core_conclusion") or envelope.get("raw_last_message") or "")).strip()
+                     else (report.get("summary") or report.get("core_conclusion") or envelope.get("raw_last_message") or "")).strip()
 
     next_action, next_cmd = build_recommended_next_command(
         workdir=resolved,
@@ -846,7 +1233,7 @@ def write_handoff_and_update_board(
             if isinstance(item, dict):
                 p = str(item.get("path") or "")
                 st = str(item.get("status") or "modified")
-                tag = " **[HUMAN-FACING -> GEMINI STAGE 5 REQUIRED]**" if p in hf_set else ""
+                tag = " **[HUMAN-FACING -> GEMINI STAGE 5 REQUIRED]**" if p in hf_set and workflow.get("budget_version") != 5 else ""
                 md_lines.append(f"- `{st}` `{p}`{tag}")
         if ws_audit.get("diff_stat"):
             md_lines.extend(["", "```text", str(ws_audit["diff_stat"])[:1500], "```"])
@@ -889,7 +1276,7 @@ def write_handoff_and_update_board(
         md_lines.extend(["## Error / Timeout Detail", "```text", str(envelope["error"])[:1200], "```", ""])
 
     if timed_out or not ok:
-        tails = _extract_tail_milestones_from_events(run_dir / "events.jsonl", limit=8)
+        tails = event_tail or _extract_tail_milestones_from_events(run_dir / "events.jsonl")
         if tails:
             md_lines.append("## Partial Recovery Checkpoints (Last Live Steps)")
             for t in tails:
@@ -945,7 +1332,9 @@ def write_handoff_and_update_board(
         ]
         other_blockers = [b for b in board.get("open_blocking_issues", [])
                           if isinstance(b, dict) and b.get("alias") != alias]
-        if workflow.get("stage") == "consult" and ok:
+        if workflow.get("budget_version") == 5:
+            board["open_blocking_issues"] = other_blockers
+        elif workflow.get("stage") == "consult" and ok:
             pending.append({"alias": alias, "kind": "discussion", "summary": "Gemini must reconcile the independent proposal.",
                             "handoff": str(handoff_path), "updated_at": envelope.get("timestamp")})
         elif phase == "review":
@@ -1161,6 +1550,9 @@ def acknowledge_board_actions(
             except (OSError, ValueError):
                 return {"ok": False, "cleared": 0, "board_exists": True}
             before = list(board.get("pending_actions") or [])
+            if not clear_all and not any(isinstance(p, dict) and p.get("alias") == alias
+                                         for p in before + list(board.get("open_blocking_issues") or [])):
+                return {"ok": True, "cleared": 0, "remaining": len(before)}
             if clear_all:
                 after = []
                 board["open_blocking_issues"] = []

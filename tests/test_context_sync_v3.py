@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
 import sys
-import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tests"))
+from temp_workspace import RetryingTemporaryDirectory  # noqa: E402
 SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
 HOOKS_DIR = REPO_ROOT / "hooks"
 MCP_DIR = REPO_ROOT / "mcp_server"
@@ -26,9 +28,105 @@ import server as mcp_server  # noqa: E402
 
 
 class CodexBridgeV3Tests(unittest.TestCase):
+    def test_event_archives_roundtrip_and_recover_the_same_failure_steps(self):
+        with RetryingTemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "events.jsonl"
+            raw = "".join(json.dumps({"type": "item.completed", "item": {
+                "type": "command_execution", "command": f"检查中文 {i}", "exit_code": i % 2,
+                "aggregated_output": "example " * 200}}, ensure_ascii=False) + "\n" for i in range(40))
+            raw += 'not-json\nnull\n[]\n'
+            path.write_bytes(raw.encode("utf8"))
+            expected = cs._extract_tail_milestones_from_events(path)
+            self.assertEqual(len(expected), 8)
+            self.assertEqual(cb.parse_jsonl_events(raw)["event_tail"], expected)
+            self.assertIn("中文 32", expected[0])
+            self.assertIn("中文 39", expected[-1])
+            folder = root / "new"
+            folder.mkdir()
+            target = folder / path.name
+            saved = cs.write_event_log(target, raw)
+            self.assertEqual(saved.name, "events.jsonl.gz")
+            self.assertFalse(target.exists())
+            self.assertLess(saved.stat().st_size, path.stat().st_size)
+            self.assertEqual(gzip.decompress(saved.read_bytes()), raw.encode("utf8"))
+            self.assertEqual(cs._extract_tail_milestones_from_events(target), expected)
+            self.assertEqual(cs._extract_tail_milestones_from_events(saved, 2), expected[-2:])
+            saved.write_bytes(saved.read_bytes()[:-4])
+            self.assertEqual(cs._extract_tail_milestones_from_events(target), [])
+
+    def test_unicode_jsonl_content_survives_all_archive_line_endings(self):
+        with RetryingTemporaryDirectory() as td:
+            path = Path(td) / "events.jsonl"
+            for separator in ("\u2028", "\u2029", "\u0085"):
+                text = "before" + separator + "after"
+                first = json.dumps({"type": "item.completed", "item": {
+                    "type": "reasoning", "text": text}, "padding": "x" * 9000}, ensure_ascii=False)
+                last = json.dumps({"type": "item.completed", "item": {
+                    "type": "file_change", "changes": [{"path": "result.py"}]}})
+                for eol in ("\n", "\r\n", "\r"):
+                    for mixed in (False, True):
+                        with self.subTest(separator=separator, eol=eol, mixed=mixed):
+                            raw = first + eol
+                            expected = ["thought: " + text]
+                            if mixed:
+                                raw += "not-json" + eol + last
+                                expected.append("file_change: result.py")
+                            saved = cs.write_event_log(path, raw)
+                            self.assertEqual(saved.suffix, ".gz")
+                            self.assertEqual(gzip.decompress(saved.read_bytes()), raw.encode("utf8"))
+                            self.assertEqual(cs._extract_tail_milestones_from_events(path), expected)
+                            parsed = cb.parse_jsonl_events(raw)
+                            self.assertEqual(parsed["event_count"], len(expected))
+                            self.assertEqual(parsed["event_tail"], expected)
+
+    def test_failure_and_timeout_handoffs_recover_empty_or_live_event_tails(self):
+        with RetryingTemporaryDirectory() as td:
+            root = Path(td)
+            run = root / "run"
+            run.mkdir()
+            texts = ["one\u2028two", "three\u2029four", "five\u0085six"]
+            raw = "".join(json.dumps({"type": "item.completed", "item": {
+                "type": "reasoning", "text": text}, "padding": "x" * 3000},
+                ensure_ascii=False) + eol for text, eol in zip(texts, ("\r\n", "\n", "\r")))
+            archive = cs.write_event_log(run / "events.jsonl", raw)
+            self.assertEqual(archive.suffix, ".gz")
+            expected = cs._extract_tail_milestones_from_events(archive)
+            self.assertEqual(expected, ["thought: " + text for text in texts])
+            live = cb.parse_jsonl_events(raw)["event_tail"]
+            for status, reason in (("failed", None), ("timed_out", "wall_clock"), ("completed", None)):
+                for kind, tail in (("empty", []), ("missing", None), ("live", live)):
+                    with self.subTest(status=status, tail=kind):
+                        envelope = {"ok": status == "completed", "timeout_reason": reason}
+                        with mock.patch.object(cs, "_extract_tail_milestones_from_events",
+                                               wraps=cs._extract_tail_milestones_from_events) as read:
+                            handoff, _ = cs.write_handoff_and_update_board(
+                                workdir=root, state_dir=str(root / "state"), run_dir=run,
+                                envelope=envelope, sessions_store={}, context_sync_meta={}, event_tail=tail)
+                        body = handoff.read_text("utf8")
+                        if status == "completed":
+                            read.assert_not_called()
+                            self.assertNotIn("Partial Recovery Checkpoints", body)
+                        else:
+                            if kind == "live":
+                                read.assert_not_called()
+                            else:
+                                read.assert_called_once_with(run / "events.jsonl")
+                            self.assertIn(f"**Status**: \x60{status}\x60", body)
+                            self.assertIn("## Partial Recovery Checkpoints (Last Live Steps)\n"
+                                          + "\n".join("- " + step for step in expected) + "\n\n", body)
+
+    def test_small_event_logs_stay_readable_and_uncompressed(self):
+        with RetryingTemporaryDirectory() as td:
+            path = Path(td) / "events.jsonl"
+            raw = '{"type": "item.completed", "item":{"type":"reasoning","text":"检查"}}\n'
+            self.assertEqual(cs.write_event_log(path, raw), path)
+            self.assertEqual(path.read_bytes(), raw.encode("utf8"))
+            self.assertEqual(cs._extract_tail_milestones_from_events(path), ["thought: 检查"])
+
     def test_chinese_workspace_deterministic_and_distinct_same_alias_sessions_preserved(self) -> None:
         """Regresses #1 (distinct session_ids sharing an alias) and deterministic Chinese dir."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "论文"
             ws.mkdir()
@@ -98,7 +196,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
 
     def test_file_lock_raises_on_timeout_and_migrate_respects_sessions_lock(self) -> None:
         """Regresses #2 & #5: lock never enters critical section when already held."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "locked-ws"
             ws.mkdir()
@@ -120,7 +218,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
 
     def test_secret_redaction_pkcs8_json_and_no_auto_context_isolation(self) -> None:
         """Regresses #6 (PKCS#8 + JSON password redaction) and #7 (--no-auto-context isolation)."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "proj"
             ws.mkdir()
@@ -171,7 +269,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
 
     def test_delta_skip_ignores_volatile_board_timestamps_and_recent_runs(self) -> None:
         """Regresses #8: consecutive resumes delta-skip even when board updated_at/recent_runs rotate."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "delta-ws"
             ws.mkdir()
@@ -209,7 +307,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
 
     def test_preinvocation_dedup_on_rephrased_input_and_cp936_emoji_safety(self) -> None:
         """Regresses #9 (identical text dedup across user rephrasing) & #10 (CP936 emoji encoding)."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "项目🚀"
             ws.mkdir()
@@ -271,7 +369,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
         self.assertEqual(r_print, {"decision": "allow"})
 
         # #3: Explicit --state-dir with spaces and quotes registers active ledger in THAT custom state dir!
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "我的 工作区"
             ws.mkdir()
@@ -311,7 +409,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
         self.assertIn("REVIEW APPROVED", s_ok)
 
         # #11: acknowledge_board_actions(alias=None, clear_all=False) MUST NOT clear anything
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
             ws.mkdir()
             sd = Path(tmp) / "st"
@@ -334,7 +432,7 @@ class CodexBridgeV3Tests(unittest.TestCase):
 
     def test_verified_handoff_strict_matching_and_path_containment_and_launch_error_cleanup(self) -> None:
         """Regresses #13 (strict session/turn + latest ephemeral), #14 (arbitrary file read blocked), #15 (launch error cleanup)."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with RetryingTemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / "sec-ws"
             ws.mkdir()

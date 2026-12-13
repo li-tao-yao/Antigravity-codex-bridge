@@ -4,12 +4,13 @@ import io
 import json
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tests"))
+from temp_workspace import RetryingTemporaryDirectory  # noqa: E402
 SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
 SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_report.schema.json"
 REVIEW_SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_review.schema.json"
@@ -86,7 +87,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertEqual(bc.format_window_label(45), "45m window")
 
     def test_models_catalog_reads_cache_and_config(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             ch = Path(td)
             (ch / "config.toml").write_text('model = "gpt-6.2-astra"\nmodel_reasoning_effort = "xhigh"\n', encoding="utf-8")
             (ch / "models_cache.json").write_text(
@@ -119,7 +120,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(cat["models"][0]["supported_reasoning_levels"], ["low", "xhigh"])
 
     def test_filesystem_workspace_audit_detects_added_modified_deleted(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             wd = Path(td)
             (wd / "keep.txt").write_text("v1", encoding="utf-8")
             (wd / "remove.txt").write_text("bye", encoding="utf-8")
@@ -136,7 +137,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(by_path, {"keep.txt": "modified", "new_plot.png": "added", "remove.txt": "deleted"})
 
     def test_build_run_command_windows_and_posix_path_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             wd = Path(td)
             out_file = wd / "last.json"
 
@@ -209,7 +210,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertIn('model_reasoning_effort="persistent"', cmd_persistent)
 
     def test_build_resume_command_places_session_before_stdin_dash(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             wd = Path(td)
             out_file = wd / "last.json"
             cmd = cb.build_codex_command(
@@ -302,7 +303,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             "Fit decay curve and verify residuals.",
         )
 
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             wd = Path(td)
             state = wd / "state"
             store = bc.BridgeTelemetryStore(state)
@@ -361,7 +362,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(act["metrics"]["tool_calls"], 1)
 
     def test_idle_timeout_watchdog_triggers_on_stalled_process(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             wd = Path(td)
             code, _, _, reason = cb._run_codex_streaming(
                 [sys.executable, "-c", "import time; time.sleep(5)"],
@@ -375,7 +376,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(reason, "idle_stall")
 
     def test_review_subcommand_and_revision_loop_cap_guard(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             root = Path(td)
             wd = root / "workspace"
             state_dir = root / "state"
@@ -515,7 +516,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertEqual(parsed["event_count"], 3)
 
     def test_prune_generated_images_only_deletes_matching_session(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             fake_codex_home = Path(td)
             target_dir = fake_codex_home / "generated_images" / "sess-abc-123"
             other_dir = fake_codex_home / "generated_images" / "sess-other-999"
@@ -533,7 +534,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertEqual(bad, {"files": 0, "bytes": 0})
 
     def test_streaming_run_resume_ephemeral_telemetry_and_cleanup(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             root = Path(td)
             wd = root / "deliverables"
             state_dir = root / "bridge-state"
@@ -669,7 +670,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 self.assertFalse((fake_codex_home / "generated_images" / "sess-uuid-keep").exists())
 
     def test_orchestrator_gate_flags_human_facing_files_and_skips_review(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             wd = Path(td) / "paper_ws"
             wd.mkdir()
             state_dir = Path(td) / "state"
@@ -869,7 +870,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertFalse(res_code_ok["triggered"])
 
         # 7. Hook payload guards: continuationActive=True or fullyIdle=False ALWAYS return {}
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             tp = Path(td) / "transcript.jsonl"
             tp.write_text("\n".join(json.dumps(e) for e in _make_codex_turn([])), encoding="utf-8")
             self.assertEqual(
@@ -1053,7 +1054,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertFalse(qg.evaluate_transcript(entries_cli_rewrite, allow_telemetry_fallback=False)["triggered"])
 
         # 6. Truncated compact transcript resolves human_facing_files from sibling transcript_full.jsonl
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             logs_dir = Path(td)
             compact_tp = logs_dir / "transcript.jsonl"
             full_tp = logs_dir / "transcript_full.jsonl"
@@ -1162,7 +1163,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import install_global as ig  # noqa: E402
 
-        with tempfile.TemporaryDirectory() as td:
+        with RetryingTemporaryDirectory() as td:
             target = Path(td) / "codex-bridge"
             ig.install_plugin(target, force=True)
             self.assertTrue((target / "plugin.json").is_file())

@@ -161,6 +161,25 @@ class HostReceiptTests(unittest.TestCase):
                 tc.user_turns(self.binding)
             self.log.write_text("\n".join(rows), "utf8")
             self.assertEqual(tc.user_turns(self.binding), {0: "prior", 2: "new"})
+    def test_source_markers_require_actual_content_and_correct_position(self):
+        path = self.root/"out"
+        self.task["outputs"] = ["out"]
+        read = self.plan(dict(name="read_file", args=dict(Path="out")))
+        for text in ('short = entry(0, left + "\\n<truncated 128 bytes>\\n" + right)',
+                     'print("[output truncated]")', "<truncated 10 chars>"):
+            path.write_text("first\n"+text+"\nlast\n","utf8")
+            good = "Showing lines 1-3 of 3\n1: first\n2: " + text + "\n3: last"
+            self.assertEqual(self.inspect(read,self.result(good))["reads"],{"out":1})
+            for bad in (good + "\n[output truncated]",good.replace("2: ", "1: "),
+                        good.replace("2: ","2: extra"),good.replace("3: last","<truncated 4 bytes>"),
+                        good.replace("1-3 of 3","2-3 of 3"), good.replace("3: last","")):
+                self.assertFalse(self.inspect(read,self.result(bad))["reads"],bad)
+            head="Showing lines 1-2 of 3\n1: first\n2: "+text
+            tail="Showing lines 3-3 of 3\n3: last"
+            self.assertFalse(self.inspect(read,self.result(head))["reads"])
+            self.assertTrue(self.inspect(read,self.result(head),read,self.result(tail))["reads"])
+        self.assertFalse(self.inspect(read,self.result("Output <truncated 10 chars>"))["reads"])
+
     def test_partial_read_requires_all_ranges_and_no_truncation(self):
         (self.root/"out").write_text("one\ntwo\nthree\n","utf8")
         self.task["outputs"]=["out"]

@@ -24,7 +24,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -440,7 +442,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "4.3.0"},
+                        "clientInfo": {"name": "codex-bridge", "version": "5.0.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -746,6 +748,7 @@ class BridgeTelemetryStore:
         self.active_file = self.base_dir / "active_calls.json"
         self.history_file = self.base_dir / "telemetry.jsonl"
         self.lock_file = self.base_dir / "telemetry.lock"
+        self._history_cache: tuple[tuple, list, dict] | None = None
 
     def _read_active_unlocked(self) -> dict[str, Any]:
         if not self.active_file.is_file():
@@ -759,7 +762,7 @@ class BridgeTelemetryStore:
     def _write_active_unlocked(self, data: dict[str, Any]) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.active_file.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
         tmp.replace(self.active_file)
 
     def _prune_stale_active_unlocked(self, active: dict[str, Any], stale_sec: float = 3600.0) -> dict[str, Any]:
@@ -987,40 +990,14 @@ class BridgeTelemetryStore:
                 "run_dir": run_dir,
             }
             self.base_dir.mkdir(parents=True, exist_ok=True)
+            self._history_cache = None
             with self.history_file.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-    def read_snapshot(self, limit: int = 50, *, active_only: bool = False) -> dict[str, Any]:
-        # A status poll has already spent its wait budget. Do not queue behind
-        # a longer dashboard read or walk the full JSONL history to report one step.
-        with _file_lock(self.lock_file, timeout_sec=0.1 if active_only else 10.0):
-            active_map = self._prune_stale_active_unlocked(self._read_active_unlocked())
-            history: list[dict[str, Any]] = []
-            if not active_only and self.history_file.is_file():
-                try:
-                    for line in self.history_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                        s = line.strip()
-                        if not s:
-                            continue
-                        try:
-                            rec = json.loads(s)
-                            if isinstance(rec, dict):
-                                history.append(rec)
-                        except ValueError:
-                            continue
-                except OSError:
-                    pass
-
-        now = time.time()
-        active_list = []
-        for entry in sorted(active_map.values(), key=lambda x: float(x.get("started_at_ts") or 0), reverse=True):
-            item = dict(entry)
-            item["elapsed_sec"] = round(max(0.0, now - float(item.get("started_at_ts") or now)), 1)
-            active_list.append(item)
-
-        recent = list(reversed(history[-max(1, limit) :]))
-        total_calls = len(history)
-        succeeded = sum(1 for r in history if r.get("ok"))
+    @staticmethod
+    def _summarize(history, limit: int) -> tuple[list, dict]:
+        recent = deque(maxlen=limit)
+        total_calls = succeeded = 0
         total_input = 0
         total_cached = 0
         total_output = 0
@@ -1029,6 +1006,9 @@ class BridgeTelemetryStore:
         context_synced_calls = 0
         by_model: dict[str, int] = {}
         for r in history:
+            recent.appendleft(r)
+            total_calls += 1
+            succeeded += int(bool(r.get("ok")))
             m = str(r.get("model") or "unknown")
             by_model[m] = by_model.get(m, 0) + 1
             cs = r.get("context_sync")
@@ -1046,27 +1026,74 @@ class BridgeTelemetryStore:
             if isinstance(cf, list):
                 total_files_changed += len(cf)
 
+        return list(recent), {
+            "total_calls": total_calls,
+            "succeeded": succeeded,
+            "failed": total_calls - succeeded,
+            "total_input_tokens": total_input,
+            "total_cached_input_tokens": total_cached,
+            "total_output_tokens": total_output,
+            "total_commands": total_commands,
+            "total_files_changed": total_files_changed,
+            "context_synced_calls": context_synced_calls,
+            "by_model": by_model,
+        }
+
+    def _history_rows(self):
+        with self.history_file.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+
+    def _history_unlocked(self, limit: int) -> tuple[list, dict]:
+        # Keep a bounded tail plus all-time counters. Active state, privacy
+        # markers and review decisions must be checked on every request.
+        capacity = 50
+        try:
+            stat = self.history_file.stat()
+            key = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            cached = self._history_cache
+            if cached and cached[0] == key and limit <= capacity:
+                return deepcopy((cached[1][:limit], cached[2]))
+            rows, summary = self._summarize(self._history_rows(), max(capacity, limit))
+        except OSError:
+            self._history_cache = None
+            return self._summarize((), 1)
+        # annotate_calls mutates nested records. Never expose cached rows.
+        self._history_cache = (key, *deepcopy((rows[:capacity], summary)))
+        return rows[:limit], summary
+
+    def read_snapshot(self, limit: int = 50, *, active_only: bool = False) -> dict[str, Any]:
+        # A status poll has already spent its wait budget. Do not queue behind
+        # a longer dashboard read or walk the full JSONL history to report one step.
+        with _file_lock(self.lock_file, timeout_sec=0.1 if active_only else 10.0):
+            active_map = self._prune_stale_active_unlocked(self._read_active_unlocked())
+            if active_only:
+                recent, summary = self._summarize((), 1)
+            else:
+                recent, summary = self._history_unlocked(max(1, limit))
+
+        now = time.time()
+        active_list = []
+        for entry in sorted(active_map.values(), key=lambda x: float(x.get("started_at_ts") or 0), reverse=True):
+            item = dict(entry)
+            item["elapsed_sec"] = round(max(0.0, now - float(item.get("started_at_ts") or now)), 1)
+            active_list.append(item)
+
         return {
             "telemetry_dir": str(self.base_dir),
             "active_calls": active_list,
             "recent_calls": recent,
-            "summary": {
-                "total_calls": total_calls,
-                "succeeded": succeeded,
-                "failed": total_calls - succeeded,
-                "active_count": len(active_list),
-                "total_input_tokens": total_input,
-                "total_cached_input_tokens": total_cached,
-                "total_output_tokens": total_output,
-                "total_commands": total_commands,
-                "total_files_changed": total_files_changed,
-                "context_synced_calls": context_synced_calls,
-                "by_model": by_model,
-            },
+            "summary": {**summary, "active_count": len(active_list)},
         }
 
     def clear_history(self) -> dict[str, Any]:
         with _file_lock(self.lock_file):
             existed = self.history_file.exists()
             self.history_file.unlink(missing_ok=True)
+            self._history_cache = None
         return {"ok": True, "cleared": existed, "history_file": str(self.history_file)}

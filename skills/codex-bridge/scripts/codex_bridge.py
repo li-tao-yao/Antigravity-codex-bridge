@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from collections import deque
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -56,12 +58,14 @@ from context_sync import (  # noqa: E402
     acknowledge_board_actions,
     build_context_pack,
     build_recommended_next_command,
+    event_milestone,
     find_legacy_workspace_dirs,
     merge_legacy_sessions_data,
     migrate_workspace_state,
     read_verified_handoff,
     read_workspace_board,
     resolve_workspace_state_dir,
+    write_event_log,
     write_handoff_and_update_board,
 )
 
@@ -170,6 +174,42 @@ def load_user_config() -> dict[str, Any]:
         return {}
 
 
+def building_permissions(workdir: Path) -> dict[str, Any]:
+    """Resolve the three permission settings only. Never import commands or credentials from a project."""
+    defaults = resolve_defaults()
+    path = workdir / USER_CONFIG_FILENAME
+    local = {}
+    if path.is_symlink() or path.resolve() != path.absolute():
+        raise ValueError("请使用工作目录中的普通 .codex-bridge.json 文件。")
+    if path.exists():
+        try:
+            if not path.is_file() or path.stat().st_size > 65536:
+                raise ValueError
+            local = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(local, dict):
+                raise ValueError
+        except (ValueError, OSError):
+            raise ValueError("项目 .codex-bridge.json 格式无效，未启动实施。") from None
+
+    def setting(key, fallback):
+        env = os.environ.get("CODEX_BRIDGE_" + key.upper(), "").strip()
+        return env or local.get(key, defaults.get(key, fallback))
+
+    sandbox = setting("sandbox", DEFAULT_SANDBOX)
+    approval = setting("approval", DEFAULT_APPROVAL)
+    if sandbox not in VALID_SANDBOXES:
+        raise ValueError("无效的 sandbox。可选 read-only、workspace-write 或 danger-full-access。")
+    if approval not in ("never", "on-request", "untrusted", "on-failure"):
+        raise ValueError("无效的 approval。请核对本机和项目的权限配置。")
+    network = local.get("network_access", defaults.get("network_access", False))
+    if os.environ.get("CODEX_BRIDGE_NETWORK_ACCESS", "").strip():
+        network = parse_env_bool("CODEX_BRIDGE_NETWORK_ACCESS")
+    if type(network) is not bool:
+        raise ValueError("network_access 需要布尔值 true 或 false。")
+    return {"sandbox": sandbox, "approval": approval,
+            "network_access": sandbox == "danger-full-access" or (sandbox == "workspace-write" and network)}
+
+
 def resolve_defaults() -> dict[str, Any]:
     """Resolve effective defaults with precedence: env (`CODEX_BRIDGE_*`) > `~/.codex-bridge.json` > built-in."""
     user_cfg = load_user_config()
@@ -218,6 +258,7 @@ def resolve_defaults() -> dict[str, Any]:
             "CODEX_BRIDGE_IDLE_TIMEOUT", "idle_timeout", DEFAULT_IDLE_TIMEOUT_SEC, minimum=0
         ),
         "sandbox": pick_str("CODEX_BRIDGE_SANDBOX", "sandbox", DEFAULT_SANDBOX),
+        "network_access": pick_bool("CODEX_BRIDGE_NETWORK_ACCESS", "network_access", False),
         "approval": pick_str("CODEX_BRIDGE_APPROVAL", "approval", DEFAULT_APPROVAL),
         "state_dir": pick_str("CODEX_BRIDGE_STATE_DIR", "state_dir", None),
         "codex_bin": pick_str("CODEX_BRIDGE_CODEX_BIN", "codex_bin", None),
@@ -286,7 +327,7 @@ def save_sessions(workdir: Path, data: dict[str, Any], state_dir: str | None = N
     root, sessions_file, _ = state_paths(workdir, state_dir)
     root.mkdir(parents=True, exist_ok=True)
     tmp_file = sessions_file.with_suffix(f".{os.getpid()}.json.tmp")
-    tmp_file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_file.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     tmp_file.replace(sessions_file)
 
 
@@ -684,8 +725,10 @@ def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
     errors: list[str] = []
     agent_messages: list[str] = []
     event_count = 0
+    event_tail = deque(maxlen=8)
 
-    for line in raw_stdout.splitlines():
+    # Match text-mode archive iteration. Unicode separators are JSON string data.
+    for line in io.StringIO(raw_stdout, newline=None):
         s = line.strip()
         if not s:
             continue
@@ -697,6 +740,8 @@ def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
             continue
 
         event_count += 1
+        if step := event_milestone(evt):
+            event_tail.append(step)
         evt_type = str(evt.get("type", ""))
 
         if session_id is None:
@@ -737,6 +782,7 @@ def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
         "errors": errors,
         "last_agent_message": agent_messages[-1] if agent_messages else None,
         "event_count": event_count,
+        "event_tail": list(event_tail),
     }
 
 
@@ -814,9 +860,11 @@ def build_codex_command(
 
     if mode in ("run", "review"):
         cmd.extend(["-C", str(workdir), "-s", sandbox])
+    # --add-dir belongs to exec, before the resume subcommand.
+    if mode in ("run", "resume"):
         for d in add_dirs:
             cmd.extend(["--add-dir", str(Path(d).resolve())])
-    elif mode == "resume":
+    if mode == "resume":
         if not session_id:
             raise ValueError("session_id is required for resume mode.")
         cmd.append("resume")
@@ -824,7 +872,7 @@ def build_codex_command(
         if not session_id:
             raise ValueError("session_id is required for fork mode.")
         cmd.append("fork")
-    else:
+    elif mode not in ("run", "review"):
         raise ValueError(f"Unknown mode: {mode}")
 
     if model:
@@ -968,7 +1016,8 @@ def execute_codex_turn(
     codex_bin = find_codex_binary(args.codex_bin or defaults["codex_bin"])
     raw_prompt = read_prompt_text(args)
     from team_context import private_workspace
-    if private_workspace(workdir):
+    workflow = getattr(args, "workflow", None) or {}
+    if private_workspace(workdir, research=workflow.get("budget_version") == 5 and workflow.get("research") is True):
         raise ValueError("Local-only workspace. Do not transmit private files or excerpts to remote Codex.")
 
     default_phase_by_mode = {"run": "implement", "resume": "revise", "review": "review", "fork": "explore"}
@@ -1191,7 +1240,7 @@ def execute_codex_turn(
     duration_sec = round(time.monotonic() - t0, 2)
     workspace_audit = diff_workspace_snapshot(workdir, before_snap)
 
-    events_log.write_text(stdout_text, encoding="utf-8")
+    events_log = write_event_log(events_log, stdout_text)
     stderr_log.write_text(stderr_text, encoding="utf-8")
 
     parsed = parse_jsonl_events(stdout_text)
@@ -1214,6 +1263,20 @@ def execute_codex_turn(
                 parse_warning = "Expected JSON object matching schema, got non-object JSON."
         except json.JSONDecodeError as exc:
             parse_warning = f"Could not parse last message as JSON: {exc}"
+
+    # Normalize before writing conclusions, handoffs or the workspace board.
+    collaboration = (getattr(args, "workflow", None) or {}).get("budget_version") == 5
+    report_blocked = False
+    if collaboration:
+        from team import clean_report
+        from team_context import PrivateMaterial
+        try:
+            report_obj = clean_report(report_obj)
+        except ValueError as exc:
+            report_blocked = isinstance(exc, PrivateMaterial)
+            report_obj = None
+            raw_last_message = ""
+            parse_warning = "Feedback withheld. Check the local result." if report_blocked else "Invalid feedback."
 
     ok = (launch_error is None and exit_code == 0 and not timed_out and bool(raw_last_message)
           and parse_warning is None and not parsed["errors"])
@@ -1292,7 +1355,11 @@ def execute_codex_turn(
     human_facing_files = [
         p for p in changed_paths if Path(p).suffix.lower() in HUMAN_FACING_EXTS
     ]
-    requires_gate = (not is_review_phase) and ok
+    if collaboration and isinstance(report_obj, dict):
+        final_status = ("reviewed" if is_review_phase else "completed") if ok else "failed"
+        final_conclusion = report_obj.get("summary", "")
+        review_summary_payload = None
+    requires_gate = (not is_review_phase) and ok and not collaboration
     gate_checklist: list[str] = []
     if requires_gate:
         gate_checklist.append(
@@ -1333,7 +1400,7 @@ def execute_codex_turn(
     )
 
     if getattr(args, "workflow", None):
-        next_action_summary = "Check the bound team status. This result alone does not authorize delivery."
+        next_action_summary = "Gemini 检查当前成果，自行取舍并交付。只有必要修改才继续。"
         recommended_next_cmd = None
     envelope: dict[str, Any] = {
         "ok": ok,
@@ -1364,13 +1431,16 @@ def execute_codex_turn(
         "model": effective_model or "(codex config default)",
         "effort": effective_effort or "(codex config default)",
         "sandbox": effective_sandbox,
+        "approval": effective_approval,
         "usage": parsed["usage"],
         "event_count": parsed["event_count"],
         "pruned_generated_images": pruned_images,
         "workspace_audit": workspace_audit,
         "report": report_obj,
+        **({"report_blocked": True} if report_blocked else {}),
         "raw_last_message": raw_last_message if report_obj is None else None,
         "error": error_str,
+        "events_file": events_log.name,
         "run_dir": str(run_dir),
     }
 
@@ -1424,10 +1494,11 @@ def execute_codex_turn(
         envelope=envelope,
         sessions_store=store,
         context_sync_meta=context_sync_meta,
+        event_tail=parsed["event_tail"],
     )
     envelope["handoff_path"] = str(handoff_file)
     envelope["board_path"] = str(board_file)
-    result_file.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    result_file.write_text(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
 
     telemetry.finish_call(
         call_id,
@@ -1986,6 +2057,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_resume = sub.add_parser("resume", help="Continue an existing Codex session with follow-up instructions")
     add_common_exec_args(p_resume)
+    p_resume.add_argument("--add-dir", action="append", default=[], help="Additional writable directories")
     p_resume.add_argument("--session", default=None, help="Session alias or Codex UUID")
     p_resume.add_argument("--last", action="store_true", help="Resume the most recent resumable session in this workspace")
     p_resume.set_defaults(func=cmd_resume)

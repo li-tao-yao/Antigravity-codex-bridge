@@ -29,6 +29,58 @@ class McpServerUnitTests(unittest.TestCase):
             self.assertEqual(snap["active_calls"], [])
             self.assertEqual(snap["recent_calls"], [])
 
+    def test_dashboard_reuses_unchanged_history_but_refreshes_active_calls_and_new_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            store = bc.BridgeTelemetryStore(root)
+            rows = [dict(call_id=str(i), ok=i % 2, usage={"input_tokens": i}, steps=[{"label": str(i)}])
+                    for i in range(65)]
+            store.history_file.write_text("junk\n[]\n" + "".join(json.dumps(r) + "\n" for r in rows), encoding="utf8")
+            first = store.read_snapshot(limit=12)
+            first["recent_calls"][0]["steps"][0]["label"] = "mutated by UI"
+            first["summary"]["by_model"].clear()
+            store.active_file.write_text(json.dumps({"live": {"call_id": "live", "updated_at_ts": bc.time.time(),
+                                                            "started_at_ts": bc.time.time() - 5}}), encoding="utf8")
+            real_open = Path.open
+            def check_path(path, *args, **kwargs):
+                if path == store.history_file:
+                    raise AssertionError("unchanged history must not be opened again")
+                return real_open(path, *args, **kwargs)
+            with mock.patch.object(Path, "open", check_path):
+                hot = store.read_snapshot(40)
+                self.assertEqual(hot["recent_calls"], rows[:-41:-1])
+                self.assertEqual(hot["summary"]["by_model"], {"unknown": 65})
+                self.assertEqual(hot["summary"]["active_count"], 1)
+                self.assertGreaterEqual(hot["active_calls"][0]["elapsed_sec"], 5)
+                self.assertEqual(store.read_snapshot(active_only=True)["summary"]["total_calls"], 0)
+            self.assertEqual(store.read_snapshot(90)["recent_calls"], rows[::-1])
+            with store.history_file.open("a", encoding="utf8") as stream:
+                stream.write('{"call_id":"added","ok":true}\n')
+            updated = store.read_snapshot(1)
+            self.assertEqual(updated["recent_calls"][0]["call_id"], "added")
+            self.assertEqual(updated["summary"]["total_calls"], 66)
+            self.assertEqual(updated["summary"]["total_input_tokens"], sum(range(65)))
+            store.clear_history()
+            self.assertEqual(store.read_snapshot()["recent_calls"], [])
+
+    def test_service_rechecks_privacy_after_cached_history_and_state_root_switch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            other = root / "other"
+            other.mkdir()
+            store = bc.BridgeTelemetryStore(root)
+            store.history_file.write_text(json.dumps(dict(call_id="test", workdir=str(root),
+                                                        alias="demo", conclusion="example")), encoding="utf8")
+            service = srv.BridgeMonitorService()
+            with mock.patch.object(bc, "resolve_telemetry_dir", return_value=root) as location, \
+                    mock.patch.object(bc, "get_codex_home", return_value=root), \
+                    mock.patch.object(srv.cb, "resolve_defaults", return_value={}):
+                self.assertIn("conclusion", service.get_snapshot()["recent_calls"][0])
+                (root / ".codex-bridge-local-only").touch()
+                self.assertNotIn("conclusion", service.get_snapshot()["recent_calls"][0])
+                location.return_value = other
+                self.assertEqual(service.get_snapshot()["recent_calls"], [])
+
     def test_shared_ui_renderers(self):
         proc = subprocess.run(["node", "ui/tests/render.test.mjs"], cwd=REPO_ROOT,
                               capture_output=True, text=True, encoding="utf8", timeout=30)

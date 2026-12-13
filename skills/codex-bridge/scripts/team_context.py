@@ -7,23 +7,59 @@ import hashlib
 import json
 import math
 import re
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from bridge_core import resolve_telemetry_dir
-from context_sync import redact_secrets
+from context_sync import (CREDENTIAL_ASSIGNMENT, QUOTE_PAIRS, closed_example, public_setting_view,
+                          redact_secrets, setting_view)
 
 PROTECTED_DIRS = {"论文", "专利", "manuscripts", "patents"}
-SENSITIVE = re.compile(
-    r"保密|未公开|稿件原文|论文原文|专利交底|confidential|do not (?:share|upload)|"
-    r"(?i:\b(?:password|passwd|cookie|secret|api[_ -]?key|token)\s*[:=]|\.env\b)|"
-    r"密钥|密码|口令|私钥|令牌", re.I)
+# Credentials and protected file names are inspected on the original, even in quotations.
+_PRIVATE_FILE = re.compile(r"(?<![\w.-])(?:\.env(?:\.[\w.-]+)?|(?:auth|credentials)\.json)(?![a-z0-9_.-])"
+                           r"|(?<![a-z0-9_.-])(?:[\w-]+\.)*(?:[\w-]+)?\.(?:pem|pfx|key|p12)(?![a-z0-9_.-])", re.I)
+_EXAMPLE_SPANS = re.compile(r'“[^”]*”|「[^」]*」|‘[^’]*’|""".*?"""|"(?:\\.|[^"\\])*"|\x60{3}.*?\x60{3}|\x60[^\x60]*\x60', re.S)
+_TOPIC = r"(?:(?:本次|本轮|本条|本段|本项目|本文件|这次|这轮|这里|这(?:一)?[个份段条批篇]|当前|此|该)(?:的)?(?:对话|协作|任务|项目|内容|文件|材料|草稿|数据|论文|稿件|原文|消息|资料|报告|代码|图片|请求)?|全文|原文)"
+_NEG = r"(?:不要|别|禁止|不得|不能|不可|不允许|请勿|勿)"
+_DEST = r"(?:GPT(?:[-\d.]+)?|ChatGPT|Codex|云端(?:AI)?|外部AI|其他AI|大模型)"
+_SEND = r"(?:外发|外传|上传|发给|发送给?|分享给?|转发给?|提交给?|发)"
+# Match a complete instruction or an AI-specific destination. Policy descriptions
+# and incidental security language are not decisions about this dispatch.
+_LOCAL_CLAUSE = re.compile(
+    rf"(?:请|务必)?(?:{_TOPIC})?(?:请|务必)?(?:"
+    rf"(?:只|仅)(?:限|能|可|允许)?(?:在|于)?本地(?:处理|使用|查看|保存|运行|完成|分析)?"
+    rf"|{_NEG}(?:再|向外)?(?:外发|外传|上传|转发|分享)"
+    rf"|{_NEG}(?:把|将)?{_TOPIC}(?:外发|外传|上传|转发|分享)"
+    rf"|{_NEG}(?:把|将)?(?:[^，。！？；,\n]{{1,52}}?)?{_SEND}(?:到|至|给)?{_DEST}"
+    rf"|{_NEG}(?:向|给){_DEST}(?:发送|提供|上传|转发|分享)(?:{_TOPIC})?"
+    rf"|{_NEG}(?:调用|使用|交给){_DEST}(?:处理|审核|审阅|协作)?"
+    rf"|(?:请|必须|需要)保密)(?:了|吧)?", re.I)
+_EN_LOCAL = re.compile(
+    r"(?:please\s+)?(?:(?:do not|don't|never)\s+(?:share|send|upload|forward)"
+    r"(?:\s+(?:it|(?:this|the|these|my|our)\s+(?:draft|files?|data|material|message|request|text)))?"
+    r"(?:\s+(?:to|with)\s+(?:the\s+)?(?:chatgpt|gpt|codex|cloud|ai))?"
+    r"|(?:keep (?:this|it|this task) )?local(?: only)?)", re.I)
+
+
+def local_instruction(text: str) -> bool:
+    # Check string leaves only. Parsing their enclosing JSON as natural language
+    # would both re-interpret examples and hide direct instructions inside quotes.
+    if not re.search(r"本地|保密|不要|别|禁止|不得|不能|不可|不允许|勿|share|send|upload|forward|local", text, re.I):
+        return False
+    plain = BRIDGE_COMMAND.sub("", _EXAMPLE_SPANS.sub("示例", text))
+    for clause in re.split(r"[，。！？；：,;:!?\r\n]+|[.](?=\s|$)", plain):
+        clause = clause.strip(" \t-*#")
+        if _LOCAL_CLAUSE.fullmatch(re.sub(r"\s+", "", clause)) or _EN_LOCAL.fullmatch(clause):
+            return True
+    return False
+
+
 # Reports may discuss policies and technical terms. Bind credential field
 # names to assignments, including quoted JSON, inline code and bold labels.
 _CREDENTIAL = re.compile(
-    r"""(?:(?<![A-Za-z0-9_])[A-Za-z0-9_]{0,64}(?:api[_ -]?key|password|passwd|cookie|secret|token|private[_ -]?key)"""
-    r"""|密钥|密码|口令|私钥|令牌)["'*_\x60]*\s*[:=：]\s*\S"""
+    rf"{CREDENTIAL_ASSIGNMENT}\S"
     r"""|\bBearer[ \t]+(?!(?:tokens?|token-based|authentication|authorization)(?=[\s,.:;(（]|$))[A-Za-z0-9._~+/=-]{8,}"""
     r"""|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----""", re.I)
 
@@ -36,7 +72,7 @@ def digest(value) -> str:
 def atomic_json(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-    temp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     temp.replace(path)
 
 
@@ -49,68 +85,187 @@ def read_json(path: Path) -> dict:
     return obj
 
 
-def private_workspace(root: Path) -> bool:
-    return any(p.name.casefold() in PROTECTED_DIRS
-               or re.search(r"(?:^|[_ -])patents?(?:$|[_ -])", p.name.casefold())
-               or (p / ".codex-bridge-local-only").is_file()
-               for p in (root, *root.parents))
+# Persist only an allow-listed state and a timestamp. No prompt, path or exception text.
+PREFLIGHT_CODES = {"cleared", "preparing", "checking", "user", "draft", "workspace", "context", "request", "not_sent"}
+
+
+def preflight(folder: Path, code: str) -> None:
+    if code and code not in PREFLIGHT_CODES:
+        raise ValueError("Unknown dispatch state.")
+    try:
+        path = folder / "preflight.json"
+        if code or path.exists():
+            atomic_json(path, {"code": code or "cleared", "at": time.time()})
+    except OSError:
+        pass  # Visual feedback must not change dispatch or its error.
+
+
+def private_workspace(root: Path, *, research=False) -> bool:
+    for p in (root, *root.parents):
+        name = p.name.casefold()
+        if (p / ".codex-bridge-local-only").exists() or name in {".ssh", ".aws", ".codex", ".gemini"}:
+            return True
+        if not research and (name in PROTECTED_DIRS or re.search(r"(?:^|[_ -])patents?(?:$|[_ -])", name)):
+            return True
+    return False
+
+
+BRIDGE_COMMAND = re.compile(r"^\s*(?:/codex-bridge\b|\[codex-bridge\]\\?\(slashCommand;codex-bridge\\?\))\s*", re.I)
+
+
+def explicit_research_request(text: str) -> bool:
+    """A topic or a model-supplied tag alone cannot opt a research folder into sharing."""
+    return bool(BRIDGE_COMMAND.match(text))
 
 
 class PrivateMaterial(ValueError):
     """Typed signal for the collaboration state; never attach raw content."""
 
 
-# These exact policy examples are accepted only in reports, not arbitrary user material.
-# An appended cookie, another assignment, or a value with a suffix does not match.
-_PUBLIC_REPORT_TERM = re.compile(
-    r"""(?<![\w-])(?:["']?max_tokens?["']?\s*[:=]\s*[1-9]\d{0,7}|"""
-    r"""cookie\s*:\s*SameSite=(?:Lax|Strict|None)|密码\s*[:：]\s*无)"""
-    r"""(?=$|[，。！\x60}\]]|[.](?:\s|$))""",re.I)
+_QUOTE_PAIRS = {**QUOTE_PAIRS, "{": "}", "[": "]"}
+
+
+def _quoted_spans(text: str):
+    """Outermost balanced examples. Never split a quoted value at an inner full stop."""
+    stack = []
+    spans = []
+    escaped = False
+    last_bracket = text.rfind("]")
+    for pos, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and stack:
+            escaped = True
+            continue
+        if (ch in "'’" and 0 < pos < len(text) - 1
+                and text[pos - 1].isascii() and text[pos - 1].isalnum()
+                and text[pos + 1].isascii() and text[pos + 1].isalnum()):
+            continue  # don't, user's
+        if ch in "'’" and not stack and pos and text[pos - 1] in "sS" and text[pos + 1:pos + 2].isspace():
+            continue  # users' settings
+        if ch == "[" and pos > last_bracket:
+            continue  # a source excerpt can end inside a list
+        if stack and ch == stack[-1]:
+            stack.pop()
+            if not stack:
+                spans.append((start, pos + 1))
+        elif ch in _QUOTE_PAIRS:
+            if not stack:
+                start = pos
+            stack.append(_QUOTE_PAIRS[ch])
+        elif ch in _QUOTE_PAIRS.values():
+            return None
+    return None if stack else spans
+
+
+def _unsafe_text(text: str, *, model_report=False) -> bool:
+    view = public_setting_view(text)
+    # Escapes can hide a continuation of a seemingly complete public setting.
+    # Redaction needs the original label when inspecting the decoded envelope.
+    return bool(_CREDENTIAL.search(view) or redact_secrets(text)[1]
+                or (not model_report and (_PRIVATE_FILE.search(text) or local_instruction(text))))
 
 
 def mask_report_text(value: str) -> str:
-    """Preserve independently safe sentences of a rejection. Never turn it into an approval."""
+    """Remove bounded examples from a rejection, never republish a fragment of a value."""
     hidden = "示例已隐去。"
     if re.search(r"-----BEGIN|-----END|[\r\n]|[\x00-\x08]", value, re.I):
         return hidden
-    # Split only on sentence boundaries outside quotes; discard the whole affected sentence.
-    # If mixed quoting or quoted data obscures boundaries, do not retain fragments.
-    if any(ch in value for ch in "\"'{}[]“”‘’"):
+    spans = _quoted_spans(value)
+    if spans is None:
         return hidden
+    if not _unsafe_text(value, model_report=True):
+        return value or hidden
+
+    # Recognize both "KEY=value" and KEY="value". In the second case the
+    # quoted value by itself may look completely harmless.
+    view, linked = setting_view(value)
+    if linked:
+        # Removing the policy alone can turn a preceding session value into
+        # seemingly safe prose. Keep the whole diagnostic private.
+        return hidden
+    assignments = {m.end() - 1: m.start() for m in _CREDENTIAL.finditer(view)}
+    replacements = []
+    for start, end in spans:
+        if start in assignments:
+            left = assignments[start]
+            if left and value[left - 1] in _QUOTE_PAIRS:
+                left -= 1
+        elif (_unsafe_text(value[start:end], model_report=True)
+              or _unsafe_text(value[start + 1:end - 1], model_report=True)):
+            left = start
+        else:
+            continue
+        if end - 1 in assignments or not closed_example(value, end):
+            return hidden
+        if replacements and left < replacements[-1][1]:
+            return hidden
+        replacements.append((left, end))
+    chunks = []
+    cursor = 0
+    for start, end in replacements:
+        chunks.extend((value[cursor:start], "【示例已隐去】"))
+        cursor = end
+    chunks.append(value[cursor:])
+    clean = "".join(chunks)
+    if not _unsafe_text(clean, model_report=True):
+        return clean
+
+    # Fall back to sentence redaction for unquoted assignments. Do not
+    # expose a quoted remainder if a boundary is still ambiguous.
+    remaining = _quoted_spans(clean)
+    if remaining is None:
+        return hidden
+    # Hide punctuation inside intact quotations while locating sentence ends.
+    view = list(clean)
+    for left, right in remaining:
+        view[left:right] = "~" * (right - left)
     safe = []
-    for piece in re.split(r"(?<=[。！？])|(?<=[.!?])\s+", value):
+    start = 0
+    for boundary in re.finditer(r"[。！？.!?](?=\s)|\Z", "".join(view)):
+        piece = clean[start:boundary.end()]
+        start = boundary.end()
         if not piece:
             continue
-        try:
-            check_shareable(piece, model_report=True)
-        except PrivateMaterial:
-            match = _CREDENTIAL.search(piece)
+        if _unsafe_text(piece, model_report=True):
+            match = _CREDENTIAL.search(public_setting_view(piece))
             prefix = piece[:match.start()] if match else ""
-            try:
-                check_shareable(prefix, model_report=True)
-            except PrivateMaterial:
+            if prefix and prefix[-1] in _QUOTE_PAIRS:
+                prefix = prefix[:-1]
+            if _unsafe_text(prefix, model_report=True):
                 prefix = ""
             safe.append(prefix + hidden)
         else:
             safe.append(piece)
-    return " ".join(safe) or hidden
+    result = "".join(safe)
+    return hidden if not result or _unsafe_text(result, model_report=True) else result
 
 
 def check_shareable(value, *, model_report: bool = False) -> None:
-    # Scan individual strings as well: JSON escaping can hide a line-start assignment
-    # or a quoted key embedded inside a report. Keep the object scan for JSON keys.
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    if model_report:
-        text = _PUBLIC_REPORT_TERM.sub("[technical setting]", text)
-    if (not model_report and SENSITIVE.search(text)) or _CREDENTIAL.search(text) or redact_secrets(text)[1]:
-        raise PrivateMaterial("Potential private material. Keep this task local. No dispatch.")
-    if isinstance(value, (dict, list)):
-        for part in value.values() if isinstance(value, dict) else value:
-            check_shareable(part, model_report=model_report)
+    # Check leaves before JSON adds escape characters. Also check structured
+    # assignments (including short values) where the key and value are separate.
+    def checked(item):
+        if isinstance(item, dict):
+            item = {key: checked(part) for key, part in item.items()}
+        elif isinstance(item, (list, tuple)):
+            return [checked(part) for part in item]
+        elif not isinstance(item, str):
+            return item
+        text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+        if _unsafe_text(text, model_report=model_report or not isinstance(item, str)):
+            raise PrivateMaterial("Potential private material. Keep this task local. No dispatch.")
+        if isinstance(item, str):
+            # Escaped strings have already been checked in their own scope.
+            # A second decode inside the parent can merge sibling objects.
+            # Keep a nonempty scalar so a sensitive parent key is still seen.
+            return "..." if "\\" in text else public_setting_view(text)
+        return item
+    checked(value)
 
 
 def check_exchange_packet(packet: dict) -> None:
-    """Only bridge-owned report slots may quote policy examples. Never skip credential checks."""
+    """Only bridge-owned reports use relaxed topic checks. Credentials are checked in both directions."""
     strict = dict(packet)
     if "repeat_checks" in strict:
         check_shareable(strict.pop("repeat_checks"), model_report=True)
@@ -156,6 +311,21 @@ def bind_host(payload: dict, state_dir: str | None = None) -> dict:
     return binding
 
 
+def additional_roots(binding: dict, workdir: Path, *, research: bool) -> list[str]:
+    """Only sibling roots supplied by this host. Never broaden a subfolder to its parent."""
+    allowed, excluded = [], []
+    for raw in binding.get("roots", []):
+        path = Path(raw)
+        if not path.is_absolute() or not path.is_dir() or path.resolve() != path.absolute():
+            continue
+        if private_workspace(path, research=research):
+            excluded.append(path)
+        elif (path.parent != path and not workdir.is_relative_to(path)
+              and not path.is_relative_to(workdir) and path not in allowed):
+            allowed.append(path)
+    return [str(p) for p in allowed if not any(child.is_relative_to(p) for child in excluded)]
+
+
 def verified_binding(conversation: str, workdir: Path, state_dir: str | None) -> dict:
     data = read_json(conversation_dir(conversation, state_dir) / "binding.json")
     roots = data.get("roots") or []
@@ -164,8 +334,6 @@ def verified_binding(conversation: str, workdir: Path, state_dir: str | None) ->
     if not any(workdir.resolve().is_relative_to(Path(w)) for w in roots):
         raise ValueError("No host binding for this workdir. 在项目菜单 Project Settings → Folders → Add Folder 添加目标仓库，"
                          "然后新开对话核对目录。不要添加整个父目录。")
-    if len(roots) > 1 and any(private_workspace(Path(w)) or private_workspace(Path(w).resolve()) for w in roots):
-        raise PrivateMaterial("Local-only project. Reopen the public folder alone in a new conversation.")
     art = Path(data["artifact_dir"]).resolve()
     tr = Path(data["transcript"]).resolve()
     if art.name != conversation or tr != art / ".system_generated" / "logs" / "transcript.jsonl":
@@ -218,14 +386,52 @@ def visible_answers(binding: dict, before: int) -> dict[int, str]:
     return answers
 
 
-def selected_findings(binding, turns, requested, has_source):
+_CLIP_MARKER = re.compile(r"(?i)<truncated \d+ (?:characters|bytes|chars)>|\[output truncated\]")
+
+
+def _confirmed_example(binding, index: int, text: str, kind: str) -> bool:
+    """Only accept quoted marker literals corroborated by the full, completed host step."""
+    if not binding:
+        return False
+    for match in _CLIP_MARKER.finditer(text):
+        left = text[:match.start()].rstrip(" \t")[-1:]
+        right = text[match.end():].lstrip(" \t")[:1]
+        if left not in QUOTE_PAIRS or QUOTE_PAIRS[left] != right:
+            return False
+    full = Path(binding["transcript"]).with_name("transcript_full.jsonl")
+    try:
+        if full.is_symlink() or not full.is_file() or full.resolve() != full.absolute():
+            return False
+        with full.open(encoding="utf-8-sig") as stream:
+            for raw in stream:
+                step = json.loads(raw)
+                if not isinstance(step, dict) or step.get("step_index") != index:
+                    continue
+                if (step.get("type") != kind or step.get("status") != "DONE" or step.get("error")
+                        or step.get("truncated_fields") or step.get("tool_calls")):
+                    return False
+                content = step.get("content")
+                if not isinstance(content, str):
+                    return False
+                if kind == "USER_INPUT":
+                    if step.get("source") != "USER_EXPLICIT":
+                        return False
+                    request = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.I | re.S)
+                    return (request[1] if request else content).strip() == text
+                return content == text
+    except (ValueError, OSError, RuntimeError):
+        pass
+    return False
+
+
+def selected_findings(binding, turns, requested, has_source, *, standalone=False):
     current = max(turns)
-    if not requested and not _DEICTIC.search(turns[current]):
+    if not requested and (standalone or not _DEICTIC.search(turns[current])):
         return []
     answers = visible_answers(binding, current)
     previous_user = max((i for i in turns if i < current), default=-1)
     if not requested and not has_source and any(i > previous_user for i in answers):
-        raise ValueError("The user referred to a previous answer. Include exact, shareable findings [{step,quote}] or a verified source.")
+        raise ValueError("请补充上一条回答中所指问题的原句和步号，或提供依据文件。 (Previous answer requires findings.)")
     if not isinstance(requested, list):
         raise ValueError("findings must be a list of step and quote pairs.")
     result = []
@@ -235,7 +441,8 @@ def selected_findings(binding, turns, requested, has_source):
         index, quote = item.get("step"), item.get("quote")
         if (type(index) is not int or index not in answers or not isinstance(quote, str)
                 or len(quote.strip()) < 4 or quote not in answers[index]
-                or re.search(r"<truncated \d+ (?:bytes|chars|characters)>", quote, re.I)):
+                or (_CLIP_MARKER.search(quote)
+                    and not _confirmed_example(binding, index, answers[index], "PLANNER_RESPONSE"))):
             raise ValueError("Use a verbatim finding from a visible prior answer in this conversation.")
         check_shareable(quote)
         result.append({"step": index, "quote": quote})
@@ -276,7 +483,7 @@ def available_notes(binding: dict, root: Path) -> dict[str, str]:
     notes = {}
     for i, section in enumerate(re.split(r"(?m)(?=^##\s+)", text)[1:], 1):
         body = section.partition("\n")[2].strip()
-        if not body or SENSITIVE.search(section) or _CREDENTIAL.search(section) or redact_secrets(section)[1]:
+        if not body or _unsafe_text(section):
             continue
         if re.fullmatch(r"- \([^\n]*\)", body) or not re.sub(
                 r"(?m)^- (Done \(with evidence\)|In Progress|Blocked|Remaining):\s*$", "", body).strip():
@@ -292,8 +499,7 @@ _DEICTIC = re.compile(r"(?:这些|上述|以上|前述|刚才的|前面的)(?:�
 
 def context_candidates(turns: dict, notes: dict) -> dict:
     latest = max(turns)
-    earlier = [(n, text) for n, text in turns.items() if n < latest and not SENSITIVE.search(text)
-               and not _CREDENTIAL.search(text) and not redact_secrets(text)[1]]
+    earlier = [(n, text) for n, text in turns.items() if n < latest and not _unsafe_text(text)]
     corrections = [item for item in earlier if _CORRECTION.search(item[1])]
     selected = dict(earlier[:1] + corrections[-3:] + earlier[-3:])
     return {
@@ -302,27 +508,43 @@ def context_candidates(turns: dict, notes: dict) -> dict:
     }
 
 
-def selected_requests(turns: dict[int, str], requested: list, *, has_source: bool = False) -> dict[str, str]:
+def standalone_brief(current: str, data: dict) -> bool:
+    """Ignore incidental references inside a substantial request with its own draft or design."""
+    prompt = BRIDGE_COMMAND.sub("", current).strip()
+    material = data.get("draft") or data.get("design") or data.get("plan")
+    return (bool(str(data.get("goal") or "").strip()) and isinstance(material, str)
+            and bool(material.strip()) and len(re.sub(r"\s", "", prompt)) >= 24)
+
+
+def selected_requests(turns: dict[int, str], requested: list, *, has_source: bool = False,
+                      binding=None, standalone=False) -> dict[str, str]:
     latest = max(turns)
     if not isinstance(requested, list) or any(type(s) is not int or s not in turns for s in requested):
         raise ValueError("history must contain existing USER_INPUT step numbers from this conversation.")
     selected = set(requested) | {latest}
-    prompt = re.sub(r"^/codex-bridge\s*", "", turns[latest], flags=re.I)
-    if _DEICTIC.search(prompt):
+    prompt = BRIDGE_COMMAND.sub("", turns[latest])
+    if not standalone and _DEICTIC.search(prompt):
         earlier = [step for step in turns if step < latest]
         correction = max((n for n in earlier if _CORRECTION.search(turns[n])), default=None)
         if (earlier and len(selected) == 1 or correction is not None and correction not in selected
                 or not earlier and not has_source):
-            raise ValueError("Continuation requires the referenced user steps and latest correction.")
-    if len(selected) == 1 and not has_source and (
+            raise ValueError("这句需要前文。请补上所指的用户步骤和最近的更正。 (Continuation requires history.)")
+    if not standalone and len(selected) == 1 and not has_source and (
             REFERENCE.search(prompt) or re.fullmatch(r"(?:照做|可以|好|ok)[。.!！ ]*", prompt, re.I)):
-        raise ValueError("Continuation requires the earlier user step(s), verified ledger sections or authoritative inputs.")
+        raise ValueError("请补充对应的前文、账本条目或依据文件。 (Continuation requires a source.)")
     result = {f"U{step}": turns[step] for step in sorted(selected)}
-    if any(re.search(r"<truncated \d+ (?:bytes|characters|chars)>", text, re.I) for text in result.values()):
-        raise ValueError("Selected user request is truncated. Wait for the full transcript or get a complete restatement.")
+    if any(_CLIP_MARKER.search(turns[step]) and not _confirmed_example(binding, step, turns[step], "USER_INPUT")
+           for step in selected):
+        raise ValueError("Selected user request is truncated or lacks a confirmed quoted example. "
+                         "Wait for the full transcript or request an unabridged restatement. No dispatch.")
     if sum(map(len, result.values())) > 24000:
         raise ValueError("Selected requests exceed 24,000 characters. Narrow the scope, never silently cut an instruction.")
-    check_shareable(result)
+    for step in sorted(selected):
+        try:
+            check_shareable(turns[step])
+        except PrivateMaterial:
+            origin = "当前用户原话" if step == latest else "选中的历史原话"
+            raise PrivateMaterial(f"{origin}含凭据或本地限制，GPT 未启动。请核对后再派工。 (private material)") from None
     return result
 
 
@@ -335,7 +557,9 @@ def relative_file(root: Path, raw: str) -> Path:
     if any(p.casefold() in {".git", ".aws", ".ssh", ".codex-bridge", ".gemini", ".codex", ".engramory-memory"}
            or p.casefold().startswith(".env") for p in Path(raw).parts):
         raise ValueError("This path is reserved for private state.")
-    if private_workspace(path.parent) or re.search(r"\.(?:pem|pfx|key|p12)$|(?:auth|credentials)\.json$", raw, re.I):
+    # A permitted research root may contain work files, never a nested local-only folder.
+    named_root = private_workspace(root) and not private_workspace(root, research=True)
+    if private_workspace(path.parent, research=named_root) or re.search(r"\.(?:pem|pfx|key|p12)$|(?:auth|credentials)\.json$", raw, re.I):
         raise ValueError("Private inputs cannot be delegated.")
     return path
 
@@ -459,7 +683,13 @@ def _anchored_check(command: str, check: str, origin: Path, workdir: Path) -> bo
         return False
     if location:
         target = location["path"].strip("'\"")
-        if re.search(r"[$\x60*?\r\n]", target) or (origin / target).resolve() != workdir:
+        if re.search(r"[$\x60*?\r\n]", target):
+            return False
+        resolved = (origin / target).resolve()
+        if command == check:
+            if not resolved.is_relative_to(workdir):
+                return False
+        elif resolved != workdir:
             return False
         origin = workdir
     if origin == workdir:
@@ -594,15 +824,47 @@ def _covers(intervals: set, total: int) -> bool:
     return through == total
 
 
+def _literal_read_marker(path: Path, content: str, header: str, span, chunk) -> bool:
+    """Only the file itself can establish that an apparent host marker is literal."""
+    try:
+        source = path.read_text("utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    body = content.replace("\r\n", "\n")
+    if not span:
+        return body.splitlines() == source
+    start, end, total = map(int, span.groups()[:3])
+    if not (total == len(source) and 1 <= start <= end <= total):
+        return False
+    prefix, sep, body = body.partition(header + "\n")
+    if not sep or _CLIP_MARKER.search(prefix):
+        return False
+    expected = [f"{n}: {source[n-1]}" for n in range(start, end+1)]
+    if not chunk:
+        return body.splitlines() == expected
+    # Partial reads report offsets into the numbered line range, not the
+    # entire file. Validate the bytes as well as normal contiguous coverage.
+    low, high, length = map(int, chunk.groups()[3:])
+    for lines in (expected, source[start-1:end]):
+        raw = "\n".join(lines).encode("utf8")
+        if length == len(raw) + 1:
+            raw += b"\n"
+        if length == len(raw) and raw[low:high] == body.encode("utf8"):
+            return True
+    return False
+
+
 def _read_complete(args: dict, content: str, path: Path, ranges: dict) -> bool:
     """Merge fresh reads by version, then by exact line span and byte range."""
-    if not content.strip() or re.search(r"(?i)<truncated \d+ (?:characters|bytes|chars)>|\[output truncated\]", content):
+    if not content.strip():
         return False
     header = next((line.strip() for line in content[:1024].splitlines() if line.strip()
                    and not re.match(r"^(?:Created|Completed) At:", line)), "")
     chunk = re.match(r"Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes "
                      r"(\d+)-(\d+) of (\d+) in this line range(?:\.|,)", header, re.I)
     line_range = re.fullmatch(r"Showing lines (\d+)-(\d+) of (\d+)", header, re.I)
+    if _CLIP_MARKER.search(content) and not _literal_read_marker(path, content, header, chunk or line_range, chunk):
+        return False
     if not chunk and not line_range:
         if re.search(r"(?i)partial read|truncated at the|^showing (?:lines|bytes)", header):
             return False

@@ -11,6 +11,7 @@ Exposes:
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 import re
 import sys
 import threading
@@ -38,9 +39,9 @@ import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 import context_sync as cs  # noqa: E402
 from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, round_counts, pause_notice  # noqa: E402
-from team_context import check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
+from team_context import PREFLIGHT_CODES, preflight, atomic_json, relative_file, check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
 
-SERVER_INFO = {"name": "monitor", "version": "4.3.0"}
+SERVER_INFO = {"name": "monitor", "version": "5.0.0"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"
@@ -62,6 +63,47 @@ RESOURCES: list[dict[str, Any]] = [
         "_meta": {"ui": {"prefersBorder": False}},
     },
 ]
+
+# Antigravity may expose only content[].text to Gemini. Keep this example beside
+# the model list as well as in the tool schema, without sending any task data.
+REQUEST_HINT = (
+    'action 放在 request_json 字符串内部。写作示例 '
+    '{"action":"start","mode":"writing","sharing":"research","goal":"核对数字",'
+    '"draft":"实际初稿","models":{"review_model":"具体型号","review_effort":"medium"}}。'
+    '实施用 mode=building、design 和 models.work_effort。'
+    '交付用 {"action":"deliver","revision":"最新值","presentation":"交付说明","draft":"写作最终成稿",'
+    '"checks":["实际核对内容"],"resolution":"重要问题如何处理及依据","remaining":[]}，未解决的问题应列入 remaining。'
+    '需要改进时用 iterate 加 revision 及 feedback 或 draft。'
+)
+
+
+def team_request(args: dict) -> dict:
+    """Accept the observed host envelope without guessing an action or permissions."""
+    try:
+        data = json.loads(args["request_json"])
+    except (TypeError, KeyError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError("request_json 须为单个 JSON 对象。 " + REQUEST_HINT)
+    for key in ("action", "revision"):
+        if key in args:
+            if key in data and data[key] != args[key]:
+                raise ValueError(f"两处 {key} 不一致，未执行操作。请只在 request_json 内填写。")
+            data[key] = args[key]
+    if data.get("action") not in ("start", "iterate", "deliver", "pause", "cancel", "status"):
+        raise ValueError("未收到有效操作，未派工。 " + REQUEST_HINT)
+    if data.get("read_only") and (data.get("mode") or data.get("route")) in ("building", "build", "implement"):
+        raise ValueError("只读要求与实施模式冲突。请用 writing 审阅。")
+    for key, dest in (("reviewer_model", "review_model"), ("reviewer", "review_model"),
+                      ("review_model", "review_model"), ("review_effort", "review_effort"),
+                      ("work_effort", "work_effort")):
+        if key in data:
+            choice = data.setdefault("models", {})
+            if not isinstance(choice, dict) or dest in choice and choice[dest] != data[key]:
+                raise ValueError(f"请在 models 内指定唯一的 {dest}。")
+            choice[dest] = data.pop(key)
+    return data
+
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -119,14 +161,14 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_team",
         "title": "Submit one Gemini and Codex exchange",
-        "description": "Submit one action for public or synthetic tasks. One independent assessment, normally one merged-plan check (max 3), separate bounded repair checks and max 2 audits. Gemini selects reviewer and efforts per task. The latest GPT flagship implements declared files only, minimum high effort. Never pass secrets or confidential content. If running, wait via codex_bridge_team_status. If paused, immediately tell the user why and stop dispatch.",
+        "description": "Gemini leads. For user-authorized research, public or synthetic material start with a draft for read-only feedback (writing) or a design for direct implementation (building). Use iterate only for concrete changes in the same session, usually two rounds and never more than three. Deliver at any round with Gemini decisions, checks and important open questions. No separate approval or GPT self-review. Use cancel to end. Report a failed start immediately. See prompt_contract.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conversation": {"type": "string", "description": "Exact active Antigravity conversation ID"},
                 "workdir": {"type": "string", "description": "Absolute working directory in this conversation"},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 45, "default": 15},
-                "request_json": {"type": "string", "description": "One JSON object per prompt_contract.md. Use the newest revision."},
+                "request_json": {"type": "string", "description": REQUEST_HINT},
             },
             "required": ["conversation", "workdir", "request_json"],
             "additionalProperties": False,
@@ -136,7 +178,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_team_status",
         "title": "Current Gemini and Codex exchange",
-        "description": "Read the active conversation's decisions, user steps and verification receipts. Immediately report any user_notice to the user. For a running exchange use wait_seconds=45. Requires the active conversation ID and its workdir.",
+        "description": "Read this task’s current version, feedback and delivery options. Immediately report any user_notice to the user. For a running exchange use wait_seconds=45. Requires the active conversation ID and its workdir.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -208,6 +250,23 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
+        "name": "codex_bridge_app_preview",
+        "title": "Preview the current result",
+        "description": "App-only. Read the selected public draft and artifact locations.",
+        "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                        "required": ["task_id"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_bridge_app_end_iterations",
+        "title": "Finish after the current version",
+        "description": "App-only. Stop future iterations without interrupting a running write.",
+        "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                        "required": ["task_id"], "additionalProperties": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "codex_bridge_app_clear_history",
         "title": "Clear Telemetry History",
         "description": "App-only: clear persisted Codex Bridge telemetry history log (never deletes workspace deliverables).",
@@ -233,7 +292,8 @@ def _safe_task(path: Path) -> dict:
             if not isinstance(wd, str) or not Path(wd).is_absolute():
                 return {}
             root = Path(wd)
-            if private_workspace(root) or private_workspace(root.resolve()):
+            research = task.get("budget_version") == 5 and task.get("research") is True
+            if private_workspace(root, research=research) or private_workspace(root.resolve(), research=research):
                 return {}
         return task
     except (OSError, ValueError, RuntimeError):
@@ -293,6 +353,8 @@ def _issue_previews(blockers: list, privacy: bool) -> list[str]:
         if not isinstance(issue, str) or not issue.strip():
             continue
         try:
+            if re.match(r"^\s*confidential\b", issue, re.I):
+                raise ValueError("Legacy restricted display label.")
             check_shareable(issue)
         except ValueError:
             result.append("此项需在本地核对，原文已隐藏。")
@@ -301,7 +363,107 @@ def _issue_previews(blockers: list, privacy: bool) -> list[str]:
     return result
 
 
+def _permission_summary(record: dict) -> dict | None:
+    access = record.get("permissions")
+    if not isinstance(access, dict) or access.get("sandbox") not in cb.VALID_SANDBOXES:
+        return None
+    count = access.get("additional_count")
+    return {"sandbox": access["sandbox"], "network_access": access.get("network_access") is True,
+            "additional_count": count if type(count) is int and count > 0 else 0,
+            "confirmed": access.get("confirmed") is True}
+
+
+def _studio_summary(task: dict) -> dict:
+    """Expose a bounded, redacted project view, never prompts or session identifiers."""
+    def strings(values, width=180):
+        return [_summary_text(v, width) for v in (values or [])[:24] if isinstance(v, str)]
+
+    def decisions(source):
+        item = source.get("decisions") or {}
+        return {name: strings(item.get(name)) for name in ("accepted", "declined")}
+
+    history = []
+    for entry in task.get("history", [])[-3:]:
+        history.append({
+            "round": entry["round"], "duration": entry.get("duration"), "permissions": _permission_summary(entry),
+            "summary": _summary_text(entry.get("summary"), 360),
+            "ready": entry.get("ready") is True, "decisions": decisions(entry),
+            **{k: strings(entry.get(k)) for k in ("important", "improvements", "optional", "checks", "important_files")},
+            "changes": [{"path": _summary_text(n, 180), "status": _summary_text(str(label), 35)}
+                        for n, label in list((entry.get("changed") or {}).items())[:30]],
+        })
+    last = history[-1] if history else {}
+    models = task.get("models", {})
+    stage = task["stage"]
+    running = bool(task.get("inflight"))
+    closed = task.get("auto_closed") or task.get("stop_requested")
+    return {
+        "budget_version": 5, "task_id": task["task_id"], "route": task["route"], "stage": stage,
+        "running": running, "running_phase": (task.get("inflight") or {}).get("phase"),
+        "workdir_name": _summary_text(Path(task["workdir"]).name, 96),
+        "permissions": _permission_summary(task),
+        "format": _summary_text(task.get("format"), 70), "updated_at": task.get("updated_at", ""),
+        "goal": _summary_text(task.get("goal"), 240), "round": task.get("round", 0) + int(running),
+        "limit": task["limit"], "history": history, "selected_round": task.get("selected_round"),
+        "outcome": task.get("outcome"), "stop_requested": bool(task.get("stop_requested")),
+        "can_stop": stage in {"working", "decide"} and not closed and task["round"] + int(running) < task["limit"],
+        "summary": _summary_text(task.get("presentation") or last.get("summary"), 460),
+        "problem": _summary_text(task.get("problem"), 240), "remaining": strings(task.get("remaining")),
+        "decisions": decisions(task), "checks": strings(task.get("checks")),
+        "outputs": strings(task.get("outputs")), "outputs_count": len(task.get("outputs") or []),
+        "important_files": strings(task.get("important_files")), "resolution": _summary_text(task.get("resolution"), 280),
+        "models": {k: _summary_text(models.get(k), 160) for k in
+                   ("worker", "work_effort", "reviewer", "review_effort", "reason")},
+        "next": NEXT.get(stage, ""), "dual_approved": False,
+    }
+
+
+def _artifact_preview(task_id: str) -> dict:
+    """App-only. Only reveal the selected, recorded output, never an arbitrary file."""
+    if not isinstance(task_id, str) or not re.fullmatch("[a-f0-9]{12}", task_id):
+        raise ValueError("Invalid task.")
+    root = bc.resolve_telemetry_dir(cb.resolve_defaults().get("state_dir"))
+    for folder in _owners(root / "collaboration"):
+        for name in ("active.json", task_id + ".json"):
+            task = _safe_task(folder / name)
+            if task.get("budget_version") != 5 or task.get("task_id") != task_id:
+                continue
+            history = task.get("history") or []
+            number = task.get("selected_round") or len(history)
+            selected = history[number - 1] if number else {}
+            draft = task.get("final_draft") or selected.get("draft") or ""
+            preview = _summary_text(draft, 12000) if draft else ""
+            files = []
+            for rel in (task.get("outputs") or [])[:30]:
+                try:
+                    path = relative_file(Path(task["workdir"]), rel)
+                    check_shareable(str(path))
+                    if path.is_file():
+                        files.append(str(path))
+                except (OSError, ValueError):
+                    continue
+            return {"text": preview, "files": files, "round": number,
+                    "truncated": len(draft) > 12000, "summary": _summary_text(
+                        task.get("presentation") or selected.get("summary"), 800)}
+    raise ValueError("This version is no longer available.")
+
+
+def _end_iterations(task_id):
+    if not isinstance(task_id, str) or not re.fullmatch("[a-f0-9]{12}", task_id):
+        raise ValueError("Invalid task.")
+    root = bc.resolve_telemetry_dir(cb.resolve_defaults().get("state_dir"))
+    for folder in _owners(root / "collaboration"):
+        task = _safe_task(folder / "active.json")
+        if (task.get("task_id") == task_id and task.get("budget_version") == 5
+                and task["stage"] in ("decide", "working")):
+            atomic_json(folder / f"stop-{task_id}.json", {"stop": True})
+            return {"ok": True}
+    raise ValueError("Task already closed or unavailable.")
+
+
 def _task_summary(task: dict) -> dict:
+    if task.get("budget_version") == 5:
+        return _studio_summary(task)
     stage = task.get("stage", "start")
     contract = task.get("contract") or {}
     models = task.get("models") or {}
@@ -336,7 +498,7 @@ def _task_summary(task: dict) -> dict:
     next_step = task.get("next") or NEXT.get(stage, "")
     next_zh = task.get("next") or {
         "agree": "Gemini 核对阻断证据，合并修正方案后交给 GPT 复核。",
-        "verify": "执行环境无法启动 Git Bash，等待 Gemini 在宿主独立复测。",
+        "verify": "执行环境受限，等待 Gemini 在宿主独立复测。",
         "paused": "先解决阻断问题，再由 Gemini 更新任务并恢复协作。",
     }.get(stage)
     if problem and stage != "paused" and previews and problem == previews[0]:
@@ -379,7 +541,29 @@ def _task_summary(task: dict) -> dict:
     }
 
 
-def recent_workflows(directory: Path) -> list[dict]:
+def recent_preflight(directory: Path) -> dict | None:
+    """An uncreated task has no row in the activity log. Only project a short-lived code."""
+    newest = None
+    now = time.time()
+    for owner in _owners(directory / "collaboration"):
+        path = owner / "preflight.json"
+        try:
+            if not path.is_file() or path.stat().st_mtime < now - 601 or path.stat().st_size > 256:
+                continue
+            event = _safe_task(path)
+            code, at = event.get("code"), event.get("at")
+            if not isinstance(code, str) or code not in PREFLIGHT_CODES or type(at) not in (int, float):
+                continue
+            if 0 <= now - at < 600 and (not newest or at > newest["at"]):
+                newest = {"code": code, "at": at}
+        except (OverflowError, OSError, ValueError):
+            continue
+    if newest and newest["code"] in ("preparing", "checking") and now - newest["at"] >= 90:
+        newest["code"] = "waiting"
+    return newest if newest and newest["code"] != "cleared" else None
+
+
+def recent_workflows(directory: Path, *, read_task=_safe_task) -> list[dict]:
     """Expose a bounded projection, including previous tasks in the same conversation."""
     recent = []
 
@@ -399,7 +583,9 @@ def recent_workflows(directory: Path) -> list[dict]:
             return  # One incomplete record must not hide other tasks.
 
     for owner in _owners(directory / "collaboration"):
-        active = _safe_task(owner / "active.json")
+        active = read_task(owner / "active.json")
+        if active.get("budget_version") == 5 and re.fullmatch("[a-f0-9]{12}", str(active.get("task_id"))):
+            active = {**active, "stop_requested": (owner / f"stop-{active['task_id']}.json").is_file()}
         add(active, False)
         if not active.get("task_id"):
             continue
@@ -407,8 +593,8 @@ def recent_workflows(directory: Path) -> list[dict]:
             archive = [p for p in owner.iterdir() if re.fullmatch(r"[0-9a-f]{12}\.json",p.name)
                        and p.stem != active["task_id"] and not p.is_symlink()]
             for path in sorted(archive, key=lambda p: p.lstat().st_mtime_ns, reverse=True)[:4]:
-                prior = _safe_task(path)
-                if prior.get("task_id") == path.stem and prior.get("stage") in {"complete","direct","paused"}:
+                prior = read_task(path)
+                if prior.get("task_id") == path.stem and prior.get("stage") in {"complete","direct","paused","cancelled","interrupted"}:
                     add(prior, True)
         except OSError:
             continue
@@ -416,18 +602,26 @@ def recent_workflows(directory: Path) -> list[dict]:
     return [view for index, (_, view) in enumerate(recent) if index < 5 or view["running"]]
 
 
-def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = None) -> None:
+def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = None, *,
+                   read_task=_safe_task) -> None:
     """Attach the recorded decision and choice for each call, without returning raw conversations."""
     calls = {}
     owners = known_owners if known_owners is not None else {}
+    @lru_cache(maxsize=128)
+    def restricted(workdir, research):
+        path = Path(workdir)
+        return private_workspace(path, research=research) or private_workspace(path.resolve(), research=research)
+
     for row in snapshot["active_calls"] + snapshot["recent_calls"]:
-        if row.get("workdir") and private_workspace(Path(row["workdir"]).resolve()):
+        linked = row.get("workflow") or {}
+        research = linked.get("budget_version") == 5 and linked.get("research") is True
+        if row.get("workdir") and restricted(row["workdir"], research):
             keep = ("call_id", "mode", "phase", "model", "effort", "ok", "status", "started_at", "finished_at", "duration_sec")
             safe = {key: row.get(key) for key in keep}
             row.clear()
             row.update(safe, alias="本地受限任务")
             continue
-        match = re.fullmatch(r"team-([a-f0-9]{12})-(planner|worker|auditor)", str(row.get("alias", "")))
+        match = re.fullmatch(r"team-([a-f0-9]{12})-(planner|worker|auditor|reviewer|builder)", str(row.get("alias", "")))
         if match:
             calls.setdefault(match[1], {})[row["call_id"]] = row
             owner = (row.get("workflow") or {}).get("owner_key")
@@ -447,7 +641,7 @@ def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = 
         if not keys or not re.fullmatch(r"[a-f0-9]{24}", folder.name):
             continue
         for path in [folder / "active.json", *(folder / f"{key}.json" for key in keys)]:
-            task = _safe_task(path)
+            task = read_task(path)
             task_id = task.get("task_id")
             if task_id not in keys or task_id not in calls:
                 continue
@@ -458,6 +652,17 @@ def annotate_calls(snapshot: dict, directory: Path, known_owners: dict | None = 
             owners[task_id] = folder.name
             matched = calls.pop(task_id)
             events = [e for e in task.get("events") or [] if isinstance(e, dict) and e.get("actor") == "GPT"]
+            if summary.get("budget_version") == 5:
+                for row in matched.values():
+                    meta = row.setdefault("workflow", {}) or {}
+                    meta.update(id=task_id, budget_version=5, limit=summary["limit"], goal=summary["goal"],
+                                route=summary["route"], outcome=summary.get("outcome"))
+                    edition = next((v for v in summary["history"] if v["round"] == meta.get("round")), None)
+                    access = (edition or summary).get("permissions")
+                    if access:
+                        meta["permissions"] = access
+                    row["workflow"] = meta
+                continue
             count = audit_round = 0
             indexed = {}
             for event in events:
@@ -496,6 +701,7 @@ class BridgeMonitorService:
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._footprint: tuple[float, Path, dict[str, Any]] | None = None
         self._task_owners: dict[str, str] = {}
+        self._telemetry: bc.BridgeTelemetryStore | None = None
 
     def _dir_size(self, path: Path) -> dict[str, int]:
         if not path.is_dir():
@@ -534,14 +740,26 @@ class BridgeMonitorService:
             pass
         return {"files": files, "bytes": total}
 
+    def _store(self, directory: Path) -> bc.BridgeTelemetryStore:
+        store = self._telemetry
+        if store is None or store.base_dir != directory:
+            store = bc.BridgeTelemetryStore(directory)
+            self._telemetry = store
+            self._task_owners.clear()
+        return store
+
     def get_snapshot(self, limit: int = 40) -> dict[str, Any]:
         defaults = cb.resolve_defaults()
         tel_dir = bc.resolve_telemetry_dir(defaults.get("state_dir"))
-        snap = bc.BridgeTelemetryStore(tel_dir).read_snapshot(limit=limit)
-        snap["workflows"] = recent_workflows(tel_dir)
+        snap = self._store(tel_dir).read_snapshot(limit=limit)
+        # Share the same task revision between the overview and individual
+        # calls, then discard it. Never cache approval across snapshots.
+        read_task = lru_cache(maxsize=128)(_safe_task)
+        snap["workflows"] = recent_workflows(tel_dir, read_task=read_task)
+        snap["preflight"] = recent_preflight(tel_dir)
         if len(self._task_owners) > 500:
             self._task_owners.clear()
-        annotate_calls(snap, tel_dir, self._task_owners)
+        annotate_calls(snap, tel_dir, self._task_owners, read_task=read_task)
         codex_home = bc.get_codex_home()
         now = time.monotonic()
         if self._footprint is None or self._footprint[1] != codex_home or now - self._footprint[0] >= 60:
@@ -563,12 +781,13 @@ class BridgeMonitorService:
         snap["config"] = {
             "model": worker or "(codex default)",
             "effort": "Gemini 按任务选择，执行至少 high",
+            "workflow_version": 5, "max_rounds": 3,
             "min_work_effort": "high",
             "review_model": defaults.get("review_model") or "Gemini 按任务选择",
             "review_effort": defaults.get("review_effort") or "Gemini 按任务选择",
             "max_review_rounds": int(defaults.get("max_review_rounds") or 2),
             "discussion_limit": DISCUSSION_LIMIT,
-            "audit_limit": AUDIT_LIMIT, "repair_limit": REPAIR_LIMIT, "budget_version": 2,
+            "audit_limit": AUDIT_LIMIT, "repair_limit": REPAIR_LIMIT, "budget_version": 5,
             "idle_timeout": int(defaults.get("idle_timeout") if defaults.get("idle_timeout") is not None else 600),
             "sandbox": defaults.get("sandbox") or cb.DEFAULT_SANDBOX,
             "ephemeral": bool(defaults.get("ephemeral")),
@@ -654,7 +873,7 @@ class BridgeMonitorService:
     def clear_history(self) -> dict[str, Any]:
         defaults = cb.resolve_defaults()
         tel_dir = bc.resolve_telemetry_dir(defaults.get("state_dir"))
-        return bc.BridgeTelemetryStore(tel_dir).clear_history()
+        return self._store(tel_dir).clear_history()
 
     def get_workspace_context(self, workdir: str, conversation: str | None = None) -> dict[str, Any]:
         if private_workspace(Path(workdir).resolve()):
@@ -716,11 +935,13 @@ class StdioMcpServer:
     def _live_progress(instance: Collaboration) -> dict | None:
         """Poll only the current task's role, never the last call in a shared workspace."""
         try:
-            if private_workspace(instance.root):
-                return None
             task = _safe_task(instance.path)
+            if private_workspace(instance.root, research=task.get("research") is True):
+                return None
             phase = (task.get("inflight") or {}).get("phase")
             slot = {"consult": "planner", "plan": "planner", "work": "worker", "audit": "auditor"}.get(phase)
+            if task.get("budget_version") == 5 and phase:
+                slot = "builder" if task["route"] == "build" else "reviewer"
             if not slot or task.get("workdir") != str(instance.root):
                 return None
             alias = f"team-{task['task_id']}-{slot}"
@@ -745,21 +966,32 @@ class StdioMcpServer:
         request = SimpleNamespace(conversation=args["conversation"], workdir=args["workdir"], state_dir=None)
         if not Path(request.workdir).is_absolute():
             raise ValueError("Use an absolute workdir from the active workspace.")
-        instance = Collaboration(request, cb)
+        try:
+            instance = Collaboration(request, cb)
+        except (OSError, ValueError):
+            # Only a host-bound directory can receive a notice.
+            if submit and isinstance(request.conversation, str) and request.conversation.strip():
+                folder = bc.resolve_telemetry_dir(cb.resolve_defaults().get("state_dir")) / "collaboration" / digest(request.conversation)[:24]
+                if _safe_task(folder / "binding.json").get("conversation") == request.conversation:
+                    preflight(folder, "workspace")
+            raise
         key = request.conversation
         with self._jobs_lock:
             job = self._jobs.get(key)
             if submit:
-                data = json.loads(args["request_json"])
-                if not isinstance(data, dict):
-                    raise ValueError("request_json must encode one action object.")
+                try:
+                    data = team_request(args)
+                except ValueError:
+                    if not job or job[1].done():
+                        preflight(instance.folder, "request")
+                    raise
                 signature = digest([str(instance.root), data])
                 if job and not job[1].done() and job[0] != signature:
                     raise ValueError("Previous action is running. Check team status instead of queuing more work.")
                 if not job or job[1].done():
                     if len(self._jobs) >= 32:
                         self._jobs = {k: value for k, value in self._jobs.items() if not value[1].done()}
-                    job = (signature, self._pool.submit(instance.handle, data))
+                    job = (signature, self._pool.submit(instance.apply, data))
                     self._jobs[key] = job
         wait = min(45, max(0, int(args.get("wait_seconds", 15 if submit else 0) or 0)))
         if job:
@@ -851,6 +1083,12 @@ class StdioMcpServer:
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
+            if name == "codex_bridge_app_preview":
+                preview = _artifact_preview(args.get("task_id"))
+                return {"content": [{"type": "text", "text": "成果预览"}], "structuredContent": preview}
+            if name == "codex_bridge_app_end_iterations":
+                result = _end_iterations(args.get("task_id"))
+                return {"content": [{"type": "text", "text": "已要求结束后续迭代"}], "structuredContent": result}
             if name == "codex_bridge_status":
                 snap = self.service.get_snapshot(limit=10)
                 active = snap["summary"]["active_count"]
@@ -876,7 +1114,7 @@ class StdioMcpServer:
                 # Antigravity can expose only content[].text to Gemini, omitting structuredContent.
                 worker = cat["bridge_defaults"]["model"] or "unavailable, refresh before implementation"
                 levels = ", ".join(cat["bridge_defaults"]["worker_efforts"]) or "unavailable"
-                lines = [f"Worker = {worker}. Choose work_effort from [{levels}], minimum high.",
+                lines = [REQUEST_HINT, f"Worker = {worker}. Choose work_effort from [{levels}], minimum high.",
                          "Gemini chooses each effort and reviewer per task. Reviewers [supported review efforts]"]
                 for m in cat.get("models") or []:
                     levels = ", ".join(m.get("supported_reasoning_levels") or []) or "unconfirmed"

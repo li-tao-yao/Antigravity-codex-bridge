@@ -56,9 +56,9 @@ SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from team import NEXT, pause_notice
+from team import NEXT
 from team_context import (atomic_json, bind_host, conversation_dir, digest, material_changed,
-                          host_steps, private_workspace, read_json, requires_joint_review, transcript_context)
+                          host_steps, explicit_research_request, preflight, private_workspace, read_json, requires_joint_review, transcript_context)
 
 TEAM_REQUEST = re.compile(r"/codex-bridge\b|双模型(?:协作|讨论|互审|审核)|(?:让|交给|请)\s*(?:GPT|Codex)\s*(?:审|实现|执行|检查)", re.I)
 
@@ -591,121 +591,80 @@ def _short_edit(text: str) -> bool:
                               r"reword (?:this|the) (?:sentence|title)", text, re.I))
 
 
-def _pause_alert(binding, task, folder, stopping):
-    """Notify once per pause. A silent final answer gets one Stop reminder."""
-    note = pause_notice(task)
-    marker = folder / ("pause-stop.json" if stopping else "pause-guide.json")
-    signature = digest([task.get("turn"), task.get("revision"), task.get("task_id")])
-    if read_json(marker).get("sig") == signature:
-        return {}
-    message = ("[codex-bridge] " + note["user_notice"]
-               + " 立即向用户简要说明暂停发生在哪一步、实际影响和下一步。不得声称双审通过，"
-                 "不得重开 Codex 或用外部脚本代替未完成的验收。")
-    if stopping:
-        last = ""
-        for step in host_steps(binding):
-            if step.get("type") == "USER_INPUT":
-                last = ""
-            if step.get("type") == "PLANNER_RESPONSE" and not step.get("tool_calls"):
-                last = str(step.get("content") or "")
-        disclosed = re.search(
-            r"(?:协作|双审|复核|审核|验收|流程|任务).{0,20}(?:已暂停|中断|未(?:获|能|完成|通过))"
-            r"|(?:尚未|没有|未)(?:通过|完成|获得)(?:双方|两方|共同|双审|双模型)"
-            r"|(?:workflow|collaboration|review|task) (?:is |was )?paused|not (?:jointly )?approved", last, re.I)
-        contradiction = re.search(r"暂停.{0,6}解除|(?:双审|双方|双方验收|双方复核|两方)(?:均|都|已|全部|已全部)*通过"
-                                  r"|全部(?:已)?修复|jointly approved|pause lifted", last, re.I)
-        if disclosed and not contradiction:
-            return {}
-        atomic_json(marker, {"sig": signature})
-        return {"decision": "continue", "reason": message}
-    atomic_json(marker, {"sig": signature})
-    steps = [{"systemMessage": {"systemMessage": message}}]
-    # The desktop displays errorMessage directly. Headless -p interprets it as a failed CLI run.
-    desktop = Path.home() / ".gemini" / "antigravity" / "brain"
-    if Path(binding["artifact_dir"]).parent == desktop and note["pause_kind"] in {"privacy", "interrupted"}:
-        steps.insert(0, {"errorMessage": {"userMessage": note["user_notice"]}})
-    return {"injectSteps": steps}
-
-
 def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | None:
+    """Guide the current host turn without restarting a closed exchange."""
     binding = bind_host(payload)
     if not binding:
         return None
     cid = binding["conversation"]
     folder = conversation_dir(cid)
     task = read_json(folder / "active.json")
-    user_input = str(payload.get("lastUserInput") or "")
-    if not user_input:
-        user_input, _ = _turn_request(payload, task)
-    explicit = TEAM_REQUEST.search(user_input) or requires_joint_review(user_input)
-    active = bool(task and task["stage"] not in ("direct", "complete", "paused"))
-    if not active and not explicit and task.get("stage") != "paused":
-        # Keep another conversation's board, pending actions and thread aliases out of this chat.
+    if task.get("budget_version") != 5:
+        task = {}
+    message = str(payload.get("lastUserInput") or "")
+    explicit = TEAM_REQUEST.search(message) or explicit_research_request(message)
+    active = task.get("stage") in {"working", "decide", "interrupted"}
+    if not active and not explicit and not task:
         return {} if Path(binding["transcript"]).is_file() else None
-    root = Path(task["workdir"] if task else binding["roots"][0])
-    if private_workspace(root) or any(private_workspace(Path(w)) for w in binding["roots"]):
-        if stopping or payload.get("invocationNum"):
+    research = explicit_research_request(message) or (active and task.get("research") is True)
+    shareable = [root for root in binding["roots"] if not private_workspace(Path(root), research=research)]
+    if not shareable or (active and task.get("workdir") and private_workspace(Path(task["workdir"]), research=research)):
+        if stopping or not explicit or payload.get("invocationNum"):
             return {}
-        note = "当前工作区仅限本地。禁止将材料、摘录、数据和改写交给云端模型。说明未做外部复核。"
-        return {"injectSteps": [{"systemMessage": {"systemMessage": note}}]}
-    if not active and task.get("stage") != "paused" and _short_edit(user_input):
-        if stopping or payload.get("invocationNum"):
-            return {}
-        note = ("[codex-bridge] 若只改眼前的一句话，保留原意，直接给成稿。无需查状态、登记任务、"
-                "读取工具说明、写账本或调用 GPT。若还需核查事实或双审则按协作流程继续。")
-        return {"injectSteps": [{"systemMessage": {"systemMessage": note}}]}
-    checkpoint = -1
+        preflight(folder, "workspace")
+        return {"injectSteps": [{"systemMessage": {"systemMessage":
+            "本项目仅在本地处理，不得向 Codex 发送内容。说明可在本地完成的部分。"}}]}
     try:
         turns, checkpoint = transcript_context(binding)
         turn = digest([max(turns), turns[max(turns)]])
+        message = message or turns[max(turns)]
     except (OSError, ValueError):
-        turn = digest([payload.get("lastUserInput"), payload.get("initialNumSteps")])
+        turn, checkpoint = digest(message), -1
     current = task.get("turn") == turn
-    if current and task.get("stage") == "paused":
-        return _pause_alert(binding, task, folder, stopping)
-    if not active and not explicit:
+    if task and current and not active and not task.get("auto_closed"):
         return {}
-    if current and task.get("stage") == "direct":
+    if not active and not current and not (TEAM_REQUEST.search(message) or explicit_research_request(message)):
         return {}
-    if current and task.get("stage") == "complete":
-        changed = material_changed(root, task["snapshot"]) or material_changed(root, task["contract"]["inputs"])
-        if not changed:
+    if not active and not current and _short_edit(message):
+        if stopping:
             return {}
-        next_step = "Approved files changed. Reinspect and re-audit before presenting them."
-    elif active and not current:
-        next_step = "User changed the task. Use amend with the latest instructions and relevant earlier user steps."
-    else:
-        next_step = NEXT[task["stage"]] if active else NEXT["start"]
-    revision = task.get("revision", "") if active or current else ""
-    if task.get("inflight"):
-        next_step = "A call is in flight. Wait for it or reconcile an interrupted run. Never submit it twice."
+        return {"injectSteps": [{"systemMessage": {"systemMessage": "仅改一句时 Gemini 直接给成稿，无需调用工具或登记任务。"}}]}
+    # Never re-open a completed task or require a second GPT opinion.
+    if stopping and (not active or not current):
+        if read_json(folder / "preflight.json").get("code") == "preparing":
+            preflight(folder, "not_sent")
+        return {}
+    step = NEXT.get(task.get("stage"), NEXT["start"]) if active else NEXT["start"]
+    if task and (folder / ("stop-" + task["task_id"] + ".json")).is_file() and (current or active):
+        step = "用户已要求结束迭代，检查已有版本并交付。"
+    if task.get("auto_closed") and current:
+        step = "已经到最后一轮。直接交付最佳版本，可用 deliver 补记人工判断，不再派工。"
+    if active and not current:
+        step = "用户有新指令。延续原目标用 iterate，确实换任务才 cancel。"
     marker = folder / ("stop.json" if stopping else "guide.json")
-    sig = digest([turn, revision, next_step, checkpoint] if not stopping else [turn])
-    previous = read_json(marker)
-    if previous.get("sig") == sig:
+    signature = digest([turn, "finish"] if stopping else [turn, task.get("revision"), step, checkpoint])
+    if read_json(marker).get("sig") == signature:
         return {}
-    same_window = previous.get("turn") == turn and previous.get("checkpoint") == checkpoint
-    if not stopping and task.get("inflight") and same_window:
-        return {}
-    atomic_json(marker, {"sig": sig, "turn": turn, "checkpoint": checkpoint})
-    if not active and not current and len(binding["roots"]) > 1:
-        root = Path(binding["roots"][0])
-    command = f'python "{SCRIPTS_DIR / "codex_bridge.py"}" team --workdir "{root}" --conversation "{cid}"'
-    note = (f"[codex-bridge team] 当前任务由 Gemini 主控和最终表达。{next_step}\n"
-            f"请读 {SCRIPTS_DIR.parent / 'SKILL.md'}。首选 MCP codex-bridge_monitor，"
-            f"conversation={cid}，workdir={root}。codex_bridge_team 提交 request_json，"
-            f"codex_bridge_team_status 等待结果（wait_seconds=45）。revision={revision or 'new'}。"
-            f"CLI 兼容状态命令 {command}\n"
-            "简单任务直接完成。需要合作时核对原话、选模型和深度、先独立讨论。"
-            "只有 dual_approved=true 才能宣称共同通过，暂停立即告知。勿用旧 run/review、codex exec 或脚本绕过。")
-    if len(binding["roots"]) > 1:
-        note += " 当前多目录项目可用根目录：" + "、".join(binding["roots"]) + "。按目标仓库显式指定 workdir，逐仓验收。不要默认使用首个目录。"
+    atomic_json(marker, {"sig": signature})
+    if not stopping and explicit and not current and not active and not payload.get("invocationNum"):
+        preflight(folder, "preparing")
     if stopping:
-        return {"decision": "continue", "reason": f"{GATE_MARKER} {note}"}
-    if same_window:
-        note = f"[codex-bridge team] {next_step} revision={revision or 'new'}."
-    elif active and checkpoint >= 0:
-        note += " 压缩后先用当前会话的 team_status 核对需求、未决事项和阶段，勿重复派工。"
+        return {"decision": "continue", "reason": f"{GATE_MARKER} 收尾提醒仅一次。若有可用成果请现在交付，"
+                "未验证部分讲清影响。仅当调用仍运行时等结果。不要重启、补审批或为建议继续派工。"}
+    root = task["workdir"] if active else shareable[0]
+    note = (f"[codex-bridge v5] {step} 当前 conversation={cid}，workdir={root}。"
+            f"请遵守 {SCRIPTS_DIR.parent / 'SKILL.md'}。首选 codex-bridge_monitor 的 codex_bridge_team。"
+            "外层只传 conversation、workdir、wait_seconds、request_json。action、mode、models 等全部写在 request_json 字符串里面。"
+            "start 直接提交初稿或设计，iterate 续做，deliver 交付。只用一个 GPT 会话。"
+            "未派工时立即告诉用户卡在哪里和下一步，不要声称 GPT 已参与。"
+            "运行中用 codex_bridge_team_status 等待 45 秒，禁止重复派工。"
+            "本轮涉及原稿、关键代码或配置时先向用户说明。不要在工作区或父目录创建记忆占位文件。以成果和实测为主。")
+    if research and any(private_workspace(Path(root)) for root in shareable):
+        note += " 用户主动发起科研协作，start 时用 sharing=research，仅传本任务相关材料。"
+    if len(shareable) > 1:
+        note += " 可用绑定目录：" + "、".join(shareable) + "。按实际项目选择 workdir，实施时自动带入同会话的可用目录。"
+    if len(shareable) != len(binding["roots"]):
+        note += " 已排除受保护目录，勿将其中内容转交 GPT。"
     return {"injectSteps": [{"systemMessage": {"systemMessage": note}}]}
 
 
@@ -1227,6 +1186,8 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             params = args
         if not isinstance(params, dict) or _unquote_arg(params.get("conversation")) != payload.get("conversationId"):
+            if payload.get("conversationId"):
+                preflight(conversation_dir(payload["conversationId"]), "request")
             return {"decision": "deny", "reason": "Use the active Antigravity conversation ID for this exchange."}
         if not bind_host(payload):
             return {"decision": "deny", "reason": "Missing active host binding. Reopen the task in its original workspace."}
@@ -1237,7 +1198,7 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         task = read_json(conversation_dir(cid) / "active.json")
         text, fingerprint = _turn_request(payload, task)
         requested = TEAM_REQUEST.search(text) or requires_joint_review(text)
-        managed = task.get("stage") in ("agree", "work", "verify", "audit", "finish", "start")
+        managed = task.get("stage") in ("working", "decide", "interrupted")
         if task.get("stage") == "paused":
             managed = fingerprint is None or task.get("turn") == fingerprint
         if (requested or managed) and _separate_dispatch(cmdline, payload):
@@ -1613,7 +1574,7 @@ def handle_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
         pass
 
     guide = _team_guide(payload, stopping=True)
-    if guide:
+    if guide is not None:
         return guide
     transcript_path = payload.get("transcriptPath")
     if not isinstance(transcript_path, str) or not transcript_path.strip():

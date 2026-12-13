@@ -1,72 +1,110 @@
-# Antigravity Codex Bridge (`codex-bridge`)
+<div align="center">
 
-[English](README.md) | [简体中文](README_CN.md)
+# Antigravity-codex-bridge
 
-Gemini owns user intent, planning, writing, inspection and presentation. Codex contributes an independent assessment, scoped technical work and read-only review.
+**面向 Google Antigravity 的 Gemini × GPT 双模型协作插件（v5.0）**<br/>
+*Gemini-led dual-model collaboration plugin for Google Antigravity: read-only GPT peer review or latest-flagship execution in 1–3 rounds.*
 
----
+**简体中文** · [English](README_EN.md) · [Gemini 协作规范](skills/codex-bridge/SKILL.md) · [协作协议示例](skills/codex-bridge/references/prompt_contract.md)
 
-## Desktop workflow
+![Version](https://img.shields.io/badge/version-v5.0.0-007761?style=flat-square)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
+![Dependencies](https://img.shields.io/badge/runtime%20deps-zero-2ea44f?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)
 
-Version 4.3.0 adds a task picker, compact goals, blocker summaries and visible stale quota warnings. A failed quota lookup does not stop a task. The monitor caches valid readings for up to five minutes during a transient outage, until the first window resets.
-
-The monitor uses end-to-end call time and separates material preparation overhead from Codex command time. Git and catalog checks use independent input handles. User requests are addressed to Gemini by default, so quoted second-person instructions retain their original recipient.
-
-During collaboration, the command hook distinguishes ordinary searches from a separate Codex invocation. On Windows with PowerShell 7 in the standard installation directory, the hook reads command structure with the local ParseInput API. Proposed commands are passed as inert text. A portable tokenizer is available when native parsing is unavailable. Aliases, dynamic code, other shells and arbitrary wrappers have limited coverage. Rely on host permissions and the operating system sandbox for access control.
-
-Version 4.2.0 introduced a five-step progress view to Codex Status. A paused task shows the reason, the next action and its approval state together. Open the evidence section to check the actual models, source turns and retest. Codex Monitor groups timed calls by phase, with filters for changes and failures. The screenshots use synthetic data.
-
-![Codex Monitor with a completed example](docs/dashboard.png)
-
-[Open the dark sidebar with a paused example](docs/sidebar.png)
-
-The bridge surfaces pauses before delivery, preserves redacted rejection feedback, and lets Gemini independently verify an isolated Windows Git Bash startup failure without reopening the plan. The monitor checks artifact freshness and shows receipt evidence.
-
-GPT gives one independent assessment. A merged plan normally needs one review, with at most three for substantive disagreements. Repair proposals have a separate limit of two, and final audits have a limit of two. A rejection still requires an agreed fix, a retest and explicit approval from each side. Older activity entries retain the original counters.
-
-For two repositories, use Project Settings → Folders → Add Folder and start a fresh conversation. Choose the actual repository as workdir. Finish one root before moving to another, and keep local-only folders separate. Submit waits up to 15 seconds by default. Use team status with wait_seconds=45 while running.
-
-The installed plugin exposes `codex_bridge_team` and `codex_bridge_team_status` through the `monitor` MCP service. Use the first tool for a single exchange and the second to wait or resume. Native host permissions apply. On Windows the bridge passes `features.prefer_mxc=true` to sandboxed Codex processes so that the CLI selects the supported backend under the existing policy.
-
-Use `/codex-bridge` with a natural-language request. Gemini handles routine work directly. For a rigorous text task Gemini writes the draft and GPT reviews it read-only. For engineering work, the two models first propose approaches independently. Gemini resolves disagreements and GPT checks the exact plan before an Astra worker may edit files.
-
-The `team` command binds each exchange to the current Antigravity conversation and its selected user steps. It records the plan, feedback, model choices, completed host reads, the agreed verification command and artifact hashes. Rejection reopens negotiation. A changed input, changed artifact or new user instruction invalidates previous approval. Gemini gives the final answer. Only `dual_approved=true` on the current version denotes joint acceptance. A Stop reminder cannot judge prose or retract a message.
-
-The worker requires the latest visible stable GPT flagship (currently GPT-6.3 Astra) and refreshes the CLI catalog before each implementation. If availability cannot be verified, work stays pending. Gemini chooses the reviewer and both GPT effort levels per task. The worker requires at least `high`, including resumed work. Reviews retain their independent effort selection. Codex Status and Codex Monitor show the phase, model, effort, decision and selection rationale. [Exchange format and examples](skills/codex-bridge/references/prompt_contract.md)
-
-Use only public or synthetic workspaces cleared for cloud processing. A `.codex-bridge-local-only` marker prevents bridge dispatch for that directory and its children. Keep private data and unpublished research local. State and receipts live under `collaboration/` in the bridge state directory. The existing low-level commands below remain available. Joint acceptance requires the host hooks and the team entry point.
-
-Design references include [PAL consensus](https://github.com/BeehiveInnovations/pal-mcp-server/blob/main/docs/tools/consensus.md), [CodexMCP](https://github.com/GuDaStudio/codexmcp), [Gemini Consultant](https://github.com/amu3dev/gemini-consultant-mcp) and [Antigravity Codex MCP](https://github.com/poliucode/antigravity-codex-mcp).
-
-## Prerequisites
-
-1. **Antigravity** (IDE or `agy` CLI)
-2. **Codex CLI** installed and logged in (`codex login status` -> `Logged in using ChatGPT` or API key)
-3. **Python 3.10+** (standard library only; no `pip install` needed)
+</div>
 
 ---
 
-## Installation
+## 为什么做 v5.0？
 
-### Option 1: Install as an Antigravity Plugin (Recommended)
+很多多模型协作工作流容易把时间浪费在反复审批方案、模型互相打分和无休止的来回拉锯上。**Antigravity-codex-bridge v5.0** 回归一个朴素原则——**以最终成果为中心，由 Gemini 主导全局，让 GPT 在最擅长的环节出手**：
+
+- **明确分工，不走形式**：简单修改 Gemini 直接完成；写作与方案类任务走 **只读审阅（`writing`）**，代码、计算、前端与可视化类任务走 **最新旗舰直接实现（`building`）**，彻底取消“会前盲评、方案表决、GPT 审自己、双签卡死”。
+- **单会话、快收口**：每个任务只续用 1 个 Codex 会话，通常 **1–2 轮**、硬上限 **3 轮**，达标即可提前交付，绝不死循环消耗额度。
+- **自动跟进最新 GPT 旗舰 + 按难度动态选档**：技术实施自动从本机 Codex 模型目录解析当前最新旗舰（最低 `high`，可随复杂度动态升档至 `xhigh` / `max` / `ultra` / `persistent`）；审阅模型与思考强度由 Gemini 按任务难度自主选择。
+- **高区分度可视化状态看板**：配套零依赖单文件 MCP Apps 面板——右侧边栏 **Codex Status** 与全屏 **Codex Monitor**，半秒看清状态、模型/档位、实际权限、核心结论、待关注风险与双方取舍。
+- **安全可控且不误拦日常工作**：支持科研目录 `/codex-bridge` 主动授权、按目录分级配置联网或完全本地访问、同会话多绑定目录自动协作；硬拦截聚焦真实凭据、私密文件与明确本地禁令，不再误伤正常规则讨论。
+
+---
+
+## 看板实拍预览
+
+<table>
+  <tr>
+    <td width="34%" valign="top">
+      <strong>右侧状态栏（Codex Status）</strong><br/>
+      <sub>置顶模型/档位与实际权限条、翡翠结论卡、采纳/保留分色对照与独立收纳抽屉</sub>
+      <p></p>
+      <img src="docs/sidebar.png" alt="Codex Status 侧边栏预览" width="100%" />
+    </td>
+    <td width="66%" valign="top">
+      <strong>全屏协作与额度看板（Codex Monitor）</strong><br/>
+      <sub>汇总任务进度、官方订阅剩余额度、分阶段耗时分布与可展开调用历史</sub>
+      <p></p>
+      <img src="docs/dashboard.png" alt="Codex Monitor 全屏看板预览" width="100%" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## 协作流程与分工
+
+```mermaid
+flowchart LR
+    U["用户需求 (/codex-bridge)"] --> G["Gemini 理解意图与分流"]
+    G -->|"简单问答 / 局部润色"| D["Gemini 直接完成并交付"]
+    G -->|"writing · 写作 / 论文 / 展板 / 方案"| W1["Gemini 写初稿"] --> W2["GPT 只读审阅<br/>(区分重要问题 / 建议 / 偏好)"] --> W3["Gemini 自主取舍<br/>(1–3 轮收口)"] --> OUT["交付成稿与依据"]
+    G -->|"building · 代码 / 算法 / 前端 / 数据 / 动画"| B1["Gemini 定设计与验收标准"] --> B2["GPT 最新旗舰直接实现与自测<br/>(≥ high · 可用子智能体 · 多绑定目录)"] --> B3["Gemini 实测验看<br/>(复算 / 运行 / 浏览器实操)"] --> OUT
+```
+
+| 任务场景 | 推荐分工 | 实际体验 |
+| :--- | :--- | :--- |
+| 简单问答、单句润色、纯审美偏好 | **Gemini 直接处理** | 不启动外部调用，零额外等待 |
+| 论文、审稿回复、科普展板、研究方案 | **`writing`（GPT 只读审阅）** | Gemini 先给初稿 → GPT 只读核查逻辑、数字与遗漏 → Gemini 自主决定采纳或保留原方案，满意即交付 |
+| 科学计算、数据处理、前端工作台、动画渲染 | **`building`（GPT 旗舰实施）** | Gemini 出设计与验收标准 → GPT 最新旗舰直接写代码并自测 → **0 次 GPT 自审**，由 Gemini 亲自运行/打开浏览器验看后交付 |
+
+### 直接可用的开场示例
+
+```text
+/codex-bridge 先为科普展板起草一段钢轨超声相控阵原理解说，请 GPT 只读检查物理公式与逻辑跳跃。你自主决定采纳哪些建议，最多两轮，给我最终成稿。
+```
+
+```text
+/codex-bridge 用虚构模拟数据做一个单页超声 A-scan 波形分析教学工作台。你设计仪器质感界面与交互，交给最新 GPT 旗舰实现并自测，最后你亲自在浏览器里操作验看再交付。
+```
+
+---
+
+## 环境要求与安装
+
+### 环境要求
+
+1. **Google Antigravity**（桌面端或 `agy` CLI）
+2. 本机已安装并登录 **Codex CLI**（运行 `codex login status` 确认已登录 ChatGPT 订阅或配置好认证）
+3. **Python 3.10+**（纯标准库运行，**零第三方 Python 依赖**）
+
+### 方式一：安装为 Antigravity 全局插件（推荐）
 
 ```bash
-# Clone the repository
 git clone https://github.com/li-tao-yao/Antigravity-codex-bridge.git
 cd Antigravity-codex-bridge
 
-# Install as a global Antigravity plugin (~/.gemini/config/plugins/codex-bridge)
+# 安装至 ~/.gemini/config/plugins/codex-bridge（插件显示名：Antigravity-codex-bridge）
 python scripts/install_global.py --mode plugin --force
 ```
 
-Or validate & install directly with `agy`:
+也可以使用 `agy` CLI 校验并安装：
 
 ```bash
 agy plugin validate --strict .
 agy plugin install .
 ```
 
-### Option 2: Install as a Standalone Global Skill
+> 说明：遵循 Antigravity 插件规范，`plugin.json` 中展示名 `displayName` 为 **`Antigravity-codex-bridge`**，底层唯一键 `name` 与斜杠命令保留小写 **`codex-bridge` / `/codex-bridge`**，既统一项目展示名称，又保持命令输入简短与兼容性。安装或升级后请**完全退出并重启 Antigravity** 使新版面板与钩子生效。
+
+### 方式二：安装为独立全局 Skill
 
 ```bash
 python scripts/install_global.py --mode skill --force
@@ -74,119 +112,90 @@ python scripts/install_global.py --mode skill --force
 
 ---
 
-## Configuration (CLI Flags > Env Vars > `~/.codex-bridge.json` > Codex Default)
+## 权限、多目录与隐私边界
 
-No personal model or hardware defaults are hardcoded in this repository. By default, omitting `--model` and `--effort` delegates cleanly to your existing `~/.codex/config.toml`.
+### 1. 分级实施权限（保底线、放生产力）
 
-### Environment Variables
+- **`writing` 审阅模式**：始终强制 `read-only`、无联网、不附加可写目录，绝不改动原稿。
+- **`building` 实施模式**：默认采用 `workspace-write`（工作区写入、无联网），并自动将同一 Antigravity 对话中其他符合条件的已绑定目录通过 `--add-dir` 带入协作；允许 GPT 在单轮内按需使用子智能体并行调研、实现与验证。
+- **按需扩展联网或完全访问**：通过本机全局配置 `~/.codex-bridge.json` 或单个项目根目录的 `.codex-bridge.json` 灵活放开（优先级：**环境变量 > 主工作目录 `.codex-bridge.json` > 用户主目录 `~/.codex-bridge.json` > 内置默认**）。看板会明确区分**派工权限**与运行记录核实后的**实际权限**。
 
-| Variable | Description | Example |
-| :--- | :--- | :--- |
-| `CODEX_BRIDGE_MODEL` | Default Codex executor model slug | `latest-flagship` |
-| `CODEX_BRIDGE_EFFORT` | Default executor reasoning effort (`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`) | `xhigh` |
-| `CODEX_BRIDGE_REVIEW_MODEL` | Optional dedicated model for `review` audits (falls back to `MODEL`) | `gpt-6.2-sol` |
-| `CODEX_BRIDGE_REVIEW_EFFORT` | Optional reasoning effort for `review` audits (falls back to `EFFORT`) | `high` |
-| `CODEX_BRIDGE_MAX_REVIEW_ROUNDS` | Max revision rounds before warning to escalate (default `2`) | `2` |
-| `CODEX_BRIDGE_IDLE_TIMEOUT` | Stall watchdog in seconds (default `600`; resets on every live event; `0` disables) | `600` |
-| `CODEX_BRIDGE_SANDBOX` | Default sandbox (`read-only`/`workspace-write`/`danger-full-access`) | `workspace-write` |
-| `CODEX_BRIDGE_APPROVAL` | Approval policy inside sandbox (default `never`) | `never` |
-| `CODEX_BRIDGE_EPHEMERAL` | Set `1`/`true` only for throwaway one-shots (default `false` to preserve `resume` context) | `0` |
-| `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES` | Set `1`/`true` to auto-delete intermediate raw images in `$CODEX_HOME/generated_images/<id>` after successful turns | `1` |
-| `CODEX_BRIDGE_STATE_DIR` | Store `.codex-bridge` run logs outside clean deliverable folders | `/tmp/codex-bridge-state` |
-| `CODEX_BRIDGE_NO_INHERIT_PATH` | Set `1`/`true` to disable forwarding host `PATH` into Codex sandbox | `0` |
-| `CODEX_BRIDGE_CODEX_BIN` | Explicit path to `codex` binary | `/opt/homebrew/bin/codex` |
-
-### Optional Machine-Local Defaults (`~/.codex-bridge.json`)
-
-Create `~/.codex-bridge.json` (outside any git repo) to persist your personal defaults across shells:
+#### 推荐的本机全局配置（`~/.codex-bridge.json`，不提交 Git）
 
 ```json
 {
   "model": "latest-flagship",
-  "max_review_rounds": 2,
   "sandbox": "workspace-write",
+  "network_access": true,
+  "approval": "never",
   "ephemeral": false,
-  "prune_generated_images": true
+  "prune_generated_images": false
 }
 ```
 
----
+- 保持 `workspace-write` 文件系统隔离，同时开启 `network_access: true` 方便 `building` 装包、查公开文档和本地服务自测；
+- 将 `prune_generated_images` 设为 `false` 可保留 `$CODEX_HOME/generated_images/` 中生成的图片缓存（若只需省磁盘空间，可按需改为 `true`）；
+- 若某个可信研发项目确需本机浏览器或跨盘工具链，可在该项目目录单独放置 `.codex-bridge.json` 写入 `{"sandbox": "danger-full-access"}`；若某个敏感目录不想联网，放 `{"network_access": false}` 即可单独关闭。
 
-## Low-level CLI examples
+### 2. 隐私与防误拦机制
 
-### Verify Environment
+- **硬防线**：始终拦截真实凭据/密钥赋值（`API_KEY=...`、`Bearer ...`、私钥块）、私密文件（`.env*`、`.pem`、`.key`、`credentials.json`）以及带 `.codex-bridge-local-only` 标记的本地专用目录。
+- **科研目录按需授权**：位于 `论文`、`专利`、`manuscripts`、`patents` 等目录时，普通聊天不会外发；只有用户主动输入 `/codex-bridge` 时，Gemini 才会附带 `sharing=research` 派工。
+- **自然语言零误伤**：日常讨论“保密规则”“禁止上传原图”“密码校验”或引号内举例均可正常协作；只有明确针对本次对话/AI 的发送禁令（例如独立写一句“本次仅限本地”或“这段不要发给 GPT”）才会被拦截，并在看板提示未派工原因（不泄露原话）。
 
-```bash
-python skills/codex-bridge/scripts/codex_bridge.py doctor
-```
+### 3. 常用环境变量
 
-### Run, Resume, Fork & Cleanup
-
-**macOS / Linux (Bash/Zsh):**
-
-```bash
-# 1. Start a multi-turn task
-python skills/codex-bridge/scripts/codex_bridge.py run \
-  --workdir /path/to/project \
-  --name sim-01 \
-  --prompt "Fit data.csv with single and double exponential decay models and compare AIC/BIC."
-
-# 2. Iterate on the same Codex session with feedback
-python skills/codex-bridge/scripts/codex_bridge.py resume \
-  --workdir /path/to/project \
-  --session sim-01 \
-  --prompt "Trim the first 5 ms of noise, re-fit, and plot residuals."
-
-# 3. Fork a parallel comparison branch
-python skills/codex-bridge/scripts/codex_bridge.py fork \
-  --workdir /path/to/project \
-  --session sim-01 \
-  --new-name sim-01-huber \
-  --prompt "Re-run using Huber robust loss and compare fitted decay constants."
-
-# 4. Read-only two-tier technical audit (blocking vs advisory)
-python skills/codex-bridge/scripts/codex_bridge.py review \
-  --workdir /path/to/project \
-  --name plan-audit \
-  --prompt "Audit the proposed API contract and recent git diff for provable blocking defects."
-```
-
-**Windows (PowerShell 7):**
-
-```powershell
-# Start a one-off task with clean C-drive cache control
-python skills/codex-bridge/scripts/codex_bridge.py run `
-  --workdir "D:\projects\sim" `
-  --name "quick-fig" `
-  --ephemeral `
-  --prune-generated-images `
-  --prompt-file "task.md"
-
-# Preview and clean cached Codex artifacts for bridge-tracked sessions
-python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\projects\sim" --include-sessions
-python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "D:\projects\sim" --include-sessions --apply
-```
-
----
-
-## Where Files Are Stored (Cache & Disk Footprint Guide)
-
-| Location | Contents | How to Minimize / Control |
+| 环境变量 | 说明 | 示例 |
 | :--- | :--- | :--- |
-| `<workdir>/` | Final scripts, datasets, and figures produced by Codex | Your deliverables |
-| `<workdir>/.codex-bridge/` (or `--state-dir`) | Lightweight text logs (`sessions.json`, `prompt.md`, `events.jsonl`, `result.json`) | Pass `--state-dir` to keep deliverable directories spotless |
-| `$CODEX_HOME/sessions/` (`~/.codex/sessions/`) | Full Codex session rollouts (required for multi-turn `resume` quality) | Keep enabled by default (`ephemeral: false`); clean old sessions on demand via `cleanup --include-sessions --apply` |
-| `$CODEX_HOME/generated_images/<id>/` | Raw intermediate renders from Codex's native `image_generation` tool | Pass `--prune-generated-images` (or set `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES=1`) |
+| `CODEX_BRIDGE_SANDBOX` | 覆盖实施沙箱（`read-only` / `workspace-write` / `danger-full-access`） | `workspace-write` |
+| `CODEX_BRIDGE_NETWORK_ACCESS` | 覆盖 `workspace-write` 下的沙箱联网权限（`true` / `false`） | `true` |
+| `CODEX_BRIDGE_APPROVAL` | 沙箱审批策略（非交互后台运行请保持 `never`） | `never` |
+| `CODEX_BRIDGE_MODEL` | 底层 CLI 默认执行策略（完整团队实施固定自动解析最新旗舰） | `latest-flagship` |
+| `CODEX_BRIDGE_EFFORT` | 底层 CLI 默认思考强度（`low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent`） | `high` |
+| `CODEX_BRIDGE_IDLE_TIMEOUT` | 假死看门狗秒数（默认 `600`，有实时事件自动续期；`0` 为关闭） | `600` |
+| `CODEX_BRIDGE_EPHEMERAL` | 设为 `true` 则不保存续聊会话（默认 `false`，推荐保持以支持多轮续聊） | `false` |
+| `CODEX_BRIDGE_PRUNE_GENERATED_IMAGES` | 设为 `true` 时在任务成功后自动清理 `$CODEX_HOME/generated_images/<id>` 中间缓存 | `false` |
+| `CODEX_BRIDGE_STATE_DIR` | 将运行态与事件日志集中存放到项目仓库外 | `D:\cache\codex-bridge` |
+| `CODEX_BRIDGE_CODEX_BIN` | 手动指定 `codex` 可执行文件路径 | `/opt/homebrew/bin/codex` |
 
 ---
 
-## Development & Tests
+## 底层 CLI 诊断与缓存管理
+
+日常协作直接使用 `/codex-bridge` 即可；如需单独排查环境或清理旧会话缓存，可使用底层脚本：
 
 ```bash
+# 1. 环境、登录与模型目录自检
+python skills/codex-bridge/scripts/codex_bridge.py doctor
+
+# 2. 预览并清理当前工作区追踪的旧 Codex 会话缓存
+python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "/path/to/project" --include-sessions
+python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "/path/to/project" --include-sessions --apply
+```
+
+| 存储位置 | 存放内容 | 管理建议 |
+| :--- | :--- | :--- |
+| `<workdir>/` | 实际产出的代码、数据、文档与页面 | 你的正式成果文件 |
+| `<workdir>/.codex-bridge/`（或 `state_dir`） | 会话索引、事件日志（≥ 8 KiB 自动无损 gzip 压缩）与小文件版本快照 | 建议配置统一 `state_dir`，保持业务目录干净 |
+| `$CODEX_HOME/sessions/` | Codex 原生续聊上下文 | 默认保留（`ephemeral: false`），需要时用 `cleanup` 按需清理 |
+| `$CODEX_HOME/generated_images/` | Codex 生图工具产生的图像缓存 | 需要保留生成图时保持 `prune_generated_images: false` |
+
+---
+
+## 开发、测试与打包
+
+```bash
+# 运行 Python 全量单元测试
 python -m unittest discover -s tests -v
+
+# 重新构建离线单文件看板 UI 并运行前端渲染单测
+cd ui && npm run build && cd ..
+node --test ui/tests/render.test.mjs
+
+# Antigravity 严格插件校验
 agy plugin validate --strict .
 ```
 
-## License
+## 开源协议
 
 [MIT](LICENSE)

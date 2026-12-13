@@ -1,3 +1,4 @@
+import { renderStudio } from "./studio";
 import {
   CallRecord,
   FileChange,
@@ -23,6 +24,7 @@ import {
   humanizeSteps,
   isTimedOutCall,
   normalizePhase,
+  permissionLabel,
 } from "./shared";
 
 const ICO_MODEL = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="8" height="8" rx="1.5"/><path d="M6.5 1.5v2.5M9.5 1.5v2.5M6.5 12v2.5M9.5 12v2.5M1.5 6.5h2.5M1.5 9.5h2.5M12 6.5h2.5M12 9.5h2.5"/></svg>`;
@@ -105,6 +107,11 @@ const L = {
 };
 
 const drawings = {
+  chip: '<rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/>',
+  shield: '<path d="m12 3 8 3v5c0 5-4 8-8 10-4-2-8-5-8-10V6z"/>',
+  preview: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+  warning: '<path d="m10.3 4-8 14a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3l-8-14a2 2 0 0 0-3.4 0ZM12 9v5m0 3v.1"/>',
+  restore: '<path d="M3 4v6h6M3 10a9 9 0 1 1 2 8m7-11v5l3 2"/>',
   bridge: '<path d="M2 17c4 0 4-10 10-10s6 10 10 10M2 12c5 0 5 7 10 7s5-7 10-7M3 5h2m14 0h2"/>',
   folder: '<path d="M3 7.5V6a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7.5ZM3 10h18"/>',
   refresh: '<path d="M20 10a8 8 0 1 0-1.2 6.5M20 4v6h-6"/>',
@@ -230,7 +237,7 @@ export function renderTopStatus(task: WorkflowSummary | undefined, active: numbe
     ? { start: "待评估", agree: "待合并方案", work: "待实施", verify: "待 Gemini 复测", audit: "待验收", finish: "待 Gemini 验收" }
     : { start: "Assessing", agree: "Plan pending", work: "Ready to build", verify: "Gemini retest", audit: "Check pending", finish: "Gemini review" };
   const busy = active > 0 || task?.running;
-  const pending = task?.stage === "paused" ? pauseTitle(task.pause_kind || (task.limit_reached ? "limit" : undefined), lang)
+  const pending = task?.budget_version === 5 ? (task.stage === "decide" ? (zh?"等待 Gemini":"Gemini to decide") : null) : task?.stage === "paused" ? pauseTitle(task.pause_kind || (task.limit_reached ? "limit" : undefined), lang)
     : task?.stage === "complete" && !accepted(task) ? (zh ? "双审未确认" : "Approval unconfirmed") : task && waiting[task.stage];
   const label = busy ? `${active ? active + " " : ""}${zh ? "运行中" : "Active"}` : pending || (zh ? "空闲" : "Idle");
   const tone = busy ? "running" : task?.stage === "paused" ? "warn" : pending ? "violet" : "muted";
@@ -268,7 +275,7 @@ export function renderTaskSwitcher(tasks: WorkflowSummary[], pinned: string, lan
   const zh = lang === "zh";
   const title = zh ? "切换任务" : "Switch task";
   const rows = tasks.map(t => {
-    const label = [t.archived ? (zh ? "历史" : "Past") : "", t.workdir_name, fmtDateTime(t.updated_at, lang), "#" + t.task_id.slice(-4)].filter(Boolean).join(" · ");
+    const label = [t.budget_version===5?t.goal.slice(0,28):"", t.archived ? (zh ? "历史" : "Past") : "", t.workdir_name, fmtDateTime(t.updated_at, lang), "#" + t.task_id.slice(-4)].filter(Boolean).join(" · ");
     return `<option value="${esc(t.task_id)}" ${t.task_id === pinned ? "selected" : ""}>${t.running ? "● " : ""}${esc(label)}</option>`;
   }).join("");
   return `<div class="task-switch">
@@ -280,8 +287,59 @@ export function renderTaskSwitcher(tasks: WorkflowSummary[], pinned: string, lan
   </div>`;
 }
 
+function dispatchNotice(event: Snapshot["preflight"], lang: Lang): string {
+  if (!event) return "";
+  const zh = lang === "zh";
+  const copy = {
+    preparing: ["Gemini 正在准备", "正在整理目标和材料，还没有发给 GPT。", "Gemini is preparing", "Organizing the brief. Nothing has been sent to GPT yet."],
+    waiting: ["还没收到派工确认", "已等待超过 90 秒。请 Gemini 核对工具权限和派工状态，不要重复提交。", "Still awaiting confirmation", "Over 90 seconds without confirmation. Check permissions and task status before retrying."],
+    checking: ["正在检查派工条件", "正在核对当前对话、模型和材料。", "Checking the brief", "Checking the conversation, model and materials."],
+    user: ["用户原话需要核对", "当前或选中的历史消息含凭据或明确的本地限制。请核对相应消息。", "Check the user message", "Check the current or selected earlier message for credentials or sharing restrictions."],
+    draft: ["派工材料需要核对", "请 Gemini 检查草稿、文件名和派工说明中的凭据或本地限制。", "Check the materials", "Ask Gemini to check the draft, filenames and instructions for restricted content."],
+    workspace: ["当前工作区仅限本地", "请 Gemini 在本地处理，并说明哪些内容未交给 GPT。", "Local workspace", "Gemini should work locally and identify what GPT has not seen."],
+    context: ["需要补充前文", "请 Gemini 补上对应的原话、审查结论或依据文件。", "Context needed", "Ask Gemini to include the relevant request, findings or source file."],
+    request: ["派工请求未通过", "请 Gemini 核对任务状态、模型和提交内容，告知具体原因。", "Request not accepted", "Ask Gemini to check task state, model and request details."],
+    not_sent: ["本轮未调用 GPT", "Gemini 已结束本轮，没有提交协作任务。", "No GPT call", "Gemini finished without submitting a task."],
+  };
+  const code = event.code;
+  if (!Object.prototype.hasOwnProperty.call(copy, code)) return "";
+  const pending = code === "waiting" || code === "checking" || code === "preparing";
+  const line = copy[code];
+  const time = new Date(event.at * 1000).toLocaleTimeString(zh ? "zh-CN" : "en-GB", {hour12:false});
+  const state = code === "waiting" ? "decide" : pending ? "running" : "held";
+  return `<section class="studio dispatch" data-state="${state}" role="status" aria-live="polite">
+    <header><div class="studio-status"><b>${icon(pending?"clock":"warning")}${pending?(zh?"派工准备中":"Preparing"):(zh?"未派工":"Not sent")}</b>
+      <span class="studio-round">${zh?"最近请求":"Latest request"} · ${esc(time)}</span></div>
+      <h2>${line[zh?0:2]}</h2><div class="studio-meta">${line[zh?1:3]}</div></header>
+    ${pending?"":`<footer>${icon("info")}${zh?"这次请求未启动 GPT，未消耗协作轮次。":"No GPT call or round used for this request."}</footer>`}
+  </section>`;
+}
+
+export function projectOverview(task: WorkflowSummary | undefined, lang: Lang, pinned: boolean, version?: number, preflight?: Snapshot['preflight']) {
+  const detail = renderWorkflowOverview(task,lang,pinned);
+  const notice = !pinned && dispatchNotice(preflight,lang);
+  if (notice) return !detail ? notice : `<div class="studio-stack">${notice}${task?.running ? detail :
+    `<details class="breakdown" data-key="prior-${esc(task?.task_id)}"><summary>${lang==="zh"?"查看上次任务":"Previous task"}${icon("chevron")}</summary>${detail}</details>`}</div>`;
+  if (version !== 5 || pinned || task?.budget_version === 5 || task?.running) return detail;
+  const zh = lang === "zh";
+  return `<div class="studio-stack"><section class="studio" data-state="ready">
+    <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 5.0</span></div>
+      <h2>${zh?"接下来想做什么？":"What are you making?"}</h2>
+      <div class="studio-meta">${zh?"在对话中输入 /codex-bridge，再说出想要的成果。":"Start with /codex-bridge and describe the result."}</div>
+    </header>
+    <div class="studio-body">
+      <div class="studio-modes">
+        <section class="kept"><h3>${icon("pen")}${zh?"让 GPT 帮你把关":"Feedback"}<span>${zh?"严谨写作":"Writing"}</span></h3><p>${zh?"Gemini 先创作，GPT 提意见，Gemini 取舍定稿。":"Gemini drafts, GPT advises, Gemini decides."}</p></section>
+        <section class="chosen"><h3>${icon("layers")}${zh?"让 GPT 动手实现":"Implementation"}<span>${zh?"技术实施":"Build"}</span></h3><p>${zh?"Gemini 定设计，GPT 制作并自测，Gemini 体验后交付。":"Gemini designs, GPT builds and tests, Gemini checks."}</p></section>
+      </div>
+      <footer>${zh?"通常两轮，最多三轮，满意即可结束。":"Usually two rounds. Three at most. Finish early when ready."}</footer>
+    </div></section>
+    ${detail?`<details class="breakdown" data-key="legacy-${esc(task?.task_id)}"><summary>${zh?"查看旧版任务记录":"View earlier workflow"}${icon("chevron")}</summary>${detail}</details>`:""}</div>`;
+}
+
 export function renderWorkflowOverview(task: WorkflowSummary | undefined, lang: Lang, pinned = false): string {
   if (!task) return "";
+  if (task.budget_version === 5) return renderStudio(task,lang,icon);
   const zh = lang === "zh";
   const direct = task.route === "direct";
   const paused = task.stage === "paused";
@@ -455,7 +513,7 @@ export function renderConfig(cfg: Snapshot["config"], lang: Lang): string {
     <div class="files">
       <span class="c-chip model">${zh ? "最新 GPT 旗舰实施" : "Latest GPT flagship"} · ${esc(cfg.model)} · ≥ ${esc(cfg.min_work_effort ?? "high")}</span>
       <span class="c-chip dir">${zh ? "Gemini 主控、终审与定稿，按任务选择复核模型和推理强度" : "Gemini leads, selects the reviewer and efforts per task, signs off and delivers"}</span>
-      <span class="c-chip time">${zh ? `独立评估单列 · 讨论 ≤ ${discussion} 轮 · 复核 ≤ ${audit} 轮 · 返工核对 ≤ ${esc(cfg.repair_limit ?? 2)} 轮` : `Assessment separate · Discussions ≤ ${discussion} · Reviews ≤ ${audit} · Repairs ≤ ${esc(cfg.repair_limit ?? 2)}`}</span>
+      <span class="c-chip time">${cfg.workflow_version === 5 ? (zh ? "单会话 · 通常两轮，最多三轮" : "One session · usually two rounds, three at most") : zh ? `独立评估单列 · 讨论 ≤ ${discussion} 轮 · 复核 ≤ ${audit} 轮 · 返工核对 ≤ ${esc(cfg.repair_limit ?? 2)} 轮` : `Assessment separate · Discussions ≤ ${discussion} · Reviews ≤ ${audit} · Repairs ≤ ${esc(cfg.repair_limit ?? 2)}`}</span>
       <span class="c-chip" title="${esc(cfg.sandbox)}">${zh ? "默认沙箱" : "Default sandbox"} · ${esc(sandboxLabel(cfg.sandbox, lang))}</span>
     </div>
   </details>`;
@@ -467,7 +525,7 @@ export function renderInfoBlocks(call: CallRecord, lang: Lang): string {
   const when = fmtDateTime(call.finished_at || call.started_at, lang);
   const modelText = `${call.model || "default"} · ${call.effort || "default"}`;
   const sessionTag = call.ephemeral ? t.ephemeral : call.session_id ? t.resumable : "";
-  const permission = sandboxLabel(call.sandbox, lang);
+  const permission = call.workflow?.permissions ? permissionLabel(call.workflow.permissions, lang, call.workflow.stage === "review") : sandboxLabel(call.sandbox, lang);
   const modelLabel = call.workflow && call.workflow.stage !== "work"
     ? (lang === "zh" ? "审核模型" : "Reviewer") : t.lblModel;
 
@@ -518,9 +576,10 @@ export function renderFileChips(files: FileChange[], lang: Lang, maxItems = 12):
 export function renderPhaseBadge(call: CallRecord, lang: Lang): string {
   const flow = call.workflow;
   if (flow) {
+    if (flow.budget_version === 5) return `<span class="badge muted">${flow.stage==="work"?(lang==="zh"?"实现":"Build"):(lang==="zh"?"审阅":"Feedback")} · ${esc(flow.round)}/${esc(flow.limit)}</span>`;
     const phases = lang === "zh"
-      ? { consult: "独立评估", plan: "方案复核", work: "技术实施", audit: "成果审核" }
-      : { consult: "Independent proposal", plan: "Plan review", work: "Implementation", audit: "Final review" };
+      ? { review: "审阅", consult: "独立评估", plan: "方案复核", work: "技术实施", audit: "成果审核" }
+      : { review: "Feedback", consult: "Independent proposal", plan: "Plan review", work: "Implementation", audit: "Final review" };
     const discussion = (flow.stage === "consult" && flow.budget_version !== 2) || flow.stage === "plan";
     if (flow.repair_round && flow.stage === "plan") return `<span class="badge violet">${lang === "zh" ? "返工核对" : "Repair review"} ${esc(flow.repair_round)}/${esc(flow.repair_limit ?? 2)}</span>`;
     const round = discussion ? ` ${flow.round}/${flow.limit}`
@@ -544,7 +603,7 @@ export function renderStatusBadge(
   const t = L[lang];
   if (isActive) {
     const dur = fmtDuration(elapsedOverride !== null ? elapsedOverride : call.elapsed_sec);
-    return `<span class="badge running num"><span class="dot"></span>${esc(fmtActivityLabel(call.activity, lang))} · ${esc(dur)}</span>`;
+    return `<span class="badge running num"><span class="dot"></span>${esc(fmtActivityLabel(call.activity, lang))} · <span data-live-elapsed="${esc(call.call_id)}">${esc(dur)}</span></span>`;
   }
   const dur = fmtDuration(totalTime(call));
   if (isTimedOutCall(call)) {
@@ -570,6 +629,7 @@ function returned(call: CallRecord): boolean {
 export function renderOutcomeBadges(call: CallRecord, lang: Lang): string {
   const t = L[lang];
   const parts: string[] = [];
+  if (call.workflow?.budget_version === 5) return "";
   const state = call.workflow?.recorded_stage;
   if (state === "complete" && call.workflow?.dual_approved === true && !call.workflow.problem
       && call.workflow.route !== "direct" && !returned(call) && call.ok !== false && !isTimedOutCall(call)) {
@@ -712,13 +772,12 @@ export function renderRunDetailBody(
 
     ${
       traceOpen && cleanSteps.length > 0
-        ? `<div class="trace-box">
+        ? `<div class="trace-box" data-trace-id="${esc(call.call_id)}" tabindex="0">
              <ul class="timeline">
                ${cleanSteps
-                 .slice(-18)
                  .map(
                    (s) =>
-                     `<li class="k-${esc(s.kind || "step")}"><span class="step-time">${esc(fmtShortTime(s.ts))}</span><span class="step-text">${esc(s.label)}</span></li>`
+                     `<li data-ts="${esc(s.ts)}" class="k-${esc(s.kind || "step")}"><span class="step-time">${esc(fmtShortTime(s.ts))}</span><span class="step-text">${esc(s.label)}</span></li>`
                  )
                  .join("")}
              </ul>

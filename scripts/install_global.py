@@ -21,12 +21,12 @@ DEFAULT_SKILL_TARGET = Path.home() / ".gemini" / "config" / "skills" / "codex-br
 
 SKILL_FILES = (
     "SKILL.md", "references/prompt_contract.md",
-    "schemas/codex_discussion.schema.json", "schemas/codex_report.schema.json",
+    "schemas/collaboration.schema.json", "schemas/codex_discussion.schema.json", "schemas/codex_report.schema.json",
     "schemas/codex_review.schema.json", "scripts/bridge_core.py", "scripts/codex_bridge.py",
     "scripts/context_sync.py", "scripts/team_context.py", "scripts/team.py",
 )
 PLUGIN_FILES = (
-    "plugin.json", "README.md", "README_CN.md", "LICENSE", "hooks.json", "mcp_config.json",
+    "plugin.json", "README.md", "README_EN.md", "LICENSE", "hooks.json", "mcp_config.json",
     "rules/AGENTS.md", "hooks/quality_gate.py", "assets/logo.svg", "mcp_server/server.py",
     "ui/dist/dashboard.html", "ui/dist/sidebar.html", "docs/dashboard.png", "docs/sidebar.png",
     *(f"skills/codex-bridge/{name}" for name in SKILL_FILES),

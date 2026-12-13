@@ -1,6 +1,22 @@
+import type { StudioFields } from "./studio";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
 export type Lang = "zh" | "en";
+
+export interface Access {
+  sandbox: "read-only" | "workspace-write" | "danger-full-access";
+  network_access?: boolean;
+  additional_count?: number;
+  confirmed?: boolean;
+}
+
+export function permissionLabel(access: Access, lang: Lang, review: boolean) {
+  const zh = lang === "zh";
+  if (access.sandbox === "read-only") return review ? (zh ? "只读审阅" : "Read-only review") : (zh ? "只读" : "Read only");
+  if (access.sandbox === "danger-full-access") return zh ? "完全本地访问" : "Full local access";
+  if (access.sandbox !== "workspace-write") return zh ? "权限待核对" : "Access unknown";
+  return access.network_access ? (zh ? "工作区写入 + 联网" : "Workspace write + network") : (zh ? "工作区写入" : "Workspace write");
+}
 
 export interface StepItem {
   ts?: string;
@@ -45,9 +61,9 @@ export interface ReviewSummary {
 
 export type Route = "build" | "write" | "direct";
 export type PauseKind = "privacy" | "limit" | "interrupted" | "manual";
-export type TeamStage = "start" | "agree" | "work" | "verify" | "audit" | "finish" | "complete" | "paused" | "direct";
+export type TeamStage = "start" | "agree" | "work" | "verify" | "audit" | "finish" | "complete" | "paused" | "direct" | "decide" | "working" | "interrupted" | "cancelled";
 
-export interface WorkflowSummary {
+export interface WorkflowSummary extends StudioFields {
   assessments?: number;
   budget_version?: number;
   repairs?: number;
@@ -98,8 +114,9 @@ export interface WorkflowSummary {
 export interface CallRecord {
   call_id: string;
   workflow?: {
+    permissions?: Access;
     id?: string;
-    stage: "consult" | "plan" | "work" | "audit";
+    stage: "review" | "consult" | "plan" | "work" | "audit";
     round: number;
     budget_version?: number;
     repair_round?: number;
@@ -163,6 +180,7 @@ export interface CallRecord {
 }
 
 export interface Snapshot {
+  preflight?: { code: "preparing" | "checking" | "waiting" | "user" | "draft" | "workspace" | "context" | "request" | "not_sent"; at: number } | null;
   telemetry_dir: string;
   workflows?: WorkflowSummary[];
   active_calls: CallRecord[];
@@ -180,6 +198,7 @@ export interface Snapshot {
     by_model: Record<string, number>;
   };
   config?: {
+    workflow_version?: number;
     model: string;
     effort: string;
     review_model?: string;
@@ -226,6 +245,35 @@ export function displayedWorkflow(snapshot: Snapshot | null): WorkflowSummary | 
 }
 
 // Keep the user's disclosures open across elapsed-time and host refreshes.
+// Both views replace their content on a new snapshot. Keep the visible step
+// per call when the server rolls the history window, even at fractional zoom.
+function rememberTraces(root: HTMLElement) {
+  const positions = new Map<string, {
+    top: number; bottom: boolean; focus: boolean;
+    ts?: string; label?: string | null; offset: number;
+  }>();
+  root.querySelectorAll<HTMLElement>("[data-trace-id]").forEach(box => {
+    const top = box.scrollTop;
+    const max = box.scrollHeight - box.clientHeight;
+    const row = Array.from(box.querySelectorAll("li")).find(li => li.offsetTop + li.offsetHeight > top);
+    positions.set(box.dataset.traceId!, {
+      top, bottom: max > 0 && max - top <= 2, focus: document.activeElement === box,
+      ts: row?.dataset.ts, label: row?.textContent, offset: (row?.offsetTop ?? 0) - top,
+    });
+  });
+  return () => {
+    if (!positions.size) return;
+    root.querySelectorAll<HTMLElement>("[data-trace-id]").forEach(box => {
+      const prev = positions.get(box.dataset.traceId!);
+      if (!prev) return;
+      const row = Array.from(box.querySelectorAll("li")).find(li =>
+        li.dataset.ts === prev.ts && li.textContent === prev.label);
+      box.scrollTop = prev.bottom ? box.scrollHeight : row ? row.offsetTop - prev.offset : prev.top;
+      if (prev.focus) box.focus({ preventScroll: true });
+    });
+  };
+}
+
 const lastMarkup = new WeakMap<HTMLElement, string>();
 export function paint(root: HTMLElement, html: string): boolean {
   if (lastMarkup.get(root) === html) return false;
@@ -233,11 +281,13 @@ export function paint(root: HTMLElement, html: string): boolean {
   const open = new Set(Array.from(root.querySelectorAll<HTMLDetailsElement>("details[open]"), item => item.dataset.key));
   const focus = document.activeElement;
   const focusKey = focus?.closest("details")?.dataset.key;
+  const restoreTraces = rememberTraces(root);
   root.innerHTML = html;
   root.querySelectorAll<HTMLDetailsElement>("details").forEach(detail => {
     detail.open = open.has(detail.dataset.key);
     if (focusKey && focusKey === detail.dataset.key) detail.querySelector("summary")?.focus({ preventScroll: true });
   });
+  restoreTraces();
   if (focus?.id) document.getElementById(focus.id)?.focus({ preventScroll: true });
   return true;
 }

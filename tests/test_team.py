@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import decimal
+import io
 import json
+import queue
+import struct
+import subprocess
+import traceback
 import os
 import sys
 import threading
 import tempfile
+import time
 import unittest
 from concurrent.futures import Future
 from datetime import datetime, timezone
+from itertools import permutations, product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -37,10 +45,21 @@ def review(approved=True):
             "advisory_notes": []}
 
 
+def _cleanup_temp(tmp: tempfile.TemporaryDirectory) -> None:
+    for attempt in range(5):
+        try:
+            tmp.cleanup()
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 145 or attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
 class TeamTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(_cleanup_temp, tmp)
         self.base = Path(tmp.name).resolve()
         self.root = self.base / "实验 空间"
         self.root.mkdir()
@@ -77,57 +96,359 @@ class TeamTests(unittest.TestCase):
             stream.write(json.dumps({"step_index": n, "type": kind, "content": content,
                                      "status": "DONE", **data}) + "\n")
 
-    def tool(self, name, args, code=0):
-        self.append("PLANNER_RESPONSE", tool_calls=[{"name": name, "args": args}])
-        self.append("GENERIC", f"Command exited with code {code}.\nCommand output:\nchecked")
-
-    def receipts(self, code=0):
-        self.tool("read_file", {"Path": json.dumps(str(self.root / "sum.py"))})
-        self.tool("run_command", {"CommandLine": '"python -B sum.py"'}, code)
-
     def brief(self, route="build"):
-        return {"action": "start", "route": route, "sharing": "synthetic", "history": [0],
-                "goal": "check addition", "audience": "beginner", "context": "work in integers",
-                "constraints": ["do not use external packages"], "acceptance": ["correct sum", "boundary cases"],
-                "plan": "GEMINI_INDEPENDENT_DRAFT", "check": "python -B sum.py",
-                "outputs": ["sum.py"] if route == "build" else [],
-                "models": {"review_model": "gpt-6.2-sol", "work_effort": "xhigh",
-                           "review_effort": "high", "reason": "bounded arithmetic review"}}
+        return {"action":"start", "mode":"building" if route == "build" else "writing",
+                "sharing":"synthetic", "history":[0], "goal":"check addition",
+                "design":"show addition for beginners", "draft":"" if route=="build" else "Initial text",
+                "models":{"review_model":"gpt-6.2-sol", "review_effort":"medium",
+                          "work_effort":"high", "reason":"simple case"}}
 
     def fake_codex(self, mode, args, alias, target_session_id):
         self.calls.append((mode, args, alias, target_session_id))
-        stage = args.workflow["stage"]
-        changed = []
-        if stage == "consult":
-            report = {"understanding": "addition for beginners", "route": "build",
-                      "proposal": "use integer addition", "risks": ["types"], "questions": [],
-                      "checked_items": ["C1 arithmetic", "C2 boundaries"]}
-        elif stage == "work":
-            (self.root / "sum.py").write_text("assert 1 + 2 == 3\n", encoding="utf8")
-            changed = [{"path": "sum.py"}]
-            report = {"status": "completed", "verification": {"verified": True}, "blockers": []}
-        else:
-            report = review(not self.fail_review)
-            if stage == "audit":
-                report["checked_items"].extend(f"{key} reran the rejected case and its boundary"
-                                               for key in tc.read_json(self.team.path).get("regressions", {}))
-        return {"ok": True, "session_id": target_session_id or "sess-" + alias,
-                "report": self.bad_report if self.bad_report is not None else report,
-                "call_id": "id-" + str(len(self.calls)), "session_alias": alias, "model": args.model,
-                "sandbox": args.sandbox, "effort": args.effort, "handoff_path": "handoff.md",
-                "workspace_audit": {"mode": "filesystem", "changed_files": changed}}
+        report = self.bad_report or {"summary":"addition for beginners", "ready":True,
+                   "checks":["checked sum"], "optional":["try blue"], "important":[], "artifacts":[]}
+        return dict(ok=True, model=args.model, effort=args.effort, sandbox=args.sandbox,
+                    session_alias=alias, session_id=target_session_id or "sample-thread", report=report,
+                    call_id="call-"+str(len(self.calls)), workspace_audit={"mode":"filesystem","changed_files":[]})
 
     def send(self, action, **kwargs):
         current = tc.read_json(self.team.path)
         return self.team.handle({"action": action, "revision": current["revision"], **kwargs})
 
-    def agree(self, plan="test integers and edge cases"):
-        return self.send("agree", plan=plan, resolution="keep exact scope and verify integer boundaries")
+    def test_selected_draft_preview_does_not_publish_unrelated_data(self):
+        req = dict(self.brief("write"), draft="initial draft")
+        view = self.team.handle(req)
+        key = view["task_id"]
+        self.assertNotIn("initial draft", json.dumps(server.recent_workflows(Path(self.state))))
+        self.assertEqual(server._artifact_preview(key)["text"], "initial draft")
+        done = self.send("deliver", draft="revised by Gemini", presentation="final version", verified=False,
+                         checks=["only read the first paragraph"])
+        self.assertEqual(done["outcome"], "unchecked")
+        self.assertEqual(server._artifact_preview(key)["text"], "revised by Gemini")
+        with self.assertRaises(ValueError):
+            server._artifact_preview("../outside")
+        (self.root / ".codex-bridge-local-only").touch()
+        with self.assertRaises(ValueError):
+            server._artifact_preview(key)
 
-    def audit(self, **kwargs):
-        followup = {k: "reproduced and retested the failure and sibling cases" for k in
-                    tc.read_json(self.team.path).get("regressions", {})}
-        return self.send("audit", evidence={"C1": "1+2=3", "C2": "0+2=2", **followup}, **kwargs)
+    def test_no_preapproval_no_other_session_on_review_and_partial_implementation(self):
+        self.bad_report = {"summary":"missing legend","ready":False, "important":["units"],
+                           "artifacts":["chart.svg (preview)"], "important_changes":["changed a color"]}
+        result = self.team.handle(dict(self.brief(), format="data analysis"))
+        self.assertEqual(result["outputs"], [])
+        self.assertEqual(result["important_files"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0],"run")
+        self.assertEqual(result["stage"], "decide")
+        closed = self.send("deliver",presentation="use as draft",remaining=["legend to check"])
+        self.assertIn("units",closed["remaining"])
+        self.assertEqual(closed["outcome"],"attention")
+
+    def test_recovery_does_not_spend_a_version_or_accept_a_switched_thread(self):
+        self.team.handle(self.brief())
+        def other(**kwargs):
+            return dict(self.fake_codex(**kwargs),session_id="foreign")
+        with patch.object(cb,"execute_codex_turn",side_effect=other):
+            state=self.send("iterate",feedback="fix axis")
+            self.assertEqual(state["stage"],"interrupted")
+            self.assertEqual(state["round"],1)
+        self.assertEqual(tc.read_json(self.team.path)["session"], "sample-thread")
+        done=self.send("iterate",feedback="fix axis",retry=True)
+        self.assertEqual(done["round"],2)
+        self.assertEqual(done["stage"],"complete")
+
+    def test_previous_task_cannot_open_another_root_while_working(self):
+        other = self.base/"workspace2"
+        other.mkdir()
+        tc.bind_host(dict(self.payload,workspacePaths=[str(self.root),str(other)]))
+        self.team = team.Collaboration(self.args,cb)
+        another = team.Collaboration(SimpleNamespace(conversation=self.cid,workdir=str(other),state_dir=self.state),cb)
+        self.team.handle(self.brief("write"))
+        with self.assertRaises(ValueError):
+            another.handle(self.brief())
+        self.send("deliver", presentation="first")
+        another.handle(self.brief())
+        self.assertEqual(self.calls[-1][0],"run")
+        self.assertIsNone(self.calls[-1][-1])
+        self.assertNotIn(str(self.root),self.calls[-1][1].prompt)
+
+    def test_malformed_report_cannot_be_presented_as_verified(self):
+        self.bad_report={"summary":"invalid"}
+        out = self.team.handle(self.brief())
+        self.assertEqual(out["round"],0)
+        self.assertEqual(out["stage"],"interrupted")
+        self.assertEqual(self.send("deliver", presentation="nothing verified")["outcome"],"attention")
+
+    def test_no_switch_to_stale_flagship(self):
+        info=catalog("gpt-6.3-astra")
+        with patch.object(team,"read_codex_models_catalog",return_value=dict(info,stale=True)):
+            with self.assertRaises(ValueError):
+                self.team.handle(self.brief())
+        self.assertFalse(self.calls)
+
+    def test_coded_video_single_partner_and_hard_stop(self):
+        req = dict(self.brief(), format="代码动画与讲解视频", max_rounds=3)
+        first = self.team.handle(req)
+        self.assertEqual((first["stage"], first["round"]), ("decide", 1))
+        self.assertEqual(self.team.handle(req)["revision"], first["revision"])
+        self.send("iterate", feedback="slow down the graph", decisions={"accepted":["add units"]})
+        self.assertIn("add units", self.calls[-1][1].prompt)
+        last = self.send("iterate", feedback="improve contrast")
+        self.assertTrue(last["auto_closed"])
+        self.assertFalse(last["can_iterate"])
+        self.assertEqual([m for m,*_ in self.calls], ["run","resume","resume"])
+        self.assertEqual(len({x[2] for x in self.calls}), 1)
+        for _,args,_,sid in self.calls:
+            self.assertEqual(args.workflow["stage"], "work")
+            self.assertEqual(args.sandbox, "workspace-write")
+            self.assertEqual(args.model, "gpt-6.3-astra")
+            self.assertIn("代码动画", args.prompt)
+        self.assertEqual([x[3] for x in self.calls], [None,"sample-thread","sample-thread"])
+        with self.assertRaises(ValueError):
+            self.send("iterate", feedback="one more")
+        with self.assertRaises(ValueError):
+            self.team.handle(dict(req,goal="reset"))
+        result = self.send("deliver",presentation="已输出预览版",checks=["播放测试完成"])
+        self.assertEqual(result["outcome"],"delivered")
+        self.assertFalse(result["dual_approved"])
+        self.assertEqual(len(self.calls),3)
+
+    def test_gemini_can_decline_suggestions_and_edit_without_another_call(self):
+        self.bad_report = {"ready":False,"summary":"Try blue","optional":["change palette"]}
+        self.team.handle(dict(self.brief("write"), format="幻灯片"))
+        done = self.send("deliver", presentation="保留原色",draft="Revised",checks=["看过全部页面"],
+                         decisions={"declined":["保留学校配色"]})
+        self.assertEqual(done["final_draft"],"Revised")
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.calls[0][1].sandbox,"read-only")
+        self.assertEqual(self.calls[0][1].model,"gpt-6.2-sol")
+        self.assertEqual(done["outcome"],"delivered")
+
+    def test_unresolved_at_cap_is_shown_without_an_extra_review(self):
+        self.bad_report = {"ready":False, "summary":"unit mismatch", "important":["check mm vs cm"]}
+        self.team.handle(self.brief("write"))
+        result = self.send("iterate",draft="new version",feedback="please check units")
+        self.assertEqual(result["stage"],"complete")
+        self.assertEqual(result["outcome"],"attention")
+        self.assertEqual(self.calls[1][0],"resume")
+        self.assertEqual(self.calls[1][1].sandbox,"read-only")
+        delivered = self.send("deliver",presentation="待确认稿",checks=["已复算"])
+        self.assertEqual(delivered["remaining"],["check mm vs cm"])
+        self.assertEqual(len(self.calls),2)
+
+    def test_select_older_version_without_overwriting_current_files(self):
+        path=self.root/"slides.txt"
+        path.write_text("first","utf8")
+        self.team.handle(dict(self.brief("write"),outputs=["slides.txt"]))
+        path.write_text("second","utf8")
+        self.send("iterate",feedback="changed slides")
+        out=self.send("deliver",presentation="use first",selected_round=1)
+        self.assertEqual(Path(out["history"][0]["copies"]["slides.txt"]).read_text("utf8"),"first")
+        self.assertEqual(path.read_text("utf8"),"second")
+        self.assertEqual(out["outcome"],"attention")
+
+    def test_change_list_tracks_undeclared_workspace_artifact_and_important_file(self):
+        def build(**kwargs):
+            meta=self.fake_codex(**kwargs)
+            (self.root/"demo.py").write_text("pass","utf8")
+            (self.root/"settings.json").write_text("{}","utf8")
+            meta["workspace_audit"]["changed_files"]=[{"path":"demo.py"},{"path":"settings.json"}]
+            return meta
+        with patch.object(cb,"execute_codex_turn",side_effect=build):
+            view=self.team.handle(self.brief())
+        self.assertEqual(view["outputs"],["demo.py","settings.json"])
+        self.assertEqual(view["important_files"],["settings.json"])
+        self.assertEqual(self.send("deliver",presentation="inspect before using")["outcome"],"unchecked")
+
+    def test_scope_must_not_escape_or_mutate_inputs(self):
+        (self.root/"ref.txt").write_text("immutable","utf8")
+        for item in ("../outside","ref.txt",".env",".git/config","credentials.json","D:/outside"):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                self.team.handle(dict(self.brief(),inputs=["ref.txt"],outputs=[item]))
+        self.assertFalse(self.calls)
+
+    def test_steering_in_same_task_includes_latest_instruction_and_uses_same_session(self):
+        view=self.team.handle(self.brief())
+        self.append("USER_INPUT","改为英文")
+        self.send("iterate",feedback="change labels")
+        self.assertIn("改为英文",self.calls[-1][1].prompt)
+        self.assertIn("给初学者讲清楚",self.calls[-1][1].prompt)
+        with self.assertRaises(ValueError):
+            self.team.handle(dict(action="deliver",revision=view["revision"],presentation="stale"))
+
+    def test_dashboard_end_request_stops_dispatch_and_allows_delivery(self):
+        view=self.team.handle(self.brief())
+        item=server.recent_workflows(Path(self.state))[0]
+        self.assertTrue(item["can_stop"])
+        self.assertNotIn("user_words",json.dumps(item))
+        self.assertTrue(server._end_iterations(view["task_id"])["ok"])
+        self.assertTrue(self.team.status()["stop_requested"])
+        with self.assertRaises(ValueError):
+            self.send("iterate",feedback="blocked by stop")
+        self.assertEqual(self.send("deliver",presentation="available")["stage"],"complete")
+        self.assertEqual(len(self.calls),1)
+
+    def test_error_can_deliver_existing_version_but_cannot_silently_redispatch(self):
+        self.team.handle(self.brief())
+        with patch.object(cb,"execute_codex_turn",side_effect=TimeoutError("offline")):
+            view=self.send("iterate",feedback="check again")
+        self.assertEqual(view["stage"],"interrupted")
+        self.assertEqual(view["round"],1)
+        with self.assertRaises(ValueError):
+            self.send("iterate",feedback="automatic retry")
+        self.assertEqual(self.send("deliver",presentation="use previous")["outcome"],"attention")
+
+    def test_policy_discussion_in_long_current_request_does_not_require_history(self):
+        self.append("PLANNER_RESPONSE", "旧结论不能用")
+        description = ("保留科研保密保护。关于科研保密，论文原文、专利交底、未公开数据。"
+                       "不要把口令或密钥写入记忆。未公开数据留在本地。保密内容请留在本地。")
+        self.append("USER_INPUT", "/codex-bridge 审查插件和这些材料，检查上述问题，给我建议。" + description)
+        view = self.team.handle(dict(self.brief("write"), history=[], draft=description, sharing="research"))
+        self.assertEqual(view["round"], 1)
+        self.assertIn(description, self.calls[0][1].prompt)
+        self.assertNotIn("旧结论不能用", self.calls[0][1].prompt)
+
+    def test_preflight_notice_does_not_record_raw_input_or_consume_a_round(self):
+        gate.evaluate_pre_invocation(self.payload)
+        def latest():
+            return server.recent_preflight(Path(self.state))
+        self.assertEqual(latest()["code"], "preparing")
+        self.append("USER_INPUT", "/codex-bridge 继续")
+        with self.assertRaisesRegex(ValueError, "Continuation"):
+            self.team.handle(dict(self.brief(), history=[]))
+        self.assertEqual(latest()["code"], "context")
+        self.append("USER_INPUT", "帮我核对 token=SECRET_MARKER")
+        with self.assertRaisesRegex(tc.PrivateMaterial, "当前用户原话"):
+            self.team.handle(self.brief())
+        self.assertEqual(latest()["code"], "user")
+        with self.assertRaisesRegex(tc.PrivateMaterial, "草稿"):
+            self.team.handle(dict(self.brief(), draft="Bearer SECRET_MARKER"))
+        self.assertEqual(latest()["code"], "draft")
+        self.assertFalse(self.team.path.exists())
+        self.assertEqual(len(self.calls), 0)
+        self.assertNotIn("SECRET_MARKER", (self.team.folder/"preflight.json").read_text("utf8"))
+        with patch.object(server.time, "time", return_value=time.time()+700):
+            self.assertIsNone(latest())
+        self.append("USER_INPUT", "请检查可读性")
+        self.assertEqual(self.team.handle(self.brief())["round"], 1)
+        self.assertIsNone(latest())
+
+    def test_explicit_research_folder_request_and_hard_exclusions(self):
+        root = self.root / "论文"
+        root.mkdir()
+        payload = dict(self.payload, workspacePaths=[str(root)])
+        tc.bind_host(payload)
+        self.args.workdir = str(root)
+        project = team.Collaboration(self.args, cb)
+        req = dict(self.brief("write"), sharing="research", draft="核对未公开数据的误差范围。")
+        self.assertTrue(tc.private_workspace(root))
+        self.append("USER_INPUT", "帮我调整一处措辞")
+        with self.assertRaises(tc.PrivateMaterial):
+            project.handle(req)
+        self.append("USER_INPUT", "/codex-bridge 请核对论文中波速和单位")
+        with self.assertRaises(tc.PrivateMaterial):
+            project.handle(self.brief("write"))
+        self.assertEqual(project.handle(req)["stage"], "decide")
+        self.assertTrue(server.recent_workflows(Path(self.state)))
+        (root / ".codex-bridge-local-only").touch()
+        with self.assertRaises(tc.PrivateMaterial):
+            project.handle(req)
+        self.assertEqual(server.recent_workflows(Path(self.state)), [])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_explicit_local_requests_and_real_values_still_block(self):
+        for value in ("不要外发", "不要把这份论文发给 GPT", "此文件仅限本地", "这份材料请保密",
+                      "do not share this draft", "token=VALUE", ".env", "Bearer ABCDEFGHIJ"):
+            with self.subTest(value=value), self.assertRaises(tc.PrivateMaterial):
+                self.team.handle(dict(self.brief("write"), draft=value))
+        self.assertFalse(self.calls)
+
+    def test_deliver_current_text_even_when_final_draft_field_is_omitted(self):
+        self.bad_report = {"ready":False, "summary":"检查分母", "important":["三分之一错误"]}
+        view = self.team.handle(dict(self.brief("write"), draft="错写为三分之一"))
+        self.assertIn("resolution", view["next"])
+        done = self.send("deliver", presentation="节省了25%", checks=["3/12=25%"],
+                         resolution="以原时长为分母重算，并修正百分比。", remaining=[])
+        self.assertEqual(done["outcome"], "delivered")
+        self.assertEqual(done["remaining"], [])
+        self.assertEqual(server._artifact_preview(done["task_id"])["text"], "节省了25%")
+        self.assertIn("三分之一错误", done["history"][0]["important"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_v5_bounded_examples_keep_summary_and_feedback(self):
+        sample = '请移除示例中的 "api_key=sk-1234567890abcdef" 并改用占位符。'
+        self.bad_report = {"ready":False, "summary":"缺单位", "important":[sample], "checks":["已核对表格"]}
+        view = self.team.handle(self.brief("write"))
+        self.assertEqual(view["stage"], "decide")
+        self.assertEqual(view["last_result"]["summary"], "缺单位")
+        self.assertIn("【示例已隐去】", view["last_result"]["important"][0])
+        self.assertNotIn("sk-123456", self.team.path.read_text("utf8"))
+        for unsafe in ("-----BEGIN PRIVATE KEY-----\nABCD\n-----END PRIVATE KEY-----",
+                       '示例 "token=ABCD', "password=TEST_VALUE"):
+            with self.assertRaises(tc.PrivateMaterial):
+                team.clean_report({"summary":unsafe, "ready":False})
+
+    def test_unlisted_changes_can_be_selected_after_another_build(self):
+        path = self.root/"auto.py"
+        def build(**kwargs):
+            result = self.fake_codex(**kwargs)
+            path.write_text(str(len(self.calls)), encoding="utf8")
+            result["workspace_audit"]["changed_files"] = [{"path":"auto.py"}]
+            return result
+        with patch.object(cb, "execute_codex_turn", side_effect=build):
+            self.team.handle(self.brief())
+            self.send("iterate", feedback="再算一次", outputs=[])
+        done = self.send("deliver", presentation="选择第一版", selected_round=1)
+        first = done["history"][0]
+        self.assertIn("auto.py", first["snapshot"])
+        self.assertEqual(Path(first["copies"]["auto.py"]).read_text("utf8"), "1")
+        self.assertEqual(path.read_text("utf8"), "2")
+        self.assertTrue(any("所选历史版本不同" in i for i in done["remaining"]))
+
+    def test_delivery_only_clears_the_exact_workspace_alias(self):
+        result = self.team.handle(self.brief())
+        alias = f"team-{result['task_id']}-builder"
+        folder, _, _ = cs.resolve_workspace_state_dir(self.root, self.state)
+        board = folder / cs.BOARD_JSON_FILENAME
+        tc.atomic_json(board, {"pending_actions":[{"alias":alias},{"alias":"other"}],
+                               "open_blocking_issues":[{"alias":"other"}]})
+        self.send("deliver", presentation="完成")
+        self.assertEqual(tc.read_json(board)["pending_actions"], [{"alias":"other"}])
+        self.assertEqual(tc.read_json(board)["open_blocking_issues"], [{"alias":"other"}])
+
+    def test_review_privacy_never_echoes_secret_or_retries(self):
+        self.bad_report={"ready":False,"summary":"password=TEST_VALUE"}
+        out=self.team.handle(self.brief("write"))
+        self.assertEqual(out["stage"],"interrupted")
+        self.assertNotIn("TEST_VALUE",self.team.path.read_text("utf8"))
+        self.assertFalse(out["can_retry"])
+
+    def test_legacy_is_read_only_history_and_new_request_starts_new_workflow(self):
+        original={"stage":"paused","task_id":"1234abcdabcd","workdir":str(self.root),"route":"write"}
+        tc.atomic_json(self.team.path,original)
+        self.assertEqual(self.team.status()["previous_stage"],"paused")
+        self.team.handle(self.brief())
+        self.assertEqual(tc.read_json(self.team.folder/"1234abcdabcd.json"),original)
+        self.assertEqual(len(self.calls),1)
+
+    def test_worker_floor_and_flagship_refresh(self):
+        req=self.brief()
+        req["models"]["work_effort"]="low"
+        self.team.handle(req)
+        self.assertEqual(self.calls[0][1].effort,"high")
+        with patch.object(team,"read_codex_models_catalog",return_value=catalog("gpt-6.4-astra")) as refresh:
+            self.send("iterate",feedback="improve results")
+            self.assertTrue(refresh.call_args.kwargs["refresh"])
+            self.assertEqual(self.calls[-1][1].model,"gpt-6.4-astra")
+
+    def test_hook_only_reminds_once_while_a_version_needs_delivery(self):
+        self.assertIn(self.cid, str(gate.evaluate_pre_invocation(self.payload)))
+        self.team.handle(self.brief())
+        payload=dict(self.payload,hookEventName="Stop",fullyIdle=True,terminationReason="NO_TOOL_CALL")
+        self.assertEqual(gate.handle_hook_payload(payload)["decision"],"continue")
+        self.assertEqual(gate.handle_hook_payload(payload),{})
+        self.send("deliver",presentation="current")
+        self.assertEqual(gate.handle_hook_payload(payload),{})
 
     def test_previous_answer_needs_a_verified_excerpt_not_just_user_turn_numbers(self):
         self.append("PLANNER_RESPONSE", "实测有两处错位。第二页图例遮挡坐标。私有示例不进入任务。")
@@ -144,126 +465,6 @@ class TeamTests(unittest.TestCase):
         self.assertNotIn("私有示例", sent)
         self.assertNotIn("UNTRUSTED_PROPOSAL", sent)
 
-    def test_real_blocker_needs_new_evidence_from_both_models(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        self.receipts()
-        self.fail_review = True
-        verdict = self.audit()
-        self.assertIn("off by one", verdict["regressions"]["R1"])
-        self.fail_review = False
-        self.agree("correct bounds")
-        self.send("work")
-        self.receipts()
-        with self.assertRaisesRegex(ValueError, "R1"):
-            self.send("audit", evidence={"C1": "1+2=3", "C2": "0+2=2"})
-        self.bad_report = review()
-        result = self.audit()
-        self.assertFalse(result["dual_approved"])
-        self.assertIn("R1", result["problem"])
-
-    def test_paused_user_notification_once_only_even_on_normal_stop(self):
-        self.team.handle(self.brief())
-        self.send("pause", reason="Awaiting sample")
-        self.append("PLANNER_RESPONSE","已完成，所有问题解决。")
-        stop = dict(self.payload, hookEventName="Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL")
-        self.assertIn("暂停", gate.handle_hook_payload(stop)["reason"])
-        self.assertEqual(gate.handle_hook_payload(stop), {})
-        self.assertEqual(gate.handle_hook_payload(dict(stop, continuationActive=True)), {})
-
-    def test_merely_mentioning_pause_or_claiming_success_never_silences_alert(self):
-        self.team.handle(self.brief())
-        self.send("pause", reason="Waiting")
-        self.append("PLANNER_RESPONSE","暂停已解除，双审通过。")
-        stop = dict(self.payload, hookEventName="Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL")
-        self.assertEqual(gate.handle_hook_payload(stop).get("decision"), "continue")
-
-    def test_clear_pause_notice_does_not_generate_duplicate_reply(self):
-        self.team.handle(self.brief())
-        self.send("pause", reason="Waiting")
-        self.append("PLANNER_RESPONSE","双模型协作已暂停，尚未通过双方验收。等待核对。")
-        stop = dict(self.payload, hookEventName="Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL")
-        self.assertEqual(gate.handle_hook_payload(stop), {})
-
-    def test_mixed_receipt_and_implementation_defects_do_not_qualify(self):
-        for message in ("调度回执已提供，但输出文件未完成", "缺少调度回执，仍缺两项实现",
-                        "缺少调度回执，测试失败", "Missing dispatch receipt and failing checks"):
-            self.assertFalse(team.only_missing_receipt({"status": "partial", "verification": {"verified": True},
-                                                        "blockers": [message]}))
-        self.assertTrue(team.only_missing_receipt({"status": "partial", "verification": {"verified": True},
-            "blockers": ["审查材料缺少实际执行调度回执，须由调度器补充 worker alias、实际 model 和 effort，核验 gpt-6.3-astra 且档位为 xhigh 或 max 后方可通过该项验收。"]}))
-
-    def finish(self):
-        return self.send("finish", approve=True, presentation="给两个数求和时直接相加即可。", reason="all checks passed")
-
-    def test_explicit_turn_effort_survives_reselection_and_does_not_leak(self):
-        self.append("USER_INPUT", "/codex-bridge 本轮我指定执行模型为6.3Astra-xhigh或max，进行实现")
-        data = self.brief()
-        data["models"].update(work_effort="high", review_effort="medium")
-        self.assertEqual(self.team.handle(data)["models"]["work_effort"], "xhigh")
-        self.agree()
-        self.send("work", models={"work_effort": "high", "reason": "small"})
-        self.assertEqual(self.calls[-1][1].effort, "xhigh")
-        self.assertEqual(self.calls[0][1].effort, "medium")
-        self.receipts()
-        self.audit()
-        self.finish()
-        self.append("USER_INPUT", "另一个新练习")
-        self.assertEqual(self.team.handle(data)["models"]["work_effort"], "high")
-
-    def test_plan_sees_dispatch_policy_audit_gets_confirmed_worker_record(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.assertIn("planned_worker", self.calls[-1][1].prompt)
-        self.assertIn("user impact", self.calls[-1][1].prompt)
-        self.assertIn('"completed_roots": 0', self.calls[-1][1].prompt)
-        self.assertNotIn('"worker_receipt":', self.calls[-1][1].prompt)
-        self.send("work")
-        self.receipts()
-        self.audit()
-        payload = self.calls[-1][1].prompt
-        for text in ("worker_receipt", "id-3", "gpt-6.3-astra", "xhigh", "workspace-write"):
-            self.assertIn(text, payload)
-        self.assertNotIn("sess-team", payload)
-        self.assertNotIn("handoff.md", payload)
-
-    def test_worker_reporting_wrong_dispatch_cannot_advance(self):
-        self.team.handle(self.brief())
-        self.agree()
-        def changed(**kwargs):
-            return dict(self.fake_codex(**kwargs),effort="medium")
-        with patch.object(cb, "execute_codex_turn", side_effect=changed):
-            result=self.send("work")
-        self.assertEqual(result["stage"],"paused")
-        self.assertFalse(result["dual_approved"])
-        self.assertIn("dispatch", result["problem"])
-
-    def test_scoped_runtime_receipt_releases_only_verified_dispatch_blocker(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.bad_report = {"status":"partial", "verification":{"verified":True},
-                           "blockers":["缺少实际执行调度回执，须补充 worker alias、实际 model 和 effort。"]}
-        proof = {"model":"gpt-6.3-astra","effort":"xhigh","sandbox":"workspace-write"}
-        with patch.object(team, "runtime_metadata", return_value=proof):
-            view = self.send("work")
-        self.assertEqual(view["stage"],"audit")
-        self.assertFalse(view["dual_approved"])
-        self.assertEqual(view["worker_receipt"]["source"],"codex.turn_context")
-        self.bad_report = None
-        self.receipts()
-        self.audit()
-        self.assertIn("codex.turn_context",self.calls[-1][1].prompt)
-        self.assertTrue(self.finish()["dual_approved"])
-
-    def test_actual_runtime_mismatch_overrides_launch_claim(self):
-        self.team.handle(self.brief())
-        self.agree()
-        with patch.object(team, "runtime_metadata", return_value={
-                "model":"gpt-6.3-astra","effort":"medium","sandbox":"workspace-write"}):
-            view = self.send("work")
-        self.assertEqual(view["stage"], "paused")
-        self.assertFalse(view["dual_approved"])
 
     def test_runtime_metadata_scopes_session_time_and_workspace(self):
         home = self.base / "runtime"
@@ -283,130 +484,37 @@ class TeamTests(unittest.TestCase):
             self.assertIsNone(team.runtime_metadata(sid,self.root,"2026-12-12T09:50:00Z"))
             self.assertIsNone(team.runtime_metadata("*",self.root,stamp))
 
-    def test_git_bash_host_validation_preserves_discussion_budget_and_scope(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.bad_report = {"status": "partial", "verification": {"verified": False},
-                           "blockers": ["Windows 沙箱阻止 Git Bash，0xC0000022，未完成测试"]}
-        pending = self.send("work")
-        self.assertEqual((pending["stage"], pending["discussions"]), ("verify", 1))
-        with self.assertRaisesRegex(ValueError, "read"):
-            self.audit()
-        self.receipts(1)
-        with self.assertRaisesRegex(ValueError, "zero"):
-            self.audit()
-        self.receipts()
-        self.bad_report = review(False)
-        self.bad_report["blocking_issues"][0]["evidence"] = "synthetic password=example_data"
-        verdict = self.audit()
-        self.assertNotIn("example_data", json.dumps(verdict))
-        self.assertEqual((verdict["stage"], verdict["discussions"]), ("agree", 1))
-        self.assertIn("0xC0000022", self.calls[-1][1].prompt)
-        self.assertFalse(verdict["dual_approved"])
-        self.bad_report = None
-        self.agree("apply real feedback")
-        self.assertNotIn("example_data", self.calls[-1][1].prompt)
-        self.send("work")
-        self.receipts()
-        self.audit()
-        self.assertTrue(self.finish()["dual_approved"])
 
-    def test_incomplete_work_does_not_become_an_environment_exception(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.bad_report = {"status": "partial", "verification": {"verified": False},
-                           "blockers": ["Windows sandbox Git Bash 0xC0000022", "wrong total"]}
-        self.assertEqual(self.send("work")["stage"], "agree")
-
-    def test_team_guards_native_dispatch_and_scratch_after_pause(self):
-        self.team.handle(self.brief())
-        self.send("pause", reason="awaiting input")
-        scratch = self.art / "scratch"
-        scratch.mkdir()
-        wrapper = scratch / "run.py"
-        wrapper.write_text('import subprocess\nsubprocess.run(["codex", "exec", "resume", "demo"])', encoding="utf8")
-        def decision(cmd):
-            return gate.evaluate_pre_tool_use(dict(self.payload, toolCall={
-                "name":"run_command","args":{"CommandLine":cmd}}))["decision"]
-        for cmd in ("codex exec resume demo", 'codex.exe exec -m gpt-6.3-astra "do it"',
-                    'codex -m gpt-6.3-astra exec "task"', "python -c \"subprocess.run(['codex','exec','task'])\"",
-                    f'python -B "{wrapper}"', 'python codex_bridge.py run --prompt hello'):
-            self.assertEqual(decision(cmd), "deny", cmd)
-        for cmd in ("codex exec resume --help", "codex debug models", "python -B -m unittest",
-                    "git diff --check", "python codex_bridge.py models"):
-            self.assertEqual(decision(cmd), "allow", cmd)
-        marker = gate.evaluate_pre_invocation(self.payload)
-        self.assertIn("暂停", str(marker))
-        self.assertEqual(gate.evaluate_pre_invocation(self.payload), {})
-
-    def test_dashboard_and_status_agree_on_invalidated_delivery(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        self.receipts()
-        self.audit()
-        self.finish()
-        view = server.recent_workflows(Path(self.state))[0]
-        self.assertTrue(view["dual_approved"])
-        (self.root / "sum.py").write_text("no longer passing", encoding="utf8")
-        view = server.recent_workflows(Path(self.state))[0]
-        self.assertFalse(view["dual_approved"])
-        self.assertEqual(view["stage"], "audit")
-        self.assertTrue(view["problem"])
-        self.assertEqual(view["user_steps"], ["U0", "U2"])
-        self.assertEqual(view["reads_count"], 1)
-
-    def test_sibling_task_can_start_after_user_moves_to_another_workdir(self):
-        left = self.root / "module_a"
-        left.mkdir()
-        self.args.workdir = str(left)
-        first = team.Collaboration(self.args, cb)
-        first.handle(self.brief())
-        with self.assertRaises(ValueError):
-            self.team.status()
-        first.handle({"action":"pause","reason":"intent changed","revision":first.status()["revision"]})
-        with self.assertRaises(ValueError):
-            self.team.handle(self.brief())
-        self.append("USER_INPUT", "新任务，在项目根目录编写")
-        self.assertEqual(self.team.status()["stage"], "start")
-        self.assertEqual(self.team.handle(self.brief())["stage"], "agree")
-
-    def test_consult_terms_do_not_lock_plan_work_or_audit(self):
-        self.bad_report = {"understanding": "addition", "route": "build", "proposal": "use integers",
-                           "questions": [], "risks": [], "checked_items": [
-                               "C1 public fixture contains confidential", "C2 boundary cases"]}
-        self.assertEqual(self.team.handle(self.brief())["stage"], "agree")
-        self.bad_report = dict(review(False), summary="confidential test case needs boundary coverage")
-        self.assertEqual(self.agree()["stage"], "agree")
-        self.bad_report = None
-        self.assertEqual(self.agree("test all boundaries")["stage"], "work")
-        self.assertIn("confidential test case", self.calls[-1][1].prompt)
-        self.assertEqual(self.send("work")["stage"], "audit")
-        self.receipts()
-        self.assertEqual(self.audit()["stage"], "finish")
-        self.assertTrue(self.finish()["dual_approved"])
-
-    def test_model_hard_credentials_pause_instead_of_permanent_agree(self):
-        self.team.handle(self.brief())
-        # Replay a previously persisted report without passing credentials to any model.
-        state = tc.read_json(self.team.path)
-        state["independent"]["checked_items"].append("Bearer " + "a" * 24)
-        state["last_result"] = state["independent"]
-        state["feedback"] = state["independent"]
-        tc.atomic_json(self.team.path, state)
-        result = self.agree()
-        self.assertEqual(result["stage"], "paused")
-        self.assertFalse(result["running"])
-        self.assertFalse(result["dual_approved"])
+    def test_natural_language_topics_and_quoted_rules_may_be_dispatched(self):
+        examples = ("真实凭据和明确禁止外发的内容仍受保护。",
+                    "我说的是在 team_context.py 中收窄规则，排除“明确禁止外发的内容/规则/提示”这类谈论规则本身的定语语境。",
+                    "前端不要上传原图到服务器", "论文方法部分强调不得泄露患者隐私",
+                    "修改密码校验逻辑并检查 token 过期提示", "排除“禁止外发”类规则误拦",
+                    "禁止外发调试日志", "不要发给 GPT 的提示怎么写？",
+                    '请解释 "不要发给 Codex" 的语义', "测试 `不要发云端` 这一短语",
+                    "“本次仅限本地”这条规则", "研究要求不得泄露受试者信息")
+        for sample in examples:
+            tc.check_shareable({"history":[sample], "draft":sample})
+        self.append("USER_INPUT", "/codex-bridge " + "。".join(examples))
+        self.team.handle(dict(self.brief("write"), draft=examples[0]))
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(result["discussions"], 0)
-        self.assertNotIn("a" * 24, json.dumps(result))
-        self.assertNotIn("last_result", result)
-        self.assertEqual(result["pause_kind"], "privacy")
+        for sample in examples:
+            self.assertIn(sample, json.loads(self.calls[0][1].prompt.splitlines()[-1])["brief"]["user_words"]["U3"])
 
-    def test_only_recorded_gpt_fields_get_the_narrower_word_filter(self):
-        for word in ("未公开", "confidential", "do not upload", "do not share", ".env",
-                     "密码", "口令", "私钥", "令牌", "密钥", "保密", "稿件原文", "论文原文", "专利交底",
+    def test_quoted_credentials_and_direct_opt_out_are_never_sent(self):
+        for value in ("不要发给 GPT", "不要发给 Codex", "不要发云端", "本次仅限本地",
+                      "这份材料仅在本地处理，不要外发", "这段内容不要发给 GPT，仅限本地处理",
+                      "请不要把“测试文本”发送给 GPT。", '“不要外发”是例子。请不要发给 GPT。',
+                      '“API_KEY=sk-1234567890abcdef”', '"Bearer EXAMPLE12345"',
+                      "`-----BEGIN PRIVATE KEY-----`", ".env.local", "config/token.key", "credentials.json"):
+            with self.subTest(value=value), self.assertRaises(tc.PrivateMaterial):
+                self.team.handle(dict(self.brief("write"), draft=value))
+        self.assertEqual(self.calls, [])
+
+    def test_natural_language_topics_are_not_secret_values(self):
+        for word in ("未公开", "confidential", "密码", "口令", "私钥", "令牌", "密钥", "保密", "稿件原文", "论文原文", "专利交底"):
+            tc.check_shareable(word)
+        for word in ("do not upload", "do not share", ".env",
                      "token=abc", "sk-" + "s" * 26, "Bearer " + "A" * 30):
             for field in ("context", "goal", "plan", "feedback", "independent_proposal"):
                 with self.subTest(field=field, word=word), self.assertRaises(ValueError):
@@ -414,80 +522,16 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.team.handle(self.brief("write"))
         with self.assertRaises(ValueError):
-            self.agree("未公开")
-        self.agree()
+            self.send("iterate",feedback="本次仅限本地")
         with self.assertRaises(ValueError):
-            self.audit(draft="confidential")
+            self.send("iterate",draft="不要发给 GPT")
         with self.assertRaises(ValueError):
-            self.send("audit", draft="text", evidence={"C1": "do not share", "C2": "ok"})
-        self.assertEqual(len(self.calls), 2)
-        self.append("USER_INPUT", "未公开")
+            self.send("iterate",draft="text",decisions={"accepted":["do not share"]})
+        self.append("USER_INPUT", "本轮不要发给 GPT")
         with self.assertRaises(ValueError):
-            self.send("amend", **{k: v for k, v in self.brief().items() if k != "action"})
+            self.send("iterate",feedback="revise")
+        self.assertEqual(len(self.calls), 1)
 
-    def test_command_receipts_in_nested_workdir_without_cwd(self):
-        wd = self.root / "子 项目"
-        wd.mkdir()
-        def check(command, expected, **args):
-            task = {"outputs": [], "inspect_after": tc.last_step(self.team.binding), "check": command}
-            self.tool("run_command", dict(CommandLine=command, WaitMsBeforeAsync=6000, **args))
-            receipt = tc.inspect_receipts(self.team.binding, wd, task)
-            self.assertEqual(receipt["check_step"] is not None, expected, command)
-        for command in (f'cd "{wd}" && python -m unittest',
-                        "Set-Location -LiteralPath '子 项目'; python -B -m unittest",
-                        "Push-Location '.\\子 项目'\npython tests.py",
-                        "Push-Location -Path '子 项目'; python -m unittest; Pop-Location",
-                        'git -C "子 项目" diff --check',
-                        'python -m unittest discover -s "子 项目/tests"',
-                        f'python -B "{wd / "tests.py"}"', 'pytest --rootdir="子 项目"'):
-            check(command, True)
-        for command in ("python -m unittest", 'python "子 项目-2/tests.py"',
-                        'python "子 项目/../other/test.py"', 'cd "子 项目"; cd ..; python tests.py',
-                        'python root.py # 子 项目', 'python "子 项目/test.py"; python other.py',
-                        f'python "{wd}/test.py" "{self.base}/other.py"'):
-            check(command, False)
-        check(f'python "{wd / "tests.py"}"', False, WorkingDirectory=str(self.root))
-        check("python tests.py", True, cwd=str(wd))
-
-    def test_directory_wrapper_cannot_substitute_an_unagreed_check(self):
-        wd = self.root / "module"
-        wd.mkdir()
-        for cmd, expected in (("cd module; python test.py", True), ("cd module; python other.py", False),
-                              ("cd module; python test.py; echo ok", False), ("cd module-two; python test.py", False),
-                              ("python test.py", False), ("Set-Location module && python test.py", True)):
-            task = {"outputs": [], "inspect_after": tc.last_step(self.team.binding), "check": "python test.py"}
-            self.tool("run_command", {"CommandLine": cmd})
-            receipt = tc.inspect_receipts(self.team.binding, wd, task)
-            self.assertEqual(receipt["check_step"] is not None, expected, cmd)
-
-    def test_stored_feedback_is_scanned_for_all_redaction_patterns(self):
-        for value in ("sk-" + "x" * 24, "ghp_" + "x" * 24, "github_pat_" + "x" * 24,
-                      "AIza" + "x" * 26, "Bearer " + "y" * 28, "EXAMPLE_TOKEN=mock_fixture",
-                      '{"password": "synthetic_value"}', "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----"):
-            for key in ("agreed", "merged"):
-                with self.assertRaisesRegex(ValueError, "private"):
-                    tc.check_exchange_packet({key: {"feedback": {"checked_items": [value]}}})
-        with self.assertRaisesRegex(ValueError, "private"):
-            tc.check_exchange_packet({"merged": {"feedback": {"gemini": "未公开"}}})
-
-    def test_receipt_timestamp_preserves_fractional_precision_and_write_order(self):
-        path = self.root / "sum.py"
-        path.write_text("assert True", encoding="utf8")
-        stamp = datetime(2026, 12, 12, 7, 41, 31, tzinfo=timezone.utc).timestamp() + 0.75
-        os.utime(path, (stamp, stamp))
-        for second, accept in (("30", False), ("31", True), ("31.250", False), ("31.800", True)):
-            task = {"outputs": [path.name], "check": "python sum.py", "inspect_after": tc.last_step(self.team.binding)}
-            self.append("PLANNER_RESPONSE", created_at=f"2026-12-12T07:41:{second}Z", tool_calls=[
-                {"name": "read_file", "args": {"Path": str(path)}},
-                {"name": "run_command", "args": {"CommandLine": task["check"]}}])
-            self.append("GENERIC", "read")
-            self.append("GENERIC", "Command exited with code 0.")
-            result = tc.inspect_receipts(self.team.binding, self.root, task)
-            self.assertEqual((bool(result["reads"]), result["check_step"] is not None), (accept, accept))
-            self.tool("edit_file", {"Path": str(path)})
-            after = tc.inspect_receipts(self.team.binding, self.root, task)
-            self.assertFalse(after["reads"])
-            self.assertIsNone(after["check_step"])
 
     def test_preinvocation_registers_per_chat_without_injecting_foreign_board(self):
         ledger = self.art / "memory_ledger.md"
@@ -544,34 +588,6 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(cs.resolve_active_ledger(child, state_dir=self.state), (None, "ambiguous"))
         self.assertEqual(cs.resolve_active_ledger(child, state_dir=self.state, conversation_id="b")[0], path)
 
-    def test_team_timeout_selects_current_team_only_and_keeps_compatibility(self):
-        view = self.team.handle(self.brief())
-        identity = {"conversation": self.cid, "workdir": str(self.root)}
-        active = tc.read_json(self.team.path)
-        active["inflight"] = {"phase": "plan"}
-        tc.atomic_json(self.team.path, active)
-        mcp = server.StdioMcpServer()
-        self.addCleanup(mcp._pool.shutdown)
-        job = Future()
-        self.addCleanup(job.cancel)
-        mcp._jobs[self.cid] = ("test", job)
-        alias = f"team-{view['task_id']}-planner"
-        expected = dict(alias=alias, model="m", effort="high", current_step="testing",
-                        activity="command", elapsed_sec=3)
-        row = dict(expected, workdir=str(self.root), prompt_preview="hidden")
-        other = dict(row, alias="team-abcd12345678-planner")
-        private = dict(row, workdir=str(self.root / "论文"))
-        with patch.object(bc.BridgeTelemetryStore, "read_snapshot") as snap:
-            snap.return_value = {"active_calls": [other, private, row]}
-            live = mcp._team_call(identity, False)
-            self.assertTrue(live["running"])
-            self.assertFalse(live["dual_approved"])
-            self.assertIn("next", live)
-            self.assertEqual(live.get("live_progress"), expected)
-            snap.return_value = {"active_calls": [other, private]}
-            self.assertNotIn("live_progress", mcp._team_call(identity, False))
-            snap.side_effect = PermissionError("locked")
-            self.assertTrue(mcp._team_call(identity, False)["running"])
 
     def test_numeric_latest_model_and_incompatible_effort_are_not_silently_switched(self):
         cat = catalog("gpt-6.9-astra", "gpt-6.10-astra", "gpt-7-astra-preview", "gpt-8-sol")
@@ -596,7 +612,7 @@ class TeamTests(unittest.TestCase):
 
     def test_local_only_and_sensitive_direct_do_not_record_content(self):
         with self.assertRaisesRegex(ValueError, "private"):
-            self.team.handle({"action": "start", "route": "direct", "reason": "未公开的虚构示例"})
+            self.team.handle({"action": "start", "route": "direct", "reason": "不要发给 GPT"})
         (self.root / ".codex-bridge-local-only").touch()
         with self.assertRaisesRegex(ValueError, "Local-only"):
             self.team.handle({"action": "start", "route": "direct", "reason": "personal"})
@@ -606,7 +622,7 @@ class TeamTests(unittest.TestCase):
     def test_direct_cannot_silently_downgrade_an_explicit_dual_review(self):
         self.append("USER_INPUT", "请你们双方审核这句话。")
         direct = {"action": "start", "route": "direct", "reason": "short wording"}
-        with self.assertRaisesRegex(ValueError, "explicit"):
+        with self.assertRaisesRegex(ValueError, "明确要求协作"):
             self.team.handle(direct)
         self.append("USER_INPUT", "只改标点，不需要双方审核。")
         self.assertEqual(self.team.handle(direct)["stage"], "direct")
@@ -626,211 +642,63 @@ class TeamTests(unittest.TestCase):
             self.append("USER_INPUT", sentence + suffix)
             p = dict(self.payload, lastUserInput=sentence + suffix)
             guide = gate.evaluate_pre_invocation(p)["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("team --workdir", guide)
+            self.assertIn("codex_bridge_team", guide)
         self.team.handle(self.brief())
         self.append("USER_INPUT", sentence)
         guide = gate.evaluate_pre_invocation(payload)["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("amend", guide)
-
-    def test_new_task_in_same_chat_cannot_inherit_model_or_effort(self):
-        self.team.handle(self.brief("write"))
-        self.agree()
-        self.audit(draft="合成练习的一加二等于三。")
-        self.send("finish", approve=True, reason="核对了算式")
-        self.append("USER_INPUT", "新任务是实现一个模块")
-        view = self.team.status()
-        self.assertNotIn("models", view)
-        self.assertNotIn("history", view)
-        request = self.brief("build")
-        request.pop("models")
-        before = len(self.calls)
-        with self.assertRaisesRegex(ValueError, "Gemini must select"):
-            self.team.handle(request)
-        self.assertEqual(len(self.calls), before)
-        request["models"] = {"review_model": "gpt-6.3-astra", "review_effort": "xhigh",
-                             "work_effort": "low", "reason": "small change with difficult proof"}
-        self.team.handle(request)
-        self.assertEqual((self.calls[-1][1].model, self.calls[-1][1].effort), ("gpt-6.3-astra", "xhigh"))
-        self.agree()
-        self.send("work")
-        self.assertEqual((self.calls[-1][1].model, self.calls[-1][1].effort), ("gpt-6.3-astra", "high"))
-
-    def test_worker_effort_floor_covers_legacy_tasks_but_never_forces_the_reviewer(self):
-        request = self.brief()
-        request["models"].update(work_effort="medium", review_effort="low")
-        view = self.team.handle(request)
-        self.assertEqual(view["models"]["work_effort"], "high")
-        self.assertEqual(view["models"]["requested_work_effort"], "medium")
-        self.assertEqual(self.calls[0][1].effort, "low")
-        self.agree()
-        legacy = tc.read_json(self.team.path)
-        legacy["models"]["work_effort"] = "low"
-        tc.atomic_json(self.team.path, legacy)
-        self.send("work")
-        self.assertEqual(self.calls[-1][1].effort, "high")
-        self.assertIn("high", self.calls[-1][1].workflow["selection_reason"])
-        self.receipts()
-        self.audit()
-        self.assertEqual(self.calls[-1][1].effort, "low")
-
-    def test_worker_no_compatible_high_level_cannot_run_or_downgrade(self):
-        cat = catalog("gpt-6.3-astra")
-        cat["models"][0]["supported_reasoning_levels"] = ["low", "medium"]
-        with self.assertRaisesRegex(ValueError, "high"):
-            bc.flagship_worker(cat, "medium")
-        cat["models"][0]["supported_reasoning_levels"] += ["high", "xhigh", "max", "ultra", "persistent"]
-        for level in ("high", "xhigh", "max", "ultra", "persistent"):
-            self.assertEqual(bc.flagship_worker(cat, level), ("gpt-6.3-astra", level))
-        for level in (None, "low", "medium"):
-            self.assertEqual(bc.flagship_worker(cat, level), ("gpt-6.3-astra", "high"))
-
-    def test_phase_specific_reselection_is_validated_and_recorded(self):
-        self.team.handle(self.brief())
-        self.agree()
-        with self.assertRaisesRegex(ValueError, "Unsupported effort"):
-            self.send("work", models={"work_effort": "invalid", "reason": "bad effort"})
-        self.send("work", models={"work_effort": "low", "reason": "trivial mechanical patch"})
-        self.assertEqual(self.calls[-1][1].effort, "high")
-        self.receipts()
-        self.audit(models={"review_model": "gpt-6.3-astra", "review_effort": "xhigh",
-                           "reason": "adversarial final verification"})
-        options = self.calls[-1][1]
-        self.assertEqual((options.model, options.effort, options.sandbox), ("gpt-6.3-astra", "xhigh", "read-only"))
-        recorded = tc.read_json(self.team.path)["events"][-1]
-        self.assertEqual(recorded["selection_reason"], "adversarial final verification")
-
-    def test_full_discussion_reject_revise_and_verify(self):
-        a = self.team.handle(self.brief())
-        self.assertEqual(a["stage"], "agree")
-        self.assertEqual(self.team.handle(self.brief())["revision"], a["revision"])
-        self.assertEqual(len(self.calls), 1)
-        first = self.calls[0][1]
-        self.assertIn("给初学者讲清楚", first.prompt)
-        self.assertIn("请检查加法", first.prompt)
-        for excluded in ("GEMINI_INDEPENDENT_DRAFT", "EXCLUDED", "UNTRUSTED_PROPOSAL"):
-            self.assertNotIn(excluded, first.prompt)
-        self.assertTrue(first.no_auto_context)
-        with self.assertRaises(ValueError):
-            self.send("work")
-        self.fail_review = True
-        self.assertEqual(self.agree()["stage"], "agree")
-        self.fail_review = False
-        self.assertEqual(self.agree("include zero case")["stage"], "work")
-        self.assertIn("off by one", self.calls[-1][1].prompt)
-        self.assertEqual(self.calls[-1][0], "resume")
-        self.assertEqual(self.calls[-1][1].sandbox, "read-only")
-        self.assertEqual(self.send("work")["stage"], "audit")
-        worker = self.calls[-1]
-        self.assertEqual((worker[1].model, worker[1].effort), ("gpt-6.3-astra", "xhigh"))
-        self.receipts()
-        self.assertEqual(self.audit()["stage"], "finish")
-        self.assertTrue(self.finish()["dual_approved"])
-
-    def test_gemini_rejection_reuses_worker_and_checks_after_revision(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        worker = self.calls[-1]
-        self.assertEqual(self.send("reject", reason="coverage", fix="negative cases")["stage"], "agree")
-        self.agree("add negative input")
-        self.assertIn("negative cases", self.calls[-1][1].prompt)
-        self.send("work")
-        self.assertEqual(self.calls[-1][-1], "sess-" + worker[2])
-        with self.assertRaisesRegex(ValueError, "read these"):
-            self.audit()
-        self.receipts(1)
-        with self.assertRaisesRegex(ValueError, "zero exit"):
-            self.audit()
-        self.receipts()
-        self.assertEqual(self.audit()["stage"], "finish")
-        self.assertTrue(self.finish()["dual_approved"])
-
-    def test_gpt_rejection_reopens_negotiation_before_rework(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        self.receipts()
-        self.fail_review = True
-        self.assertEqual(self.audit()["stage"], "agree")
-        with self.assertRaises(ValueError):
-            self.finish()
-        self.fail_review = False
-        self.agree("remove extra increment and add regression test")
-        self.send("work")
-        self.receipts()
-        self.assertEqual(self.audit()["stage"], "finish")
-        self.assertTrue(self.finish()["dual_approved"])
-        self.assertEqual(self.calls[-1][1].model, "gpt-6.2-sol")
-        self.assertEqual(self.calls[-1][1].effort, "high")
-        (self.root / "sum.py").write_text("changed", encoding="utf8")
-        stale = self.team.status()
-        self.assertFalse(stale["dual_approved"])
-        self.assertNotIn("presentation", stale)
-        self.assertNotIn("approved_draft", stale)
-        self.assertEqual(stale["stage"], "audit")
+        self.assertIn("iterate", guide)
 
 
-    def test_second_bound_repository_only_after_real_acceptance(self):
-        other = self.base / "other"
-        other.mkdir()
-        tc.bind_host(dict(self.payload, workspacePaths=[str(self.root), str(other)]))
-        second = team.Collaboration(SimpleNamespace(conversation=self.cid,workdir=str(other),state_dir=self.state),cb)
-        self.team.handle(self.brief("write"))
-        with self.assertRaises(ValueError):
-            second.handle(self.brief("write"))
-        self.agree()
-        self.audit(draft="First output for acceptance")
-        self.send("finish",approve=True,reason="Reviewed the final result")
-        self.assertEqual(second.status()["stage"],"start")
-        start=second.handle(self.brief("write"))
-        self.assertEqual(start["stage"],"agree")
-        self.assertFalse(start["dual_approved"])
-        self.assertEqual(start["discussions"],0)
-        self.assertNotIn("First output for acceptance", self.calls[-1][1].prompt)
-        current=tc.read_json(second.path)
-        self.assertEqual(current["finished_roots"],[str(self.root)])
-        packet = self.calls[-1][1].prompt
-        self.assertIn('"completed_roots": 1',packet)
-        self.assertIn('"bound_roots": 2',packet)
-        self.assertNotIn(str(self.root),packet)
-        self.assertIn("current workdir",packet)
-        self.assertIn("Each other folder needs",packet)
-        self.assertIn("already evidenced",packet)
+    def test_simplify_prose_boundaries_in_feedback_and_reports(self):
+        for text in ("max_tokens=32 时", "max_tokens=32 when", "secret_scan: enabled in config",
+                     "\x60max_tokens=32 时\x60", "\x60max_tokens=32 when\x60", "“max_tokens=32 时”"):
+            with self.subTest(text=text):
+                for mode in (False, True):
+                    tc.check_shareable(text, model_report=mode)
+                self.assertEqual(team.checked_report(dict(review(), summary=text), "audit")["summary"], text)
+                self.assertEqual(cs.redact_secrets(text), (text, 0))
+                self.assertEqual(server._summary_text(text, 200), text)
+        for tail in (" sid=EXAMPLE", " key: EXAMPLE", " +EXAMPLE", " @EXAMPLE", " #EXAMPLE", ' "EXAMPLE"'):
+            with self.subTest(tail=tail), self.assertRaises(tc.PrivateMaterial):
+                tc.check_shareable("max_tokens=32" + tail)
+        self.bad_report = dict(ready=True, summary="max_tokens=32 时")
+        self.assertEqual(self.team.handle(self.brief("write"))["stage"], "decide")
 
-    def test_separate_assessment_plan_and_bounded_repair(self):
-        start = self.team.handle(self.brief())
-        self.assertEqual((start["assessments"],start["discussions"]),(1,0))
-        self.fail_review=True
-        self.assertEqual(self.agree()["discussions"],1)
-        self.assertEqual(self.agree("include zero")["discussions"],2)
-        self.fail_review=False
-        self.assertEqual(self.agree("add negative cases")["discussions"],3)
-        self.assertEqual(self.send("work")["stage"],"audit")
-        self.receipts()
-        self.fail_review=True
-        a = self.audit()
-        self.assertEqual((a["stage"],a["discussions"],a["audits"]),("agree",3,1))
-        self.fail_review=False
-        repaired = self.agree("verify every boundary again")
-        self.assertEqual((repaired["repairs"], repaired["discussions"]),(1,3))
-        self.assertEqual(self.calls[-1][1].workflow["repair_round"],1)
-        self.send("work")
-        self.receipts()
-        self.assertEqual(self.audit()["audits"],2)
-        self.assertTrue(self.finish()["dual_approved"])
+    def test_simplify_json_escaped_keys_preserve_scope_and_siblings(self):
+        marker = "SYNTHETIC_SCOPE_TAIL"
+        for field, reverse in product(("sid", "session", "account"), (False, True)):
+            pairs = [(field, marker), ("mode", 'a " } { b'), ("密码", "无")]
+            obj = dict(reversed(pairs) if reverse else pairs)
+            raw = json.dumps(obj, indent=2)
+            for depth in range(4):
+                with self.subTest(field=field, reverse=reverse, depth=depth):
+                    self._assert_private_example(raw, marker)
+                    clean = cs.redact_secrets("intro\n" + raw + "\nfooter")[0]
+                    self.assertIn("intro", clean)
+                    self.assertNotIn(marker, clean)
+                    if depth == 0:
+                        self.assertEqual(cs.redact_secrets("intro " + raw + " footer")[0],
+                                         "intro [REDACTED] footer")
+                raw = json.dumps(raw)
+        raw = json.dumps([{"sid": "review", "mode": 'a " } { b'}, {"密码": "无"}], indent=2)
+        for _ in range(4):
+            self.assertEqual(cs.redact_secrets(raw), (raw, 0))
+            for mode in (False, True):
+                tc.check_shareable(raw, model_report=mode)
+            raw = json.dumps(raw)
 
-    def test_repair_and_audit_limits_cannot_loop(self):
-        self.team.handle(self.brief("write"))
-        self.agree()
-        self.fail_review=True
-        self.assertEqual(self.audit(draft="first version")["stage"], "agree")
-        self.fail_review=False
-        self.agree("change the conclusion")
-        self.fail_review=True
-        end=self.audit(draft="new version")
-        self.assertEqual((end["stage"], end["paused_phase"], end["audits"]),("paused","audit",2))
-        self.assertIn("复核",end["problem_zh"])
-        self.assertFalse(end["dual_approved"])
+    def test_simplify_composite_session_values_and_quoted_header_braces(self):
+        marker = "SYNTHETIC_SCOPE_TAIL"
+        for obj in ({"tag": "}", "deep": [marker]}, ["]", {"key": marker}]):
+            for fields in ({"session_id": obj}, {"sid": obj, "max_tokens": 32}, {"secret_scan": "enabled", "sid": obj}):
+                self._assert_private_example(json.dumps(fields, indent=2), marker)
+            self._assert_private_example("Cookie: SameSite=Lax; sid=" + json.dumps(obj, indent=2), marker)
+        self.assertNotIn(marker, cs.redact_secrets("session_id=(\n[1],\n" + marker + ")")[0])
+        self.assertNotIn(marker, cs.redact_secrets("session_id={\n" + marker)[0])
+        for value in ('"{"', '"{}"', '"a \\" } { b"', "'{'", "“{”", "\x60{\x60", '"{', "user's"):
+            with self.subTest(value=value):
+                self._assert_private_example(f"sid={marker}; mode={value}; Cookie: SameSite=Lax", marker)
+
 
     def test_public_terms_only_and_localized_negative_evidence(self):
         for sample in ("max_token: 4096","Cookie: SameSite=Lax","密码：无",'{"max_token":4096}'):
@@ -851,16 +719,463 @@ class TeamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             team.checked_report(dict(review(),summary="token=fixture"),"audit")
 
-    def test_preflight_preserves_privacy_and_new_notice(self):
-        self.team.handle(self.brief())
-        self.bad_report = dict(review(),summary="token=fixture")
-        r = self.agree()
-        task=tc.read_json(self.team.path)
-        self.assertEqual(task["pause_kind"],"privacy")
-        self.assertEqual(r["pause_kind"],"privacy")
-        self.assertNotIn("fixture",json.dumps(r))
-        notice=team.pause_notice(dict(task,discussions=3))
-        self.assertNotIn("讨论次数",notice["next_zh"])
+    def test_cb23_quoted_examples_keep_context_and_the_rejection(self):
+        for opening, closing in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("「", "」"), ("\x60", "\x60")):
+            example = opening + "API_KEY=sample-only" + closing
+            text = f"第 42 行漏检了{example}导致失败。检查第 7 行。"
+            with self.subTest(quote=opening):
+                report = review(False)
+                report["blocking_issues"][0]["evidence"] = text
+                clean = team.checked_report(report, "audit")
+                masked = clean["blocking_issues"][0]["evidence"]
+                self.assertEqual(clean["verdict"], "request_changes")
+                self.assertNotIn("sample-only", masked)
+                for detail in ("第 42 行漏检了", "示例已隐去", "导致失败", "检查第 7 行"):
+                    self.assertIn(detail, masked)
+                tc.check_shareable(clean, model_report=True)
+                self.assertEqual(tc.mask_report_text(masked), masked)
+                with self.assertRaises(tc.PrivateMaterial):
+                    team.checked_report(dict(review(), summary=text), "audit")
+
+    def test_cb23_quoted_values_and_multiple_examples_are_atomic(self):
+        for secret in ('API_KEY="sample. HIDDEN。more"',
+                       '"password": "sample. HIDDEN。more"',
+                       "‘token=sample. HIDDEN。more’", '“token=sample==”', 'token="sample=="',
+                       '“API_KEY=\\\"sample. HIDDEN\\\"”',
+                       '{"name":"example","password":"sample. HIDDEN。more"}'):
+            with self.subTest(example=secret):
+                text = 'Line 42: ' + secret + ' failed. Keep “case 8”. Retry “token=fixture”.'
+                masked = tc.mask_report_text(text)
+                for fragment in ("sample", "HIDDEN", "more", "fixture"):
+                    self.assertNotIn(fragment, masked)
+                for fragment in ("Line 42", "failed", "Keep “case 8”", "Retry"):
+                    self.assertIn(fragment, masked)
+                tc.check_shareable(masked, model_report=True)
+        for item in ('line “token=sample. HIDDEN', 'line "token=sample. HIDDEN”',
+                     'line token=sample\nHIDDEN', '-----BEGIN PRIVATE KEY----- HIDDEN'):
+            self.assertEqual(tc.mask_report_text(item), "示例已隐去。")
+        clean = '第 42 行“公开技术示例”正常。The "other" case passed.'
+        self.assertEqual(tc.mask_report_text(clean), clean)
+
+    def test_cb23_public_examples_share_a_narrow_policy_in_both_directions(self):
+        examples = ("secret_scan: enabled", "secret_scan=disabled", "cookie_policy: strict",
+                    "Cookie: SameSite=Lax", "Cookie: SameSite=Strict", "Cookie: SameSite=None",
+                    "max_token: 4096", "max_tokens: 4096", "密码：无")
+        for literal in examples:
+            for text in (literal, f"检查 \x60{literal}\x60 的行为。", f'比较“{literal}”与旧配置。',
+                         f'Case "{literal}" passed.'):
+                with self.subTest(text=text):
+                    for report in (False, True):
+                        tc.check_shareable(text, model_report=report)
+                        tc.check_shareable({"items":[{"evidence":text}]}, model_report=report)
+                    tc.check_exchange_packet({"merged":{"plan":text,"feedback":{"gemini":text}},
+                                              "independent_proposal":{"checked_items":[text]}})
+                    self.assertEqual(cs.redact_secrets(text), (text, 0))
+                    self.assertEqual(server._summary_text(text, 500), text)
+        config = {"secret_scan":"enabled","cookie_policy":"strict","max_tokens":4096}
+        raw = json.dumps(config)
+        for item in (config, raw, {"items":[config,raw]}):
+            tc.check_shareable(item)
+            tc.check_shareable(item, model_report=True)
+        self.assertEqual(cs.redact_secrets(raw), (raw, 0))
+
+    def test_cb23_invalid_settings_and_adjacent_credentials_stay_private(self):
+        for literal in ("secret_scan: enabled-OTHER", "secret_scan: enabledX", "cookie_policy: strict/OTHER",
+                        "cookie_policy: nope", 'Cookie: SameSite=Lax, "sid=OTHER"', "cookie_policy: strict; sid=OTHER", "secret_scan: x",
+                        "Cookie: SameSite=Lax; sid=OTHER", "Cookie: SameSite=Lax ; sid=OTHER",
+                        "Cookie: SameSite=LaxExtra", "max_token: 12x", "密码：无其他值",
+                        "secret_scan: enabled。token=abc", '“cookie_policy: strict” password=xyz',
+                        "secret_scan: enabled\nAPI_KEY=OTHER", '“API_KEY”：”sample-only”',
+                        {"secret_scan":"test"}, {"cookie_policy":"strict","token":"abc"},
+                        {"note":"Cookie: SameSite=Lax","more":[{"password":"x"}]}):
+            for report in (True, False):
+                with self.subTest(text=literal, report=report), self.assertRaises(tc.PrivateMaterial):
+                    tc.check_shareable(literal, model_report=report)
+        for private_text in ("本次仅限本地", "不要发给 GPT", "do not upload", ".env", "密码=DEMO", "私钥=DEMO"):
+            with self.assertRaises(tc.PrivateMaterial):
+                tc.check_shareable("secret_scan: enabled。" + private_text)
+        masked, count = cs.redact_secrets("secret_scan: enabled\nAPI_KEY=example-only\ncookie_policy: strict")
+        self.assertEqual(count, 1)
+        self.assertNotIn("example-only", masked)
+        self.assertIn("secret_scan: enabled", masked)
+        self.assertIn("cookie_policy: strict", masked)
+
+
+    def test_cb23_public_terms_need_a_complete_boundary(self):
+        for known in ("Cookie: SameSite=Lax", "cookie_policy: strict", "secret_scan: enabled", "max_token: 4096"):
+            for suffix in ('"extra', '" ; sid=OTHER', '\x60suffix', " ; sid=OTHER", '=OTHER', '.OTHER'):
+                for report in (False, True):
+                    with self.subTest(key=known, suffix=suffix, report=report), self.assertRaises(tc.PrivateMaterial):
+                        tc.check_shareable(known + suffix, model_report=report)
+        for text in ('secret_scan: enabled"extra', 'cookie_policy: strict" ; sid=OTHER'):
+            self.assertGreater(cs.redact_secrets(text)[1], 0)
+        wrapped = '正文“secret_scan: enabled”对照 \x60cookie_policy: strict\x60。'
+        self.assertEqual(cs.redact_secrets(wrapped), (wrapped, 0))
+        for text in ('"API_KEY": "secret_scan: enabled"', "token=secret_scan: enabled"):
+            self.assertGreater(cs.redact_secrets(text)[1], 0)
+            with self.assertRaises(tc.PrivateMaterial):
+                tc.check_shareable(text)
+
+    def test_cb23_ambiguous_quotes_and_safe_quoted_sentences(self):
+        for text in ('Here "token"="sample"OTHER failed.', 'Here “token=” “sample-only” failed.',
+                     'Here token="sample" + "OTHER" failed.', 'Before "token=sample. OTHER'):
+            masked = tc.mask_report_text(text)
+            for piece in ("sample", "OTHER"):
+                self.assertNotIn(piece, masked)
+        text = 'Here "token=sample-only" failed: API_KEY=other-fake. Keep “A. B”.'
+        result = tc.mask_report_text(text)
+        self.assertIn("Here", result)
+        self.assertIn("Keep “A. B”", result)
+        self.assertNotIn("sample-only", result)
+        self.assertNotIn("other-fake", result)
+
+    def test_cb23_context_redaction_does_not_leave_quoted_credentials(self):
+        for example in ('“API_KEY=sample-only”', '"token=sample-only"', "'password=sample-only'",
+                        "‘cookie_policy: sample-only’", '“API_KEY”： “sample-only extra”',
+                        'API_KEY="sample-only \\"extra\\" text"', 'token=“sample-only extra”',
+                        'API_KEY=“sample-only extra', 'token="sample-only extra'):
+            with self.subTest(example=example):
+                raw = "secret_scan: enabled\n检查 " + example
+                masked, count = cs.redact_secrets(raw)
+                self.assertEqual(count, 1)
+                self.assertIn("secret_scan: enabled", masked)
+                self.assertIn("检查", masked)
+                for value in ("sample-only", "extra"):
+                    self.assertNotIn(value, masked)
+        self.assertEqual(cs.redact_secrets('{"password":"example-only"}'),
+                         ('{"password":"[REDACTED]"}', 1))
+        for header in ("Cookie: SameSite=Lax; sid=OTHER", "Cookie: SameSite=Lax ; account=OTHER"):
+            masked, count = cs.redact_secrets(header + "\ncookie_policy: strict")
+            self.assertEqual(count, 1)
+            self.assertNotIn("OTHER", masked)
+            self.assertIn("cookie_policy: strict", masked)
+        public = "secret_scan: enabled, cookie_policy: strict"
+        self.assertEqual(cs.redact_secrets(public), (public, 0))
+        for is_report in (False, True):
+            tc.check_shareable(public, model_report=is_report)
+            with self.assertRaises(tc.PrivateMaterial):
+                tc.check_shareable(public + "; sid=fixture", model_report=is_report)
+
+    def test_cb23_escaped_json_private_at_every_handoff(self):
+        marker = "EXAMPLE-VALUES-DoNotCopy"
+        for key in ("API_KEY", "accessToken", "password", "密钥"):
+            msg = json.dumps({key: marker}, ensure_ascii=False)
+            for _ in range(3):
+                msg = json.dumps(msg, ensure_ascii=False)
+                for text in (msg, "log=" + msg, {"notes": [msg]}):
+                    for report in (True, False):
+                        with self.subTest(key=key, report=report), self.assertRaises(tc.PrivateMaterial):
+                            tc.check_shareable(text, model_report=report)
+                clean, count = cs.redact_secrets("log=" + msg)
+                self.assertGreater(count, 0)
+                self.assertNotIn(marker, clean)
+                with self.assertRaises(tc.PrivateMaterial):
+                    team.checked_report(dict(review(), summary=msg), "audit")
+                bad = dict(review(False), summary=msg)
+                bad["blocking_issues"][0]["evidence"] = "log=" + msg
+                safe = team.checked_report(bad,"audit")
+                self.assertNotIn(marker, json.dumps(safe))
+                self.assertEqual(safe["verdict"], "request_changes")
+                tc.check_exchange_packet({"agreed":{"feedback":safe}})
+                self.assertNotIn(marker, server._summary_text(msg, 300))
+
+    def _assert_private_example(self, text, marker):
+        for mode in (False, True):
+            with self.assertRaises(tc.PrivateMaterial):
+                tc.check_shareable(text, model_report=mode)
+        with self.assertRaisesRegex(ValueError, "private material"):
+            self.team.handle(dict(self.brief(), context=text))
+        self.assertFalse(self.calls)
+        self.assertFalse(self.team.path.exists())
+        with self.assertRaises(tc.PrivateMaterial):
+            team.checked_report(dict(review(), summary=text), "audit")
+        rejection = review(False)
+        rejection["blocking_issues"][0]["evidence"] = text
+        safe = team.checked_report(rejection, "audit")
+        self.assertEqual(safe["verdict"], "request_changes")
+        self.assertNotIn(marker, json.dumps(safe, ensure_ascii=False))
+        tc.check_exchange_packet({"agreed": {"feedback": safe}})
+        self.assertNotIn(marker, server._summary_text(text, 500))
+        clean, count = cs.redact_secrets(text)
+        self.assertGreater(count, 0)
+        self.assertNotIn(marker, clean)
+
+        path = self.root / "example.txt"
+        path.write_bytes(("intro\n" + text + "\nfooter").encode("utf8"))
+        pack = cs.build_context_pack(self.root, state_dir=self.state, include_auto_sources=False,
+                                     explicit_ledger=str(path), extra_context_files=[str(path)])
+        self.assertEqual([s["kind"] for s in pack["sources"]], ["ledger", "context_file"])
+        self.assertGreaterEqual(pack["redacted_count"], 2)
+        self.assertNotIn(marker, pack["text"])
+        self.assertEqual(pack["text"].count("footer"), 2)
+
+    def test_control_escapes_in_nested_json_and_prefixed_values(self):
+        marker = "SYNTHETIC" * 4
+        for gap in ("\t", "\n", "\r\n"):
+            text = '{"api_key"' + gap + ':"' + marker + '"}'
+            for depth in range(1, 4):
+                text = json.dumps(text)
+                with self.subTest(gap=gap, depth=depth):
+                    self._assert_private_example(text, marker)
+        for gap in "\n\r\t\b\f":
+            for kind, prefix in enumerate(("ghp_", "sk-", "AIza")):
+                text = "log" + gap + prefix + marker
+                for depth in range(1, 4):
+                    text = json.dumps(text)
+                    with self.subTest(gap=gap, kind=kind, depth=depth):
+                        self._assert_private_example(text, marker)
+
+    def test_spaced_fields_multiline_assignments_and_unpaired_quotes(self):
+        for marker in ("Z7qX", "SYNTHETIC_TAIL"):
+            for field in ("api key", "private key", "token", "__api key__", "_private key_", "_密码_"):
+                for sep in ("=", "\n:", "\r\n：\n", ":\r\n"):
+                    with self.subTest(length=len(marker), field=field, sep=sep):
+                        self._assert_private_example(field + sep + marker, marker)
+            for closing in cs.QUOTE_PAIRS.values():
+                with self.subTest(length=len(marker), closing=closing):
+                    self._assert_private_example(f"“API_KEY”：{closing}{marker}{closing}", marker)
+
+    session_fields = ("sid", "session", "session_id", "session-id", "JSESSIONID", "PHPSESSID", "account")
+
+    def test_session_fields_in_every_public_setting_order(self):
+        marker = "SYNTHETIC_TAIL"
+        settings = (("secret_scan", "enabled"), ("cookie_policy", "strict"), ("max_tokens", 4096))
+        for key in self.session_fields:
+            for index, fields in enumerate(permutations((*settings, (key, marker)))):
+                obj = dict(fields)
+                with self.subTest(key=key, order=index):
+                    for mode in (False, True):
+                        with self.assertRaises(tc.PrivateMaterial):
+                            tc.check_shareable(obj, model_report=mode)
+                    with self.assertRaises(tc.PrivateMaterial):
+                        team.checked_report(dict(review(), summary=obj), "audit")
+                    self._assert_private_example(json.dumps(obj, separators=(",", ":")), marker)
+                    self._assert_private_example(json.dumps(obj, indent=2), marker)
+
+    def test_session_fields_across_ordinary_fields_headers_and_escapes(self):
+        marker = "SYNTHETIC_TAIL"
+        ordinary = {"mode": "read", "env": "test"}
+        policy = {"cookie_policy": "strict"}
+        for key in self.session_fields:
+            for index, obj in enumerate((
+                    {key: marker, **ordinary, **policy}, {**policy, **ordinary, key: marker},
+                    {"mode": "read", key: marker, "env": "test", **policy},
+                    {"items": [{key: marker, "config": {"env": "test"}, "mode": 'a " } { b', **policy}]})):
+                with self.subTest(key=key, order=index):
+                    for mode in (False, True):
+                        with self.assertRaises(tc.PrivateMaterial):
+                            tc.check_shareable(obj, model_report=mode)
+                    for raw in (json.dumps(obj, separators=(",", ":")), json.dumps(obj, indent=2)):
+                        for depth in range(4):
+                            with self.subTest(depth=depth):
+                                self._assert_private_example(raw, marker)
+                            raw = json.dumps(raw)
+            for index, header in enumerate((
+                    f"{key}={marker}; mode=read; Cookie: SameSite=Lax",
+                    f"cookie_policy: strict, env=test, {key}={marker}, mode=read",
+                    f"mode=read，「{key}」：{marker}，env=test，secret_scan: enabled")):
+                with self.subTest(key=key, header=index):
+                    self._assert_private_example(header, marker)
+        multiple = {"sessionid": marker + "1", "account": marker + "2", **ordinary,
+                    **policy, "sid": marker + "3", "session": marker + "4"}
+        for text in (str(multiple), json.dumps(multiple, indent=2), json.dumps(json.dumps(multiple))):
+            self._assert_private_example(text, marker)
+
+    def test_independent_session_credentials_and_public_controls(self):
+        for value in (json.dumps(json.dumps({"session_id": "[REDACTED]"})),
+                      {"session-id": r"C:\new\test\readme.txt"}):
+            for mode in (False, True):
+                with self.assertRaises(tc.PrivateMaterial):
+                    tc.check_shareable(value, model_report=mode)
+        for key, marker in product(("session_id", "session-id", "JSESSIONID", "PHPSESSID"),
+                                   ("Z7q", "SYNTHETIC_TAIL")):
+            obj = {key: marker}
+            with self.subTest(key=key, length=len(marker)):
+                for mode in (False, True):
+                    with self.assertRaises(tc.PrivateMaterial):
+                        tc.check_shareable(obj, model_report=mode)
+                self._assert_private_example(f"{key}={marker}", marker)
+                raw = json.dumps(obj, indent=2)
+                for _ in range(4):
+                    self._assert_private_example(raw, marker)
+                    raw = json.dumps(raw)
+
+        config = {"mode": "read", "secret_scan": "enabled", "env": "test",
+                  "cookie_policy": "strict", "max_tokens": 4096}
+        for obj in (config, {"run": {"session": "review"}, "config": config},
+                    {**config, "mode": 'a " } { b', "env": r"C:\new\test\readme.txt"}):
+            for mode in (False, True):
+                tc.check_shareable(obj, model_report=mode)
+            for text in (json.dumps(obj, separators=(",", ":")), json.dumps(obj, indent=2),
+                         r"C:\new\test\session_id\readme.txt", r"\\server\share\account\report.md"):
+                for depth in range(4):
+                    with self.subTest(depth=depth):
+                        for mode in (False, True):
+                            tc.check_shareable(text, model_report=mode)
+                            tc.check_shareable({"evidence": [text]}, model_report=mode)
+                        self.assertEqual(cs.redact_secrets(text), (text, 0))
+                        self.assertEqual(server._summary_text(text, len(text)), text)
+                    text = json.dumps(text)
+
+    def test_quoted_policy_session_fields_and_line_breaks(self):
+        marker = "SYNTHETIC_TAIL"
+        policies = ("Cookie: SameSite=Lax", "cookie_policy: strict", "secret_scan: enabled",
+                    "密码：无", "max_token: 4096", "max_tokens: 4096")
+        fields = self.session_fields
+        self.assertEqual(len(cs.QUOTE_PAIRS), 7)
+        for policy in policies:
+            for left, right in cs.QUOTE_PAIRS.items():
+                text = left + policy + right
+                for mode in (False, True):
+                    tc.check_shareable(text, model_report=mode)
+                self.assertEqual(cs.redact_secrets(text), (text, 0))
+                self.assertEqual(server._summary_text(text, 500), text)
+                encoded = text
+                continued = text + "，\n「session_id」\r\n:\n" + marker
+                for depth in range(1, 4):
+                    encoded = json.dumps(encoded, ensure_ascii=False)
+                    continued = json.dumps(continued, ensure_ascii=False)
+                    with self.subTest(policy=policy, quote=left, depth=depth):
+                        for mode in (False, True):
+                            with self.assertRaises(tc.PrivateMaterial):
+                                tc.check_shareable(encoded, model_report=mode)
+                        self._assert_private_example(continued, marker)
+
+                suffixes = ["，「sid」=", "，『session』=", "，JSESSIONID=", "，PHPSESSID=",
+                            "; api key=\n", "; 「private key」\n:\r\n"]
+                suffixes.extend(f"，{a}{key}{b}=" for (a, b), key in zip(cs.QUOTE_PAIRS.items(), fields))
+                for gap in ("\n", "\r\n"):
+                    suffixes.extend(("，" + gap + "「session_id」=", "，『sid』" + gap + "：",
+                                     "; session_id=" + gap, "," + gap + '"account"' + gap + ":" + gap))
+                for index, suffix in enumerate(suffixes):
+                    with self.subTest(policy=policy, quote=left, suffix=index):
+                        self._assert_private_example(text + suffix + marker, marker)
+                with self.subTest(policy=policy, quote=left, multiline_value=True):
+                    self._assert_private_example(text + '，sid=\n"first\n' + marker + '"', marker)
+
+    def test_public_json_and_windows_paths_with_and_without_session_fields(self):
+        marker = "SYNTHETIC_TAIL"
+        config = {"secret_scan": "enabled", "cookie_policy": "strict", "max_tokens": 4096}
+        public = [r"C:\new\test\readme.txt", r"D:\notes\repo\temp", r"\\server\share\report.md"]
+        for indent in (None, 2):
+            public.append(json.dumps(config, indent=indent))
+            for key in self.session_fields:
+                with self.subTest(indent=indent, key=key):
+                    mixed = {**config, key: marker}
+                    for mode in (False, True):
+                        with self.assertRaises(tc.PrivateMaterial):
+                            tc.check_shareable(mixed, model_report=mode)
+                    self._assert_private_example(json.dumps(mixed, indent=indent), marker)
+        for text in public:
+            with self.subTest(text=text):
+                for mode in (False, True):
+                    tc.check_shareable(text, model_report=mode)
+                    tc.check_shareable({"evidence": [text]}, model_report=mode)
+                self.assertEqual(cs.redact_secrets(text), (text, 0))
+                self.assertEqual(server._summary_text(text, 500), text)
+
+    def test_cb23_mixed_cleartext_and_encoded_assignments(self):
+        encoded = json.dumps(json.dumps({"密钥": "FIXTURE-TAIL"}))
+        public = json.dumps(json.dumps({"secret_scan": "enabled"}))
+        self.assertEqual(cs.redact_secrets(public), (public, 0))
+        for text in ("password=sample " + encoded, encoded + " password=sample",
+                     r'api_key=\"sample FIXTURE-TAIL\"', "token=sample#FIXTURE-TAIL",
+                     r'log=\"password\": \"FIXTURE-TAIL\"'):
+            with self.subTest(sample=text):
+                clean, count = cs.redact_secrets("heading\n" + text + "\nfooter")
+                self.assertGreater(count, 0)
+                self.assertIn("heading", clean)
+                self.assertIn("footer", clean)
+                self.assertNotIn("FIXTURE-TAIL", clean)
+                self.assertNotIn("FIXTURE-TAIL", tc.mask_report_text(text))
+                for mode in (False, True):
+                    with self.assertRaises(tc.PrivateMaterial):
+                        tc.check_shareable(text, model_report=mode)
+
+    def test_cb23_joined_suffixes_and_unbounded_values_never_reappear(self):
+        marker = "SYNTHETIC_REMAINDER"
+        for op in (".","@",":","$","%","!","?","#","&","/","=","\u200b","。","", " + "):
+            for left, right in cs.QUOTE_PAIRS.items():
+                for sample in (f"token={left}sample{right}{op}{marker}",
+                               f"{left}API_KEY=sample{right}{op}{left}{marker}{right}"):
+                    text = "line 42: " + sample
+                    with self.subTest(op=op, quote=left):
+                        self.assertNotIn(marker, cs.redact_secrets(text)[0])
+                        self.assertNotIn(marker, tc.mask_report_text(text))
+                        result = team.checked_report(dict(review(False), summary=text), "audit")
+                        self.assertNotIn(marker, json.dumps(result))
+                        self.assertEqual(result["verdict"],"request_changes")
+        for text in ("token=sample。" + marker, "API_KEY=example！" + marker,
+                     '“token=sample with spaces ' + marker + '”',  "token=sample？" + marker,
+                     "token=sample.'"+marker+"'", "token=sample“"+marker+"”"):
+            self.assertNotIn(marker,tc.mask_report_text(text))
+            self.assertNotIn(marker,cs.redact_secrets(text)[0])
+        for prefix in ("Developers' checklist", "case [42", "用户的‘正常’说明"):
+            ans = tc.mask_report_text(prefix + ' “API_KEY=sample-only”导致失败。')
+            self.assertIn(prefix, ans)
+            self.assertIn("导致失败", ans)
+            self.assertNotIn("sample-only", ans)
+
+    def test_cb23_policy_must_end_before_untrusted_fields(self):
+        marker = "SYNTHETIC_SESSION"
+        examples = ("Cookie: SameSite=Lax","cookie_policy: strict","secret_scan: enabled",
+                    "密码：无","max_token: 4096","max_tokens: 4096")
+        for sample in examples:
+            for left,right in cs.QUOTE_PAIRS.items():
+                for suffix in ("; sid=", "；session=", " ; sid=", ", sid=", "，sid=", " # session_id="):
+                    data = left + sample + right + suffix + marker
+                    with self.subTest(example=sample,quote=left,suffix=suffix):
+                        for mode in (True,False):
+                            with self.assertRaises(tc.PrivateMaterial):
+                                tc.check_shareable({"row":data},model_report=mode)
+                        self.assertNotIn(marker, cs.redact_secrets(data)[0])
+                        self.assertNotIn(marker, tc.mask_report_text(data))
+
+    def test_cb23_context_files_and_ledgers_use_the_same_full_boundaries(self):
+        marker = "EXAMPLE_SESSION_111"
+        raw = json.dumps(json.dumps({"api_key":marker}))
+        samples = ["Cookie: SameSite=Lax; " + setting + "; sid=" + marker
+                   for setting in ("secret_scan: enabled", "max_tokens: 4096")]
+        samples += [f"{field}: SameSite=Lax; account={marker}" for field in
+                    ('"Cookie"', "\x60Cookie\x60", "**Cookie**", "Set-Cookie", "**Set-Cookie**")]
+        samples += [raw, f'“API_KEY=sample with spaces {marker}”', f"‘token=first {marker}’"]
+        for i,sample in enumerate(samples):
+            with self.subTest(i=i):
+                clean, n = cs.redact_secrets(sample)
+                self.assertGreater(n,0)
+                self.assertNotIn(marker,clean)
+                path = self.root / "public.txt"
+                path.write_text("intro\n" + sample + "\nfooter", "utf8")
+                for key in ({"extra_context_files":[str(path)]},{"explicit_ledger":str(path)}):
+                    pack=cs.build_context_pack(self.root,state_dir=self.state,include_auto_sources=False,**key)
+                    self.assertTrue(pack["included"])
+                    self.assertGreater(pack["redacted_count"],0)
+                    self.assertNotIn(marker,pack["text"])
+
+    def test_cb23_public_policy_in_prose_and_pretty_json(self):
+        examples = ("使用secret_scan: enabled检查开关。", "检查cookie_policy: strict（默认策略）",
+                    "| Cookie: SameSite=Lax | pass |", "secret_scan: enabled # scanner",
+                    "设置max_tokens: 4096，继续。", "Cookie: SameSite=Lax (示例)",
+                    json.dumps({"secret_scan":"enabled","cookie_policy":"strict","max_tokens":4096},indent=2))
+        for text in examples:
+            with self.subTest(text=text):
+                for mode in (False,True):
+                    tc.check_shareable(text,model_report=mode)
+                    tc.check_shareable({"evidence":[text]},model_report=mode)
+                self.assertEqual(cs.redact_secrets(text),(text,0))
+
+    def test_cb23_unsafe_followup_does_not_spend_audit_or_touch_state(self):
+        self.team.handle(self.brief("write"))
+        before=self.team.path.read_bytes()
+        calls=len(self.calls)
+        for draft in ('“Cookie: SameSite=Lax”; sid=EXAMPLE',
+                      json.dumps(json.dumps({"token":"sample-only"}))):
+            with self.assertRaisesRegex(ValueError,"private material"):
+                self.send("iterate",draft=draft)
+            self.assertEqual(len(self.calls), calls)
+            self.assertEqual(self.team.path.read_bytes(), before)
+        self.assertEqual(self.send("iterate",draft="启用secret_scan: enabled（示例）。")["stage"], "complete")
+
 
     def test_pretool_read_only_queries_and_missing_live_input(self):
         def decision(cmd):
@@ -876,6 +1191,110 @@ class TeamTests(unittest.TestCase):
             self.assertEqual(decision("git status"),"allow")
             self.assertEqual(decision("codex exec run"),"deny")
 
+    def test_building_configuration_and_bound_directories_survive_resume(self):
+        second = self.base / "另一个 仓库"
+        locked = self.base / "本地"
+        research = self.base / "论文"
+        for folder in (second,locked,research):
+            folder.mkdir()
+        (locked / ".codex-bridge-local-only").touch()
+        payload = dict(self.payload, workspacePaths=[str(self.root), str(second), str(second), str(locked), str(research)])
+        tc.bind_host(payload)
+        self.team = team.Collaboration(self.args, cb)
+        tc.atomic_json(self.root/".codex-bridge.json", {"network_access":True, "approval":"on-request"})
+        view = self.team.handle(dict(self.brief(),sandbox="danger-full-access",add_dir=[str(self.base)]))
+        self.assertEqual(view["permissions"]["additional_count"], 1)
+        self.assertTrue(view["permissions"]["network_access"])
+        self.assertEqual(server.recent_workflows(Path(self.state))[0]["permissions"]["additional_count"],1)
+        self.send("iterate", feedback="核实第二个仓库")
+        self.assertEqual([call[0] for call in self.calls], ["run", "resume"])
+        for mode, args, alias, sid in self.calls:
+            self.assertEqual(args.add_dir,[str(second)])
+            self.assertEqual(args.sandbox,"workspace-write")
+            self.assertEqual(args.approval,"on-request")
+            self.assertIn("sandbox_workspace_write.network_access=true", args.config)
+            self.assertIn("subagents for",args.prompt)
+            self.assertIn("Never git push",args.prompt)
+            self.assertIn(second.name,args.prompt)
+            self.assertNotIn(locked.name,args.prompt)
+            self.assertNotIn(research.name,args.prompt)
+            cmd = cb.build_codex_command(codex_bin="codex",mode=mode,workdir=self.root,model=args.model,
+                effort=args.effort,sandbox=args.sandbox,approval=args.approval,output_file=self.base/"result.json",
+                schema_file=None,images=[],add_dirs=args.add_dir,worktree=False,skip_git_repo_check=True,
+                session_id=sid,extra_configs=args.config)
+            self.assertEqual(cmd[cmd.index("--add-dir")+1],str(second))
+            if sid:
+                self.assertLess(cmd.index("--add-dir"),cmd.index("resume"))
+
+    def test_research_sibling_requires_slash_and_research_tag(self):
+        other = self.base/"专利"
+        other.mkdir()
+        tc.bind_host(dict(self.payload,workspacePaths=[str(self.root),str(other)]))
+        self.team = team.Collaboration(self.args,cb)
+        self.append("USER_INPUT", "让 GPT 审核这个表格")
+        self.team.handle(dict(self.brief(), sharing="research",history=[2]))
+        self.assertEqual(self.calls[0][1].add_dir, [])
+        self.send("deliver",presentation="完成")
+        self.append("USER_INPUT", "/codex-bridge 请实现这个表格")
+        self.team.handle(dict(self.brief(), sharing="research"))
+        self.assertEqual(self.calls[-1][1].add_dir,[str(other)])
+
+    def test_writing_never_inherits_project_privileges_or_extra_roots(self):
+        sibling = self.base/"other"
+        sibling.mkdir()
+        tc.bind_host(dict(self.payload, workspacePaths=[str(self.root),str(sibling)]))
+        self.team = team.Collaboration(self.args,cb)
+        tc.atomic_json(self.root/".codex-bridge.json", {"sandbox":"danger-full-access", "network_access":True})
+        with patch.dict(os.environ, CODEX_BRIDGE_SANDBOX="danger-full-access"):
+            self.team.handle(self.brief("write"))
+            self.send("iterate", draft="revise the original")
+        for mode,args,alias,sid in self.calls:
+            self.assertEqual(args.sandbox,"read-only")
+            self.assertFalse(getattr(args,"add_dir",None))
+            self.assertFalse(args.config)
+            self.assertIn("No uploads, external services or additional agents",args.prompt)
+            self.assertNotIn("subagents for",args.prompt)
+
+    def test_building_config_precedence_and_failure_isolation(self):
+        config = self.root / ".codex-bridge.json"
+        with patch.object(cb,"resolve_defaults", return_value={"sandbox":"read-only","approval":"never"}):
+            self.assertEqual(cb.building_permissions(self.root)["sandbox"],"read-only")
+            tc.atomic_json(config, dict(sandbox="danger-full-access", approval="on-request"))
+            self.assertEqual(cb.building_permissions(self.root)["sandbox"],"danger-full-access")
+            with patch.dict(os.environ, CODEX_BRIDGE_SANDBOX="workspace-write", CODEX_BRIDGE_NETWORK_ACCESS="1",
+                            CODEX_BRIDGE_APPROVAL="never"):
+                self.assertEqual(cb.building_permissions(self.root),
+                                 dict(sandbox="workspace-write",network_access=True,approval="never"))
+        for invalid in ({"sandbox":"full"}, {"network_access":"yes"}, {"approval":"invalid"}):
+            tc.atomic_json(config,invalid)
+            with self.assertRaises(ValueError):
+                self.team.handle(self.brief())
+        self.assertFalse(self.calls)
+
+    def test_runtime_matches_requested_full_access_and_rejects_mismatch(self):
+        tc.atomic_json(self.root/".codex-bridge.json", {"sandbox":"danger-full-access"})
+        observed = {"model":"gpt-6.3-astra","effort":"high","sandbox":"danger-full-access","approval":"never"}
+        with patch.object(team,"runtime_metadata",return_value=observed):
+            view = self.team.handle(self.brief())
+            self.assertEqual(view["stage"],"decide")
+            self.assertTrue(view["permissions"]["confirmed"])
+            self.assertEqual(self.calls[0][1].sandbox,"danger-full-access")
+            self.assertEqual(self.calls[0][1].workflow["permissions"]["sandbox"],"danger-full-access")
+        with patch.object(team,"runtime_metadata",return_value={**observed,"sandbox":"read-only"}):
+            failed=self.send("iterate",feedback="核对成果")
+        self.assertEqual(failed["stage"],"interrupted")
+        self.assertFalse(failed["can_retry"])
+        self.assertEqual(failed["permissions"]["sandbox"],"read-only")
+        self.assertIn("权限",failed["problem"])
+
+    def test_permission_changes_do_not_escalate_an_active_turn(self):
+        self.team.handle(self.brief())
+        tc.atomic_json(self.root/".codex-bridge.json", {"sandbox":"danger-full-access"})
+        with self.assertRaisesRegex(ValueError,"权限配置"):
+            self.send("iterate",feedback="adjust implementation")
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.send("deliver",presentation="已保留")["stage"],"complete")
+
     def test_workspace_roots_only_and_private_siblings(self):
         root=self.base/"second"
         root.mkdir()
@@ -885,8 +1304,12 @@ class TeamTests(unittest.TestCase):
         tc.bind_host(payload)
         self.assertEqual(len(tc.verified_binding(self.cid,root,self.state)["roots"]),2)
         (root/".codex-bridge-local-only").touch()
+        binding = tc.verified_binding(self.cid,self.root,self.state)
+        self.assertEqual(tc.additional_roots(binding,self.root,research=True), [])
+        locked = team.Collaboration(SimpleNamespace(workdir=str(root), state_dir=self.state, conversation=self.cid),cb)
         with self.assertRaisesRegex(ValueError,"local-only|Local-only"):
-            tc.verified_binding(self.cid,self.root,self.state)
+            locked.handle(self.brief())
+        self.assertEqual(self.calls, [])
 
     def test_task_projection_labels_disambiguation_and_blocker_privacy(self):
         issue = {"issue":"Missing a catch-up event","location":"callback test","evidence":"NOT_DISPLAYED"}
@@ -917,6 +1340,54 @@ class TeamTests(unittest.TestCase):
             self.assertEqual(cached["windows"],good["windows"])
             self.assertNotIn("internal.example",str(cached))
             self.assertFalse(service.get_quota(force=True).get("stale"))
+
+
+    def test_mcp_checks_fresh_status_once_per_response_and_deduplicates_dispatch(self):
+        mcp = server.StdioMcpServer()
+        self.addCleanup(mcp._pool.shutdown)
+        args = dict(conversation=self.cid, workdir=str(self.root), wait_seconds=45,
+                    request_json=json.dumps(self.brief()))
+        original = team.Collaboration.status
+        with patch.object(team.Collaboration, "status", autospec=True, side_effect=original) as checks:
+            first = mcp._team_call(args, True)
+            self.assertEqual(first["stage"], "decide")
+            self.assertEqual(checks.call_count, 1)
+            self.assertEqual(mcp._team_call(args, True)["revision"], first["revision"])
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(checks.call_count, 2)
+            self.append("USER_INPUT", "补充说明")
+            self.assertFalse(mcp._team_call(args, False)["dual_approved"])
+            self.assertEqual(checks.call_count, 3)
+
+    def test_observed_host_action_envelope_and_misplaced_model_fields(self):
+        mcp = server.StdioMcpServer()
+        self.addCleanup(mcp._pool.shutdown)
+        payload = dict(mode="writing", sharing="research", reviewer_model="gpt-6.2-sol",
+                       review_effort="high", read_only=True, max_rounds=1,
+                       goal="请核对数字", draft="从十二分钟降至九分钟")
+        args = dict(conversation=self.cid, workdir=str(self.root), request_json=json.dumps(payload))
+        with self.assertRaisesRegex(ValueError, "request_json"):
+            mcp._team_call(args, True)
+        self.assertEqual(server.recent_preflight(Path(self.state))["code"], "request")
+        self.assertFalse(self.team.path.exists())
+        for conflict in (dict(action="deliver"), dict(mode="building"), dict(models={"review_effort":"low"})):
+            with self.assertRaises(ValueError):
+                mcp._team_call(dict(args, action="start", request_json=json.dumps(dict(payload, **conflict))), True)
+        self.assertFalse(self.calls)
+        done = mcp._team_call(dict(args, action="start"), True)
+        self.assertEqual(done["round"], 1)
+        self.assertEqual(self.calls[0][1].model, "gpt-6.2-sol")
+        self.assertEqual(self.calls[0][1].effort, "high")
+        self.assertEqual(self.calls[0][1].sandbox, "read-only")
+        self.assertIsNone(server.recent_preflight(Path(self.state)))
+
+    def test_preflight_does_not_mask_a_more_recent_success_or_imply_a_hung_call(self):
+        folder = tc.conversation_dir("other", self.state)
+        tc.preflight(folder, "preparing")
+        with patch.object(server.time, "time", return_value=time.time()+100):
+            self.assertEqual(server.recent_preflight(Path(self.state))["code"], "waiting")
+        self.team.handle(self.brief())
+        self.assertIsNone(server.recent_preflight(Path(self.state)))
 
     def test_mcp_supports_long_wait_with_bounded_submit(self):
         mcp=server.StdioMcpServer()
@@ -962,26 +1433,6 @@ class TeamTests(unittest.TestCase):
         self.assertFalse(view["fix_hints"])
         self.assertFalse(view["blockers"])
 
-    def test_rejection_numbering_survives_more_than_one_review_stage(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        self.send("reject",reason="missing input case",fix="add a boundary example")
-        self.agree("include the boundary")
-        self.send("work")
-        self.receipts()
-        self.fail_review=True
-        self.audit()
-        stored=tc.read_json(self.team.path)
-        self.assertIn("missing input case",stored["regressions"]["R1"])
-        self.assertIn("off by one",stored["regressions"]["R2"])
-        self.fail_review=False
-        self.agree("also remove the offset")
-        self.send("work")
-        self.receipts()
-        self.audit()
-        self.assertIn("missing input case",self.calls[-1][1].prompt)
-        self.assertTrue(self.finish()["dual_approved"])
 
     def test_quota_stale_deadline_auth_and_expired_cache(self):
         service=server.BridgeMonitorService()
@@ -999,24 +1450,6 @@ class TeamTests(unittest.TestCase):
             self.assertTrue(service.get_quota(force=True)["available"])
             self.assertEqual(service.get_quota(force=True)["reason_code"],"auth")
             self.assertFalse(service.get_quota(force=True)["available"])
-
-    def test_successful_test_delivery_does_not_erase_worker_product_blockers(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.bad_report = {"status":"completed", "verification":{"verified":True},
-                           "blockers":["actual product fails for zero", "negative case is wrong"]}
-        r=self.send("work")
-        self.assertEqual(r["stage"],"agree")
-        self.assertEqual(set(r["regressions"]), {"R1","R2"})
-        self.bad_report=None
-        self.agree("fix the reported boundaries")
-        self.assertIn("actual product fails for zero",self.calls[-1][1].prompt)
-        self.send("work")
-        self.receipts()
-        with self.assertRaisesRegex(ValueError, "evidence"):
-            self.send("audit", evidence={"C1":"test 2+2", "C2":"sample"})
-        self.assertEqual(self.audit()["stage"],"finish")
-        self.assertTrue(self.finish()["dual_approved"])
 
 
     def test_read_only_punctuation_and_backslash_terminated_quoted_path(self):
@@ -1174,33 +1607,6 @@ class TeamTests(unittest.TestCase):
         item=store.read_snapshot()["recent_calls"][0]
         self.assertEqual((item["duration_sec"],item["total_sec"],item["snapshot_sec"]),(30.9,81.5,50.2))
 
-
-    def test_quoted_user_addressee_survives_every_exchange(self):
-        self.append("USER_INPUT","你读这个说明，自己写一句提示，交给 GPT 核查。")
-        self.team.handle(self.brief("write"))
-        self.agree()
-        self.audit(draft="请按说明办理。")
-        for _,options,_,_ in self.calls:
-            if options.workflow["stage"] not in ("consult","plan","audit"):
-                continue
-            text=options.prompt
-            self.assertIn("你读这个说明，自己写一句提示，交给 GPT 核查。",text)
-            self.assertIn('"addressed_to": "Gemini"',text)
-            self.assertIn('"prose_author": "Gemini"',text)
-            self.assertIn('"failure_policy":',text)
-            self.assertIn('"recipient_role": "read-only reviewer"',text)
-            self.assertIn("你",text)
-            self.assertIn("you",text)
-            self.assertEqual(options.sandbox,"read-only")
-
-    def test_worker_gets_scoped_role_without_reassigning_the_user_voice(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        text=self.calls[-1][1].prompt
-        self.assertIn('"recipient_role": "technical implementer"',text)
-        self.assertIn('"prose_author": "Gemini"',text)
-        self.assertIn('"addressed_to": "Gemini"',text)
 
 
     def test_mcp_does_not_lend_its_input_pipe_to_git_or_model_discovery(self):
@@ -1365,140 +1771,6 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
             service.get_quota(force=True)
             self.assertFalse(service.get_quota(force=True).get("available"))
 
-    def test_discussion_has_hard_three_call_limit_no_self_restart(self):
-        self.assertEqual(self.team.handle(self.brief())["discussions"], 0)
-        self.fail_review = True
-        self.assertEqual(self.agree()["discussions"], 1)
-        self.assertEqual(self.agree("first repair")["discussions"], 2)
-        result = self.agree("reconcile evidence")
-        self.assertEqual((result["stage"], result["discussions"]), ("paused", 3))
-        self.assertTrue(result["last_result"]["blocking_issues"])
-        self.assertFalse(result["dual_approved"])
-        for action in ("agree", "work", "finish", "amend", "start"):
-            with self.assertRaisesRegex(ValueError, "limit reached"):
-                self.send(action)
-        self.assertEqual(len(self.calls), 4)
-        self.append("USER_INPUT", "我决定调整边界，请按新要求开始。")
-        self.assertEqual(self.team.handle(self.brief())["discussions"], 0)
-
-    def test_approved_round_three_cannot_mask_later_audit_failure(self):
-        self.team.handle(self.brief("write"))
-        self.fail_review = True
-        self.agree()
-        self.agree("incorporate first counterexample")
-        self.fail_review = False
-        self.agree("resolve")
-        self.fail_review = True
-        result = self.audit(draft="draft with an error")
-        self.assertEqual(result["stage"], "agree")
-        self.assertTrue(result["repair_pending"])
-        self.assertFalse(result["dual_approved"])
-        self.assertEqual((result["discussions"], result["audits"]), (3, 1))
-
-    def test_worker_rechecks_catalog_for_new_flagship_at_dispatch(self):
-        self.team.handle(self.brief())
-        self.agree()
-        with patch.object(team, "read_codex_models_catalog", return_value=catalog("gpt-6.4-astra", "gpt-6.3-astra")) as lookup:
-            self.send("work")
-            self.assertTrue(lookup.call_args.kwargs["refresh"])
-        self.assertEqual(self.calls[-1][1].model, "gpt-6.4-astra")
-
-    def test_worker_does_not_fall_back_to_stale_flagship(self):
-        self.team.handle(self.brief())
-        self.agree()
-        stale = dict(catalog("gpt-6.3-astra"), stale=True)
-        with patch.object(team, "read_codex_models_catalog", return_value=stale):
-            with self.assertRaisesRegex(ValueError, "flagship"):
-                self.send("work")
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.team.status()["stage"], "work")
-
-    def test_gemini_must_write_every_declared_text_delivery(self):
-        names = ["invite.md", "notes.md"]
-        self.team.handle(dict(self.brief("write"), outputs=names))
-        self.agree()
-        for name in names:
-            path = self.root / name
-            path.write_text("Example", encoding="utf8")
-            if name == names[0]:
-                self.tool("write_file", {"Path": str(path)})
-            self.tool("read_file", {"Path": str(path)})
-        with self.assertRaisesRegex(ValueError, "notes.md"):
-            self.audit(draft="Example")
-        self.tool("edit_file", {"Path": str(path)})
-        self.tool("read_file", {"Path": str(path)})
-        self.assertEqual(self.audit(draft="Example")["stage"], "finish")
-
-    def test_gemini_authors_text_and_cannot_copy_the_audit_as_final(self):
-        self.team.handle(self.brief("write"))
-        self.assertEqual(self.agree()["stage"], "audit")
-        with self.assertRaises(ValueError):
-            self.send("work")
-        with self.assertRaises(ValueError):
-            self.audit()
-        self.assertEqual(self.audit(draft="举个例子，两个苹果加一个苹果是三个。")["stage"], "finish")
-        with self.assertRaises(ValueError):
-            self.send("finish", approve=True, reason="all checked", presentation="checked the example")
-        with self.assertRaisesRegex(ValueError, "exact approved draft"):
-            self.finish()
-        accepted = self.send("finish", approve=True, reason="各项核对通过")
-        self.assertTrue(accepted["dual_approved"])
-        self.assertEqual(accepted["presentation"], accepted["approved_draft"])
-        self.assertTrue(all(call[1].sandbox == "read-only" for call in self.calls))
-        self.append("USER_INPUT", "这次我要给老师做一道新习题。")
-        fresh = self.team.status()
-        self.assertEqual(fresh["stage"], "start")
-        self.assertNotIn("approved_draft", fresh)
-        self.assertFalse(fresh["dual_approved"])
-        self.team.handle({"action": "start", "route": "direct", "reason": "simple"})
-        self.assertTrue((self.team.folder / (accepted["task_id"] + ".json")).is_file())
-
-    def test_user_steering_and_inputs_invalidate_prior_approval(self):
-        (self.root / "facts.txt").write_text("4", encoding="utf8")
-        self.team.handle(dict(self.brief(), inputs=["facts.txt"]))
-        self.agree()
-        (self.root / "facts.txt").write_text("7", encoding="utf8")
-        with self.assertRaisesRegex(ValueError, "authoritative input"):
-            self.send("work")
-        self.append("USER_INPUT", "目标改了，请重新讨论。")
-        with self.assertRaisesRegex(ValueError, "User instruction"):
-            self.send("work")
-        self.assertEqual(self.send("amend", **{k: v for k, v in self.brief().items() if k != "action"})["stage"], "agree")
-        self.assertIn("目标改了", self.calls[-1][1].prompt)
-
-    def test_malformed_review_and_unverified_execution_fail_closed(self):
-        self.team.handle(self.brief())
-        self.bad_report = dict(review(), checked_items=["C1 only"])
-        result = self.agree()
-        self.assertEqual(result["stage"], "paused")
-        self.assertFalse(result["dual_approved"])
-        self.bad_report = None
-        self.append("USER_INPUT", "开始新的独立任务。")
-        self.team.handle(self.brief())
-        self.agree()
-        self.bad_report = {"status": "completed", "verification": {"verified": False}, "blockers": []}
-        self.assertEqual(self.send("work")["stage"], "agree")
-        with self.assertRaises(ValueError):
-            self.finish()
-
-    def test_stale_revision_scope_escape_and_secret_checks(self):
-        with self.assertRaises(ValueError):
-            self.team.handle(dict(self.brief(), outputs=["../outside.md"]))
-        with self.assertRaises(ValueError):
-            self.team.handle(dict(self.brief(), inputs=[".env"]))
-        with self.assertRaises(ValueError):
-            self.team.handle(dict(self.brief(), context="password=example"))
-        with self.assertRaises(ValueError):
-            self.team.handle(dict(self.brief(), history=[1]))
-        with self.assertRaises(ValueError):
-            self.team.handle(dict(self.brief(), sharing="private"))
-        self.assertFalse(self.calls)
-        self.team.handle(self.brief())
-        with self.assertRaisesRegex(ValueError, "stale"):
-            self.team.handle({"action": "agree", "revision": "old"})
-        with self.assertRaisesRegex(RuntimeError, "running"):
-            with team.workflow_lock(self.team.folder):
-                self.agree()
 
     def test_registration_cannot_mix_two_chats_or_bind_an_unrelated_folder(self):
         for cid in ("a", "b"):
@@ -1515,28 +1787,6 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
             tc.verified_binding(self.cid, self.root.parent, self.state)
         self.assertEqual(tc.bind_host(dict(self.payload, conversationId="wrong")), {})
 
-    def test_new_workspace_hook_notifies_before_board_exists_and_stop_is_bounded(self):
-        result = gate.evaluate_pre_invocation(self.payload)
-        note = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("team --workdir", note)
-        self.assertIn(self.cid, note)
-        self.assertEqual(gate.evaluate_pre_invocation(self.payload), {})
-        self.team.handle(self.brief())
-        note = gate.evaluate_pre_invocation(self.payload)["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertLess(len(note), 300)
-        self.append("CHECKPOINT")
-        refreshed = gate.evaluate_pre_invocation(self.payload)["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("压缩后", refreshed)
-        self.assertIn(self.cid, refreshed)
-        self.assertEqual(gate.evaluate_pre_invocation(self.payload), {})
-        call = {"name": "run_command", "args": {"CommandLine": "python codex_bridge.py run --prompt x"}}
-        self.assertEqual(gate.evaluate_pre_tool_use(dict(self.payload, toolCall=call))["decision"], "deny")
-        call["args"]["CommandLine"] = "python codex_bridge.py team --conversation another"
-        self.assertEqual(gate.evaluate_pre_tool_use(dict(self.payload, toolCall=call))["decision"], "deny")
-        stopping = dict(self.payload, hookEventName="Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL")
-        self.assertEqual(gate.handle_hook_payload(stopping)["decision"], "continue")
-        self.assertEqual(gate.handle_hook_payload(stopping), {})
-        self.assertEqual(gate.handle_hook_payload(dict(stopping, continuationActive=True)), {})
 
     def test_ledger_preserves_tail_skips_template_and_paused(self):
         ledger = self.art / "memory_ledger.md"
@@ -1561,39 +1811,6 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
         self.assertIn("周五", self.calls[0][1].prompt)
         self.assertNotIn("周二", self.calls[0][1].prompt)
 
-    def test_worker_compares_repository_relative_changes_to_nested_workdir(self):
-        folder = self.root / "package"
-        folder.mkdir()
-        (folder / "sum.py").write_text("pass", encoding="utf8")
-        task = {"outputs": ["package/sum.py"]}
-        result = {"report": {"status": "completed", "blockers": [], "verification": {"verified": True}},
-                  "workspace_audit": {"mode": "git", "root": str(self.base),
-                                      "changed_files": [{"path": self.root.name + "/package/sum.py"}]}}
-        self.team.worker_result(task, result)
-        self.assertEqual(task["stage"], "audit")
-        result["workspace_audit"]["changed_files"] = [{"path": "sibling/package/sum.py"}]
-        with self.assertRaisesRegex(ValueError, "undeclared"):
-            self.team.worker_result(task, result)
-
-    def test_verification_binds_directory_current_version_and_background_task(self):
-        self.team.handle(self.brief())
-        self.agree()
-        self.send("work")
-        task = tc.read_json(self.team.path)
-        command = {"CommandLine": task["check"]}
-        self.tool("run_command", dict(command, Cwd=str(self.base)))
-        self.append("PLANNER_RESPONSE", created_at="2000-01-01T10:00:00+00:00",
-                    tool_calls=[{"name": "run_command", "args": command}])
-        self.append("GENERIC", "Command exited with code 0.")
-        self.assertIsNone(self.team.status()["receipts"]["check_step"])
-        self.append("PLANNER_RESPONSE", tool_calls=[{"name": "run_command", "args": command}])
-        index = tc.last_step(self.team.binding) + 1
-        tid = self.cid + "/task-" + str(index)
-        self.append("GENERIC", "Tool is running as a background task with task id: " + tid, status="RUNNING")
-        self.append("SYSTEM_MESSAGE", 'Task id "another/task-1" finished with result:\nCommand exited with code 0.')
-        self.assertIsNone(self.team.status()["receipts"]["check_step"])
-        self.append("SYSTEM_MESSAGE", f'Task id "{tid}" finished with result:\nCommand exited with code 0.')
-        self.assertEqual(self.team.status()["receipts"]["check_step"], index + 2)
 
     def test_fresh_user_correction_wins_over_lagging_full_log(self):
         full = self.log.with_name("transcript_full.jsonl")
@@ -1602,6 +1819,46 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
         self.team.handle(self.brief("write"))
         self.assertIn("改为只解释减法", self.calls[0][1].prompt)
         self.assertEqual(self.calls[0][1].workflow["user_steps"], ["U0", "U3"])
+
+    def test_quoted_marker_requires_a_complete_matching_host_request(self):
+        question = 'Output the literal prefix "<truncated 128 bytes> " in a string'
+        self.append("USER_INPUT", "<USER_REQUEST>" + question + "</USER_REQUEST>", source="USER_EXPLICIT")
+        turns = tc.user_turns(self.team.binding)
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            self.team.handle(self.brief())
+        self.assertFalse(self.calls)
+        full = self.log.with_name("transcript_full.jsonl")
+        entries = [json.loads(line) for line in self.log.read_text("utf8").splitlines()]
+        for update in ({"truncated_fields": ["content"]}, {"content": "different input"},
+                       {"status": "RUNNING"}, {"type": "GENERIC"}, {"error": "incomplete"}):
+            full.write_text(json.dumps(dict(entries[-1], **update)), "utf8")
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                tc.selected_requests(turns, [], binding=self.team.binding)
+        full.write_bytes(self.log.read_bytes())
+        self.assertEqual(self.team.handle(self.brief())["stage"], "decide")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("<truncated 128 bytes>", self.calls[0][1].prompt)
+
+    def test_raw_marker_is_not_a_quoted_literal_even_in_full_log(self):
+        self.append("USER_INPUT", "Text <truncated 952 bytes> more text", source="USER_EXPLICIT")
+        self.log.with_name("transcript_full.jsonl").write_bytes(self.log.read_bytes())
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            self.team.handle(self.brief())
+        self.assertFalse(self.calls)
+        with self.assertRaisesRegex(ValueError, "start"):
+            self.team.handle({"action": "pause", "revision": "new", "reason": "cannot start"})
+        self.assertFalse(self.team.path.exists())
+
+    def test_quoted_marker_in_a_previous_answer_needs_a_verified_full_step(self):
+        quote = 'A sample is “<truncated 30 chars>” in code'
+        self.append("PLANNER_RESPONSE", quote)
+        self.append("USER_INPUT", "Review the example")
+        turns = tc.user_turns(self.team.binding)
+        findings = [{"step": 3, "quote": quote}]
+        with self.assertRaises(ValueError):
+            tc.selected_findings(self.team.binding, turns, findings, False)
+        self.log.with_name("transcript_full.jsonl").write_bytes(self.log.read_bytes())
+        self.assertEqual(tc.selected_findings(self.team.binding, turns, findings, False), findings)
 
     def test_truncated_request_without_full_source_cannot_be_dispatched(self):
         self.append("USER_INPUT", "<USER_REQUEST>Text <truncated 952 bytes> more text</USER_REQUEST>")
@@ -1619,6 +1876,7 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
         self.assertEqual(gate.evaluate_pre_tool_use(call), {"decision": "allow"})
         args["Arguments"] = json.dumps(dict(params, conversation="not_this_session"))
         self.assertEqual(gate.evaluate_pre_tool_use(call)["decision"], "deny")
+
 
     def test_team_mcp_polls_a_single_native_exchange_and_rechecks_state(self):
         mcp = server.StdioMcpServer()
@@ -1640,7 +1898,7 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
             try:
                 pending = mcp._dispatch_tool("codex_bridge_team", params)
                 self.assertTrue(pending["structuredContent"]["running"])
-                self.assertEqual(pending["structuredContent"]["live_progress"]["model"], "gpt-6.2-sol")
+                self.assertEqual(pending["structuredContent"]["live_progress"]["model"], "gpt-6.3-astra")
                 status = mcp._dispatch_tool("codex_bridge_team_status", identity)
                 self.assertTrue(status["structuredContent"]["running"])
                 self.assertEqual(status["structuredContent"]["live_progress"]["activity"], "starting")
@@ -1650,7 +1908,7 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
             finally:
                 barrier.set()
             result = mcp._dispatch_tool("codex_bridge_team_status", dict(identity, wait_seconds=3))
-        self.assertEqual(result["structuredContent"]["stage"], "agree")
+        self.assertEqual(result["structuredContent"]["stage"], "decide")
         self.assertIn("addition for beginners", result["content"][0]["text"])
         self.assertEqual(len(self.calls), 1)
         wrong = mcp._dispatch_tool("codex_bridge_team_status", dict(identity, conversation="sibling"))

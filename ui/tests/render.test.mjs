@@ -142,7 +142,14 @@ async function mount(view, theme) {
   const html = readFileSync(new URL("../dist/" + view + ".html", import.meta.url), "utf8");
   const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
   const listeners = {}, buttons = {}, attrs = {};
-  const root = { innerHTML: "", querySelectorAll: () => [] };
+  const intervals = new Map();
+  const clock = { dataset: { liveElapsed: "live" }, textContent: "" };
+  const trace = { dataset: { toggleTrace: "live" }, addEventListener(name, fn) { buttons.trace = fn; } };
+  const root = { innerHTML: "", querySelectorAll(sel) {
+    if (sel === "[data-live-elapsed]") return [clock];
+    if (sel === "[data-toggle-trace]" && this.innerHTML.includes('data-toggle-trace="live"')) return [trace];
+    return [];
+  } };
   const bounds = () => ({ width: 320, height: 760 });
   const doc = {
     documentElement: { style: {}, setAttribute(k, value) { attrs[k] = value; }, getBoundingClientRect: bounds },
@@ -168,7 +175,7 @@ async function mount(view, theme) {
   const ctx = {
     parent, top: parent, document: doc, navigator: { language: "zh" },
     addEventListener(k, f) { listeners[k] = f; }, removeEventListener() {},
-    setInterval() {}, clearInterval() {}, setTimeout() {}, clearTimeout() {},
+    setInterval(fn, ms) { intervals.set(ms, fn); }, clearInterval() {}, setTimeout() {}, clearTimeout() {},
     ResizeObserver: class { observe() {} }, requestAnimationFrame: (f) => f(),
     URL, URLSearchParams, performance, TextEncoder, TextDecoder, AbortController, Event, EventTarget,
   };
@@ -184,7 +191,7 @@ async function mount(view, theme) {
   assert.match(root.innerHTML, /成果审核 1\/2/);
   assert.match(root.innerHTML, /需修改 \(2 阻断\)/);
   assert.match(root.innerHTML, /7d/);
-  return { root, buttons, snapshot, flush };
+  return { root, buttons, snapshot, flush, intervals, clock };
 }
 
 test("built sidebar refreshes pending state, theme, labels and language without a running call", async () => {
@@ -316,4 +323,235 @@ test("use end-to-end call time without double-counting Codex or legacy overhead"
   assert.match(ui.renderStatusBadge({duration_sec:119.9},false,null,"en"),/2m 0s/);
   assert.match(ui.renderStatusBadge({duration_sec:13,total_sec:-2},false,null,"en"),/13s/);
   assert.doesNotMatch(ui.renderRunDetailBody({duration_sec:4},false,false,"zh"),/工作区检查/);
+});
+
+test("elapsed time updates only its own text, without replacing the trace", async () => {
+  const { root, buttons, snapshot, flush, intervals, clock } = await mount("sidebar", "dark");
+  snapshot.active_calls = [{ call_id: "live", elapsed_sec: 61 }];
+  buttons["btn-refresh"]();
+  await flush();
+  assert.match(root.innerHTML, /data-live-elapsed="live"/);
+  Object.defineProperty(root, "innerHTML", { set() { assert.fail("ticker rebuilt the view"); } });
+  intervals.get(1000)();
+  assert.match(clock.textContent, /1m/);
+});
+
+test("both views anchor the visible step by call ID across trims, reordered calls and new events", async () => {
+  const { outputFiles: files } = await build({
+    entryPoints: [fileURLToPath(new URL("../src/shared.ts", import.meta.url))],
+    bundle: true, write: false, format: "cjs", platform: "node", target: "es2020",
+  });
+  const module = { exports: {} };
+  const document = {};
+  runInNewContext(files[0].text, { module, document });
+  const steps = Array.from({ length: 24 }, (_, index) => ({ ts: String(index), label: "test " + index }));
+  const html = ui.renderRunDetailBody({ call_id: "sample", steps }, true, true, "zh");
+  assert.match(html, /data-trace-id="sample"/);
+  assert.equal((html.match(/<li data-ts=/g) || []).length, 24);
+  function box(id, top, skipped = 0) {
+    const rows = steps.slice(skipped).map((s, i) => ({
+      dataset: { ts: s.ts }, textContent: s.label, offsetTop: 30 * i, offsetHeight: 30,
+    }));
+    return { dataset: { traceId: id }, scrollTop: top, scrollHeight: rows.length * 30, clientHeight: 100,
+      querySelectorAll: () => rows, closest: () => null, focus() { this.focused = true; } };
+  }
+  let boxes = [box("mid", 126), box("bottom", 619), box("top", 0)];
+  document.activeElement = boxes[0];
+  const root = {
+    querySelectorAll: sel => sel === "[data-trace-id]" ? boxes : [],
+    set innerHTML(_) { boxes = [box("new", 0), box("bottom", 0), box("top", 0), box("mid", 0, 2)]; },
+  };
+  assert.equal(module.exports.paint(root, "changed"), true);
+  assert.equal(boxes[0].scrollTop, 0);
+  assert.equal(boxes[1].scrollTop, boxes[1].scrollHeight);
+  assert.equal(boxes[2].scrollTop, 0);
+  assert.equal(boxes[3].scrollTop, 66);
+  assert.ok(boxes[3].focused);
+  assert.equal(module.exports.paint(root, "changed"), false);
+});
+
+test("an open live trace follows the call into history even if another result is newer", async () => {
+  for (const name of ["sidebar", "dashboard"]) {
+    const { root, buttons, snapshot, flush } = await mount(name, "light");
+    const run = { call_id: "live", steps: [{ kind: "step", label: "fixture step" }] };
+    snapshot.active_calls = [run];
+    buttons["btn-refresh"]();
+    await flush();
+    buttons.trace({ stopPropagation() {} });
+    assert.match(root.innerHTML, /data-trace-id="live"/);
+    snapshot.active_calls = [];
+    snapshot.recent_calls = [{ call_id: "newer", ok: true }, { ...run, ok: true }];
+    buttons["btn-refresh"]();
+    await flush();
+    assert.match(root.innerHTML, /data-trace-id="live"/);
+    buttons.trace({ stopPropagation() {} });
+    assert.doesNotMatch(root.innerHTML, /data-trace-id="live"/);
+  }
+});
+
+const project = {
+  budget_version:5, stage:"decide", route:"build", format:"讲解视频", round:1, limit:2, task_id:"abc",
+  workdir_name:"演示", goal:"列车动画", outputs:["rail.mp4"], can_stop:true, models:{worker:"astra",work_effort:"high"},
+  decisions:{accepted:["增加单位"],declined:["保留原色"]},
+  history:[{round:1, summary:"渲染完成", optional:["配色"], improvements:["<tag>"], checks:["96 帧"]}],
+};
+test("studio displays the result and director's decisions instead of legacy approval gates",()=>{
+  const html=ui.renderWorkflowOverview(project,"zh");
+  for (const item of ["列车动画","讲解视频","增加单位","保留原色","渲染完成","第 1 / 2 轮","rail.mp4","本轮后结束","查看当前成果","&lt;tag&gt;"]) assert.ok(html.includes(item),item);
+  assert.doesNotMatch(html,/双方验收|已读 0|独立评估|已暂停|<tag>/);
+  assert.equal((html.match(/<li class="(past|here|)"/g)||[]).length,4);
+});
+test("studio never presents an unverified or unresolved result as approved",()=>{
+  for (const [outcome,title] of [["attention","有待确认项"],["unchecked","待核实"],["delivered","已交付"]]) {
+    const html=ui.renderWorkflowOverview({...project,stage:"complete",outcome,can_stop:false,route:"write",remaining:["复核单位"]},"zh");
+    assert.ok(html.includes(title));
+    assert.match(html,/初稿/);
+    assert.doesNotMatch(html,/本轮后结束|双审/);
+  }
+  assert.match(ui.renderWorkflowOverview({...project,stage:"interrupted"},"en"), /Interrupted/);
+});
+test("both bundled views project v5 updates, preserve role names and retire old approval counters",async()=>{
+  for (const view of ["dashboard","sidebar"]) {
+    const {buttons,root,snapshot,flush}=await mount(view,"dark");
+    snapshot.workflows=[project];
+    snapshot.config.workflow_version=5;
+    snapshot.recent_calls=[];
+    buttons["btn-refresh"]();await flush();
+    assert.match(root.innerHTML,/等待 Gemini 实测/);
+    assert.doesNotMatch(root.innerHTML,/返工核对|独立评估单列|双方验收/);
+    buttons["btn-lang"]();assert.match(root.innerHTML,/Gemini to test/);
+  }
+});
+
+test("v5 displays the actual per-task access in both views, without inventing legacy permissions",async()=>{
+  for (const view of ["sidebar","dashboard"]) {
+    const {buttons,root,snapshot,flush}=await mount(view,"light");
+    snapshot.config.workflow_version=5;
+    snapshot.recent_calls=[];
+    for (const [sandbox,network,label] of [["read-only",false,"只读审阅"],["workspace-write",false,"工作区写入"],
+      ["workspace-write",true,"工作区写入 + 联网"],["danger-full-access",true,"完全本地访问"]]) {
+      snapshot.workflows=[{...project,route:sandbox==="read-only"?"write":"build",
+        permissions:{sandbox,network_access:network,additional_count:sandbox==="read-only"?0:2,confirmed:true}}];
+      buttons["btn-refresh"]();await flush();
+      assert.ok(root.innerHTML.includes(label));
+      assert.match(root.innerHTML,/实际权限/);
+      if(sandbox!=="read-only") assert.match(root.innerHTML,/另含 2 个绑定目录/);
+      if(!network) assert.doesNotMatch(root.innerHTML,/写入 \+ 联网/);
+    }
+    buttons["btn-lang"]();assert.match(root.innerHTML,/Full local access/);
+  }
+  assert.doesNotMatch(ui.renderWorkflowOverview(project,"zh"),/实际权限|派工权限/);
+});
+
+test("5.0 opens ready with old paused work in a disclosure, preserving historical details",()=>{
+  const html=ui.projectOverview(task,"zh",false,5);
+  assert.match(html,/协作已就绪/);
+  assert.ok(html.indexOf("查看旧版任务记录")<html.indexOf("已暂停"));
+  assert.doesNotMatch(ui.projectOverview(task,"zh",true,5),/协作已就绪/);
+});
+
+test("a failed start is visible in both views without an active task or raw request", async()=>{
+  for (const view of ["dashboard","sidebar"]) {
+    const {buttons,root,snapshot,flush}=await mount(view,"light");
+    snapshot.workflows=[]; snapshot.active_calls=[]; snapshot.recent_calls=[];
+    snapshot.config.workflow_version=5;
+    for (const [code,label] of Object.entries({preparing:"Gemini 正在准备",checking:"正在检查派工条件",waiting:"还没收到派工确认",user:"用户原话",
+      draft:"派工材料",context:"需要补充前文",workspace:"仅限本地",request:"请求未通过",not_sent:"未调用 GPT"})) {
+      snapshot.preflight={code, at:1731234567, reason:"SECRET-EXAMPLE"};
+      buttons["btn-refresh"](); await flush();
+      assert.ok(root.innerHTML.includes(label), code);
+      assert.doesNotMatch(root.innerHTML,/协作已就绪|SECRET-EXAMPLE/);
+    }
+    buttons["btn-lang"](); assert.match(root.innerHTML,/No GPT call/);
+    snapshot.preflight=null; buttons["btn-refresh"](); await flush();
+    assert.match(root.innerHTML,/Ready/);
+    assert.doesNotMatch(root.innerHTML,/No GPT call/);
+  }
+});
+
+test("studio keeps long goals in the heading and puts model, duration and access before results", () => {
+  const goal = "按载荷分组比较位移曲线与误差范围".repeat(5);
+  const html = ui.renderWorkflowOverview({ ...project, goal, can_stop:false,
+    history:[{round:1,duration:16},{round:2,duration:20}],
+    permissions:{sandbox:"workspace-write",additional_count:2} }, "zh");
+  assert.ok(html.includes('>'+goal+'</h2>'));
+  assert.match(html, /class="studio-format">讲解视频</);
+  assert.match(html, /技术实施[\s\S]+studio-telemetry[\s\S]+执行模型[\s\S]+astra[\s\S]+data-effort="high"[\s\S]+GPT 用时 36s[\s\S]+派工权限[\s\S]+另含 2 个绑定目录[\s\S]+studio-result-card/);
+  assert.doesNotMatch(html, /<footer>|实际权限/);
+  assert.match(html, /data-key="studio-abc-brief"/);
+});
+
+test("studio shows the active role's effort and distinguishes missing and zero durations", () => {
+  const writing = { ...project, route:"write", models:task.models };
+  const html = ui.renderWorkflowOverview(writing,"en");
+  assert.match(html, /Writing[\s\S]+Review model[\s\S]+sol<\/strong>[\s\S]+data-effort="medium"[\s\S]+GPT time —/);
+  assert.doesNotMatch(html, /astra|data-effort="high"/);
+  assert.match(ui.renderWorkflowOverview({...writing,history:[{duration:0}]},"zh"),/GPT 用时 0\.0s/);
+  const direct = ui.renderWorkflowOverview({...project,route:"direct",permissions:{sandbox:"read-only"}},"zh");
+  assert.match(direct,/直接处理/);
+  assert.doesNotMatch(direct,/studio-telemetry|实际权限|派工权限|data-end-task|<ol>/);
+});
+
+test("studio marks lifecycle states separately from mode and outstanding issues", () => {
+  for (const [patch, state] of [
+    [{stage:"complete",outcome:"delivered"},"delivered"], [{stage:"complete",outcome:"unchecked"},"attention"],
+    [{stage:"complete",outcome:"attention"},"attention"], [{running:true},"running"], [{},"decide"],
+    [{stage:"interrupted",running:true},"interrupted"], [{stage:"cancelled"},"ended"],
+  ]) {
+    const html = ui.renderWorkflowOverview({...project,...patch},"en");
+    assert.ok(html.includes('data-state="'+state+'"'),state);
+    assert.match(html,/studio-mode">Build</);
+    assert.equal((html.match(/aria-current="step"/g)||[]).length,1);
+  }
+  const ready = ui.projectOverview(undefined,"zh",false,5);
+  assert.match(ready,/data-state="ready"[\s\S]+studio-modes[\s\S]+严谨写作[\s\S]+技术实施/);
+  const notice = code => ui.projectOverview(undefined,"zh",false,5,{code,at:1731234567});
+  assert.match(notice("checking"),/data-state="running"/);
+  assert.doesNotMatch(notice("waiting"),/未消耗/);
+  assert.match(notice("not_sent"),/data-state="held"[\s\S]+未消耗协作轮次/);
+});
+
+test("studio access styling distinguishes permission scope and confirmation", () => {
+  for (const [sandbox,network_access,scope] of [
+    ["read-only",false,"read"],["workspace-write",false,"write"],
+    ["workspace-write",true,"network"],["danger-full-access",true,"full"],
+  ]) {
+    const html = ui.renderWorkflowOverview({...project,permissions:{sandbox,network_access,confirmed:true}},"zh");
+    assert.ok(html.includes('data-scope="'+scope+'"'));
+    assert.match(html,/实际权限\s*<svg/);
+    assert.doesNotMatch(html,/派工权限|studio-folders/);
+  }
+  assert.doesNotMatch(ui.renderWorkflowOverview(project,"en"),/studio-access|Verified access|Requested access/);
+});
+
+test("studio separates issues, decisions and keyed drawers, with escaped paths and file change labels", () => {
+  const html = ui.renderWorkflowOverview({...project,problem:"<error>",remaining:["units"],important_files:["report"],
+    outputs:["data/a<b.csv","out\\final.csv"],selected_round:1,checks:["ok"],
+    history:[{...project.history[0],duration:36,changes:["new","modified","deleted"].map(status=>({status,path:"<file>"}))}]}, "zh");
+  assert.match(html,/studio-result-card[\s\S]+data-preview="abc"[\s\S]+studio-points alert[\s\S]+&lt;error&gt;/);
+  assert.equal((html.match(/studio-points attention/g)||[]).length,2);
+  assert.match(html,/studio-decisions[\s\S]+studio-points chosen[\s\S]+studio-points kept/);
+  for (const id of ["checks","feedback","files","versions"]) {
+    assert.ok(html.includes('data-key="studio-abc-'+id+'"'));
+  }
+  assert.match(html,/<summary><svg[^]*?class="studio-count">\d+<\/span><svg[^]*?<\/summary>/);
+  assert.ok(html.includes("data/<b>a&lt;b.csv</b>") && html.includes("out\\<b>final.csv</b>"));
+  assert.match(html,/studio-version[\s\S]+交付选用[\s\S]+36s/);
+  for (const kind of ["added","modified","deleted"]) assert.ok(html.includes('data-change="'+kind+'"'));
+  assert.doesNotMatch(html,/<file>|<error>/);
+  assert.match(html,/data-end-task="abc"/);
+});
+
+test("both studio bundles inline the responsive visual hierarchy and avoid external assets", () => {
+  for (const view of ["sidebar","dashboard"]) {
+    const html = readFileSync(new URL("../dist/"+view+".html",import.meta.url),"utf8");
+    const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+    assert.match(css,/\.studio h2\[title\][^}]+-webkit-line-clamp:\s*2/);
+    assert.match(css,/\.studio ol \.past i::after[^}]+✓/);
+    assert.match(css,/@media\s*\(max-width:\s*379px\)\s*\{\s*\.studio-telemetry\s*\{[^}]*grid-template-columns:\s*1fr/);
+    assert.match(css,/\.studio details\[open\]/);
+    assert.match(css,/\[data-theme="dark"\][^}]+--result:[^}]+--warning:[^}]+--kept:/);
+    assert.doesNotMatch(css,/@import|@font-face|url\(\s*["']?https?:/i);
+    assert.doesNotMatch(html.split("<script>")[0],/<link\b|<script[^>]+src=/i);
+  }
 });

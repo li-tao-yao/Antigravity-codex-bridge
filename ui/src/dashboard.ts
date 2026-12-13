@@ -1,5 +1,6 @@
+import { bindStudio } from "./studio";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { renderTaskSwitcher, topbar, icon, emptyBanner, renderTiming, renderQuotaRibbon, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderRunCard, renderRunDetailBody, renderStatusBadge, renderWorkflowOverview } from "./components";
+import { renderTaskSwitcher, topbar, icon, emptyBanner, renderTiming, renderQuotaRibbon, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderRunCard, renderRunDetailBody, renderStatusBadge, projectOverview } from "./components";
 import {
   CallRecord,
   Lang,
@@ -19,7 +20,7 @@ import {
   normalizePhase,
 } from "./shared";
 
-const app = new App({ name: "Codex Monitor", version: "4.3.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "5.0.0" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let picked = "";
@@ -29,7 +30,7 @@ let busy = false;
 let stale = false;
 let confirmClear = false;
 let filterTab: "all" | "implement" | "revise" | "review" | "issue" = "all";
-let selectedCallId: string | null = null;
+const expandedCalls = new Set<string>();
 const openTraces = new Set<string>();
 
 const TEXT = {
@@ -162,7 +163,7 @@ function render(): void {
       ${renderTaskSwitcher(choices, picked, lang)}
       ${stale && snapshot ? `<div class="connection">${lang==="zh"?"连接中断，显示上次数据":"Offline · Last known data"}</div>` : ""}
       <div class="summary-grid">
-        ${renderWorkflowOverview(task,lang,!!picked) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
+        ${projectOverview(task,lang,!!picked,snapshot?.config?.workflow_version,snapshot?.preflight) || (!active.length ? emptyBanner(lang,!snapshot,stale) : "")}
         ${renderOverviewStats()}
       </div>
 
@@ -215,7 +216,7 @@ function render(): void {
                      <tbody>
                        ${filtered
                          .map((r) => {
-                           const isOpen = selectedCallId === r.call_id;
+                           const isOpen = expandedCalls.has(r.call_id);
                            const wd = deriveWorkdirName(r);
                            const dt = fmtDateTime(r.finished_at || r.started_at, lang);
                            const fcnt = (r.changed_files || []).length;
@@ -259,6 +260,15 @@ function render(): void {
     </div>
   `)) return;
 
+  bindStudio(root,lang,async task_id=>{
+    const result = await app.callServerTool({name:"codex_bridge_app_end_iterations",arguments:{task_id}});
+    if (result.isError || !result.structuredContent?.ok) throw Error("Could not end iterations");
+    await refreshAll(false);
+  }, async task_id=>{
+    const response = await app.callServerTool({name:"codex_bridge_app_preview",arguments:{task_id}});
+    if (response.isError || !response.structuredContent) throw Error("No preview");
+    return response.structuredContent;
+  });
   document.getElementById("task-picker")?.addEventListener("change", (event) => {
     picked = (event.target as HTMLSelectElement).value;
     render();
@@ -287,7 +297,8 @@ function render(): void {
     row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") {ev.preventDefault();row.click();} });
     row.addEventListener("click", () => {
       const id = row.dataset.selectCall || "";
-      selectedCallId = selectedCallId === id ? null : id;
+      if (expandedCalls.has(id)) expandedCalls.delete(id);
+      else expandedCalls.add(id);
       render();
     });
   });
@@ -298,6 +309,11 @@ function render(): void {
       if (!id) return;
       if (openTraces.has(id)) openTraces.delete(id);
       else openTraces.add(id);
+      // Keep a running trace open when its card moves to history.
+      if (active.some(call => call.call_id === id)) {
+        if (openTraces.has(id)) expandedCalls.add(id);
+        else expandedCalls.delete(id);
+      }
       render();
     });
   });
@@ -331,7 +347,8 @@ async function clearHistory(): Promise<void> {
   render();
   try {
     await app.callServerTool({ name: "codex_bridge_app_clear_history", arguments: {} });
-    selectedCallId = null;
+    expandedCalls.clear();
+    openTraces.clear();
     const snapRes = await app.callServerTool({ name: "codex_bridge_app_snapshot", arguments: { limit: 40 } });
     if (snapRes?.structuredContent) {
       snapshot = snapRes.structuredContent as unknown as Snapshot;

@@ -64,7 +64,7 @@ class LiveWorkflowTests(unittest.TestCase):
         self.patch(server.cb, "resolve_defaults", return_value={"state_dir": state, "codex_bin": None})
         self.entered = threading.Event()
         self.release = threading.Event()
-        self.execute = self.patch(server.cb, "execute_codex_turn", side_effect=self.consult)
+        self.execute = self.patch(server.cb, "execute_codex_turn", side_effect=self.implement)
         service = mock.Mock(spec=server.BridgeMonitorService)
         service.get_snapshot.return_value = {"summary": {"active_count": 1, "total_calls": 2}}
         self.mcp = server.StdioMcpServer(service)
@@ -99,16 +99,14 @@ class LiveWorkflowTests(unittest.TestCase):
         self.loop = self.io.submit(self.mcp.serve_forever)
         self.addCleanup(self.stop_server)
 
-    def consult(self, *, mode, args, alias, target_session_id):
-        self.assertEqual(args.workflow["stage"], "consult")
+    def implement(self, *, mode, args, alias, target_session_id):
+        self.assertEqual(args.workflow["stage"], "work")
         self.entered.set()
-        self.assertTrue(self.release.wait(3 * TIMEOUT), "consult was never released")
+        self.assertTrue(self.release.wait(3 * TIMEOUT), "implement was never released")
         return {
             "ok": True, "session_id": "synthetic", "session_alias": alias, "call_id": "sample",
             "model": args.model, "effort": args.effort, "sandbox": args.sandbox,
-            "report": {"understanding": "integer addition", "route": "build",
-                       "proposal": "test sums", "risks": [], "questions": [],
-                       "checked_items": ["C1 check integer sums"]},
+            "report": {"summary":"integer addition", "ready": True, "checks":["1+2=3"]},
         }
 
     def stop_server(self):
@@ -145,7 +143,7 @@ class LiveWorkflowTests(unittest.TestCase):
     def start_pair(self, second):
         payload = json.dumps(self.request)
         self.send(1, "team", **self.args, request_json=payload)
-        self.assertTrue(self.entered.wait(TIMEOUT), "first consult did not start")
+        self.assertTrue(self.entered.wait(TIMEOUT), "first implement did not start")
         if second == "team":
             self.send(2, second, **self.args, request_json=payload)
         else:
@@ -160,8 +158,8 @@ class LiveWorkflowTests(unittest.TestCase):
         self.release.set()
         views = [self.receive(i)["structuredContent"] for i in (1, 2)]
         self.assertEqual(views[0], views[1])
-        self.assertEqual(views[0]["stage"], "agree")
-        self.assertEqual((views[0]["assessments"], views[0]["discussions"]), (1, 0))
+        self.assertEqual(views[0]["stage"], "decide")
+        self.assertEqual((views[0]["round"], views[0]["limit"]), (1, 2))
         self.assertFalse(views[0]["dual_approved"])
         self.execute.assert_called_once()
         self.submit.assert_called_once()
@@ -267,7 +265,7 @@ class ProjectionTests(unittest.TestCase):
 
     def test_budget_v2_counts_and_privacy_pause(self):
         task = dict(task_id="example", stage="agree", budget_version=2, independent=True,
-                    events=[{"actor": "GPT", "stage": "consult"},
+                    events=[{"actor": "GPT", "stage": "implement"},
                             {"actor": "GPT", "stage": "plan"},
                             {"actor": "GPT", "stage": "plan"},
                             {"actor": "GPT", "stage": "plan", "repair_round": 1}],
