@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Codex Monitor</title>
+<title>Antigravity-codex-bridge</title>
 <style>/* Codex Bridge · the two paths share a single horizon. */
 :root {
   color-scheme: light;
@@ -77,7 +77,7 @@ button,summary { -webkit-tap-highlight-color:transparent; }
 .topbar,.brand,.actions,.btn,.card-hdr,.card-title-group,.section-hdr,.recent-top,.card-footer,.footer-stats,.flow-head,.quota-caption,.window-meta,.info-blocks,.info-block,.info-block-hdr,.info-block-row,.live-focus-lbl,.recent-chips,.files,.kv-grid,.flow-proof,.clear-area,.usage-line,.timing h3,.time-keys,.time-keys span,.quota-caption strong { display:flex; align-items:center; gap:8px; }
 .topbar,.card-hdr,.recent-top,.section-hdr,.card-footer,.window-meta,.live-focus-lbl { justify-content:space-between; }
 .topbar { margin:0 1px 16px; }
-.brand { font:660 18px/1.25 var(--digits); letter-spacing:-.55px; gap:10px; }
+.brand { font:660 15.5px/1.25 var(--digits); letter-spacing:-.35px; gap:8px; min-width:0; }
 .mark { display:grid; place-items:center; background:#123b3e; color:#a1f7cd; width:32px; height:32px; border-radius:10px; box-shadow:inset 0 0 0 1px #64eabb20; }
 .mark svg { width:25px; height:25px; }
 .brand i { height:14px; border-left:1px solid var(--edge); margin-inline:2px; }
@@ -750,13 +750,13 @@ container holding the app. Specify either width or maxWidth, and either height o
     ${Array.from({length:24},(n,i)=>{let o=i/23;return`<path d="M0 ${133-o*38} C90 ${210-o*130},124 ${-32+o*176},212 79 S342 ${188-o*228},430 ${45+o*46}" stroke="url(#tide)" stroke-width="${i%6===0?1.35:.7}"/>`}).join("")}<g stroke="#b8fbe6" stroke-width=".75"><circle cx="212" cy="79" r="13" opacity=".5"/><circle cx="212" cy="79" r="25" opacity=".22"/><circle cx="212" cy="79" r="5" fill="#c1fcee" stroke-width="2.5" stroke="#29867d"/></g>
     <circle cx="325" cy="31" r="2.5" fill="#f3e8b1"/><circle cx="380" cy="116" r="2" fill="#dcf9ed"/>
   </svg>`;function yb(e,n,i){let o=e==="zh",t=o?"\u5237\u65B0\u6570\u636E":"Refresh";return`<header class="topbar"><div class="brand"><span class="mark">${H("bridge")}</span>
-      <span>Codex Bridge</span><i></i><span class="product-area">${n?o?"\u534F\u4F5C\u770B\u677F":"Monitor":o?"\u72B6\u6001":"Status"}</span>
+      <span>Antigravity-codex-bridge</span><i></i><span class="product-area">${n?o?"\u534F\u4F5C\u770B\u677F":"Monitor":o?"\u72B6\u6001":"Status"}</span>
     </div>
     <div class="actions">
       <button class="btn" id="btn-lang" aria-label="${o?"Switch to English":"\u5207\u6362\u5230\u4E2D\u6587"}">${o?"EN":"\u4E2D\u6587"}</button>
       <button class="btn reload" id="btn-refresh" title="${t}" aria-label="${t}" ${i?"disabled":""}>${H("refresh")}</button>
     </div></header>`}function _b(e,n,i){let o=e==="zh";return`<section class="flow-mast blank">${bb}
-    <div class="mast-line">${H("bridge")} Codex Bridge</div>
+    <div class="mast-line">${H("bridge")} Antigravity-codex-bridge</div>
     <h2>${i?o?"\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u534F\u4F5C\u72B6\u6001":"Cannot read workflow status":n?o?"\u6B63\u5728\u540C\u6B65\u4EFB\u52A1":"Syncing tasks":o?"\u7B49\u5F85\u65B0\u4EFB\u52A1":"Ready for a task"}</h2>
     <p>${i?o?"\u8BF7\u68C0\u67E5 MCP \u670D\u52A1\u540E\u5237\u65B0":"Check the MCP server and refresh":o?"\u4F7F\u7528 /codex-bridge \u5F00\u59CB\u534F\u4F5C":"Start with /codex-bridge"}</p></section>`}function kb(e,n){let i=at[n],o=n==="zh";if(!e)return`<div class="quota loading">${H("usage")} ${i.quotaLoading}</div>`;if(!e.available||!e.windows?.length){let r=e.reason_code,a=r==="auth"?o?"\u8BF7\u6838\u5BF9 Codex \u767B\u5F55\u72B6\u6001":"Check Codex sign-in":r==="api_key"?o?"\u5F53\u524D\u8BA1\u8D39\u65B9\u5F0F\u65E0\u8BA2\u9605\u7A97\u53E3":"No subscription window for this billing mode":o?"\u67E5\u8BE2\u6682\u672A\u6210\u529F\uFF0C\u7A0D\u540E\u81EA\u52A8\u91CD\u8BD5\u3002\u534F\u4F5C\u53EF\u7EE7\u7EED\u3002":"Refresh pending. Tasks can continue.";return`<div class="quota loading">${H("info")} ${o?"\u8BA2\u9605\u989D\u5EA6":"Plan limits"} \xB7 ${a}</div>`}let t=e.reset_credits_available;return`<section class="quota">
     <div class="quota-caption"><strong>${H("usage")} ${o?"\u8BA2\u9605\u989D\u5EA6":"Plan limits"}</strong>

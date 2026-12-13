@@ -7,10 +7,7 @@
 
 [简体中文](README.md) · **English** · [Skill Guide](skills/codex-bridge/SKILL.md) · [Protocol Contract](skills/codex-bridge/references/prompt_contract.md)
 
-![Version](https://img.shields.io/badge/version-v5.0.0-007761?style=flat-square)
-![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
-![Dependencies](https://img.shields.io/badge/runtime%20deps-zero-2ea44f?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)
+`v5.0.0` · `Python 3.10+` · `Zero Runtime Dependencies` · `MIT License`
 
 </div>
 

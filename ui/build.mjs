@@ -38,5 +38,5 @@ async function bundleView(entryName, title) {
   console.log(`Built ${outPath} (${(Buffer.byteLength(html) / 1024).toFixed(1)} KB)`);
 }
 
-await bundleView("sidebar", "Codex Status");
-await bundleView("dashboard", "Codex Monitor");
+await bundleView("sidebar", "Antigravity-codex-bridge 状态");
+await bundleView("dashboard", "Antigravity-codex-bridge");

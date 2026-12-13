@@ -153,7 +153,7 @@ export function topbar(lang: Lang, wide: boolean, busy: boolean): string {
   const zh = lang === "zh";
   const update = zh ? "刷新数据" : "Refresh";
   return `<header class="topbar"><div class="brand"><span class="mark">${icon("bridge")}</span>
-      <span>Codex Bridge</span><i></i><span class="product-area">${wide ? (zh ? "协作看板" : "Monitor") : (zh ? "状态" : "Status")}</span>
+      <span>Antigravity-codex-bridge</span><i></i><span class="product-area">${wide ? (zh ? "协作看板" : "Monitor") : (zh ? "状态" : "Status")}</span>
     </div>
     <div class="actions">
       <button class="btn" id="btn-lang" aria-label="${zh ? "Switch to English" : "切换到中文"}">${zh ? "EN" : "中文"}</button>
@@ -164,7 +164,7 @@ export function topbar(lang: Lang, wide: boolean, busy: boolean): string {
 export function emptyBanner(lang: Lang, loading: boolean, offline: boolean): string {
   const zh = lang === "zh";
   return `<section class="flow-mast blank">${currents}
-    <div class="mast-line">${icon("bridge")} Codex Bridge</div>
+    <div class="mast-line">${icon("bridge")} Antigravity-codex-bridge</div>
     <h2>${offline ? (zh ? "暂时无法读取协作状态" : "Cannot read workflow status") : loading ? (zh ? "正在同步任务" : "Syncing tasks") : (zh ? "等待新任务" : "Ready for a task")}</h2>
     <p>${offline ? (zh ? "请检查 MCP 服务后刷新" : "Check the MCP server and refresh") : (zh ? "使用 /codex-bridge 开始协作" : "Start with /codex-bridge")}</p></section>`;
 }

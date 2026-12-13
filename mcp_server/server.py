@@ -50,14 +50,14 @@ UI_DIST_DIR = REPO_ROOT / "ui" / "dist"
 RESOURCES: list[dict[str, Any]] = [
     {
         "uri": SIDEBAR_URI,
-        "name": "Codex Status",
+        "name": "Antigravity-codex-bridge 状态",
         "description": "Clean right-pane execution monitor showing live Codex progress, steps, and changed files.",
         "mimeType": MIME_MCP_APP,
         "_meta": {"ui": {"prefersBorder": False}},
     },
     {
         "uri": DASHBOARD_URI,
-        "name": "Codex Monitor",
+        "name": "Antigravity-codex-bridge",
         "description": "Clean global dashboard for official Codex subscription quota, call telemetry, and cache footprint.",
         "mimeType": MIME_MCP_APP,
         "_meta": {"ui": {"prefersBorder": False}},
@@ -108,21 +108,21 @@ def team_request(args: dict) -> dict:
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_status",
-        "title": "Codex Status",
-        "description": "Open or refresh the right-pane Codex Bridge live execution status panel.",
+        "title": "Antigravity-codex-bridge 状态",
+        "description": "Open or refresh the right-pane Antigravity-codex-bridge live execution status panel.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {
             "ui": {"resourceUri": SIDEBAR_URI},
             "com.google.antigravity/ui": {
-                "entrypoints": [{"type": "aux_pane", "title": "Codex Status"}],
+                "entrypoints": [{"type": "aux_pane", "title": "Antigravity-codex-bridge 状态"}],
             },
         },
     },
     {
         "name": "codex_bridge_monitor",
-        "title": "Codex Monitor",
-        "description": "Open the global Codex Bridge dashboard showing official subscription quota, token usage, and recent calls.",
+        "title": "Antigravity-codex-bridge",
+        "description": "Open the global Antigravity-codex-bridge dashboard showing official subscription quota, token usage, and recent calls.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -134,7 +134,7 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {
             "ui": {"resourceUri": DASHBOARD_URI},
             "com.google.antigravity/ui": {
-                "entrypoints": [{"type": "global", "title": "Codex Monitor"}],
+                "entrypoints": [{"type": "global", "title": "Antigravity-codex-bridge"}],
             },
         },
     },

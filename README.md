@@ -7,10 +7,7 @@
 
 **简体中文** · [English](README_EN.md) · [Gemini 协作规范](skills/codex-bridge/SKILL.md) · [协作协议示例](skills/codex-bridge/references/prompt_contract.md)
 
-![Version](https://img.shields.io/badge/version-v5.0.0-007761?style=flat-square)
-![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
-![Dependencies](https://img.shields.io/badge/runtime%20deps-zero-2ea44f?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)
+`v5.0.0` · `Python 3.10+` · `零运行时依赖` · `MIT License`
 
 </div>
 
