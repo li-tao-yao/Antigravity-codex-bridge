@@ -1,7 +1,7 @@
 import { bindStudio } from "./studio";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { renderTaskSwitcher, topbar, emptyBanner, renderConfig, renderOutcomeBadges, renderPhaseBadge, renderQuotaRibbon, renderRunCard,
-  renderRunDetailBody, renderStatusBadge, projectOverview } from "./components";
+  renderRunDetailBody, renderStatusBadge, projectOverview, isHistory } from "./components";
 import {
   Lang,
   QuotaPayload,
@@ -60,9 +60,11 @@ function render(): void {
   if (picked && !choices.some(row => row.task_id === picked)) picked = "";
   const active = (snapshot?.active_calls || []).filter(c => !picked || c.workflow?.id === picked);
   const recent = (snapshot?.recent_calls || []).filter(c => !picked || c.workflow?.id === picked);
-  const latest = recent[0] || null;
-  const earlier = recent.slice(1);
   const task = choices.find(row => row.task_id === picked) || displayedWorkflow(snapshot);
+  // A closed call stays reachable in history, without a second full-size failure card.
+  const historical = !picked && (snapshot?.preflight || (task?.budget_version === 5 && isHistory(task)));
+  const latest = historical ? null : recent[0] || null;
+  const earlier = historical ? recent : recent.slice(1);
 
   if (!paint(root, `
     <div class="wrap narrow">
@@ -88,7 +90,7 @@ function render(): void {
 
       ${
         earlier.length > 0
-          ? `<div class="section-hdr"><span>${t.earlier}</span><span>${earlier.length}</span></div>
+          ? `<div class="section-hdr"><span>${historical ? (lang === "zh" ? "历史调用" : "Past calls") : t.earlier}</span><span>${earlier.length}</span></div>
              <div class="past-calls">${earlier
                .map((r) => {
                  const open = expandedRecent.has(r.call_id);

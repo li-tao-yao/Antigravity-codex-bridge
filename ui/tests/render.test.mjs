@@ -397,9 +397,23 @@ const project = {
 };
 test("studio displays the result and director's decisions instead of legacy approval gates",()=>{
   const html=ui.renderWorkflowOverview(project,"zh");
-  for (const item of ["列车动画","讲解视频","增加单位","保留原色","渲染完成","第 1 / 2 轮","rail.mp4","本轮后结束","查看当前成果","&lt;tag&gt;"]) assert.ok(html.includes(item),item);
+  for (const item of ["列车动画","讲解视频","增加单位","保留原色","渲染完成","第 1 轮 · 最多 2 轮","rail.mp4","本轮后结束","查看当前成果","&lt;tag&gt;"]) assert.ok(html.includes(item),item);
   assert.doesNotMatch(html,/双方验收|已读 0|独立评估|已暂停|<tag>/);
   assert.equal((html.match(/<li class="(past|here|)"/g)||[]).length,4);
+});
+test("choice, fallback and a cap are different from a planned number of rounds",()=>{
+  for (const [source,zh,en] of [["gemini","Gemini 自选","Gemini choice"],["inherited","沿用上轮","Inherited"],
+    ["user","用户指定","User choice"],["fallback","插件兜底","Fallback"],["minimum","执行下限","Build minimum"]]) {
+    const demo={...project,limit:3,models:{...project.models,effort_source:source,reason:"test <script>"},
+      decision_reason:"独立复算 <ok>",decisions:{notes:["自然语言取舍 <text>"]},history:[{...project.history[0],models:{worker:"gpt",work_effort:"xhigh",effort_source:"gemini"}}]};
+    const html=ui.renderWorkflowOverview(demo,"zh");
+    for(const s of [zh,"第 1 轮 · 最多 3 轮","独立复算 &lt;ok&gt;","test &lt;script&gt;","gpt · xhigh","自然语言取舍 &lt;text&gt;"]) assert.ok(html.includes(s),s);
+    assert.ok(ui.renderWorkflowOverview(demo,"en").includes(en));
+    const done=ui.renderWorkflowOverview({...demo,stage:"complete"},"zh");
+    assert.match(done,/共 1 轮/);
+    assert.doesNotMatch(done,/最多 3 轮|<script>/);
+  }
+  assert.doesNotMatch(ui.renderWorkflowOverview(project,"zh"),/Gemini 自选|插件兜底/);
 });
 test("studio never presents an unverified or unresolved result as approved",()=>{
   for (const [outcome,title] of [["attention","有待确认项"],["unchecked","待核实"],["delivered","已交付"]]) {
@@ -450,6 +464,84 @@ test("5.0 opens ready with old paused work in a disclosure, preserving historica
   assert.doesNotMatch(ui.projectOverview(task,"zh",true,5),/协作已就绪/);
 });
 
+test("a delivered result stays open for ten minutes but old and incomplete work folds immediately",()=>{
+  const now=Date.parse("2026-12-14T22:40:00+08:00");
+  const original=Date.now;
+  Date.now=()=>now;
+  try {
+    const delivered={...project,stage:"complete",outcome:"delivered",round:1,can_stop:false,
+      updated_at:new Date(now-599999).toISOString(),running:false,summary:"课堂修订稿"};
+    assert.equal(ui.isHistory(delivered),false);
+    assert.equal(ui.isHistory({...delivered,updated_at:new Date(now).toISOString()}),false);
+    const html=ui.projectOverview(delivered,"zh",false,5);
+    assert.match(html,/课堂修订稿/);
+    assert.match(html,/查看当前成果/);
+    assert.doesNotMatch(html,/暂无正在运行|data-key="history-/);
+    for(const data of [{updated_at:new Date(now-600000).toISOString()},{updated_at:"invalid"},
+      {updated_at:new Date(now+2000).toISOString()},{round:0},{archived:true},{route:"direct"},{stage:"cancelled"}]) {
+      const closed={...delivered,...data};
+      assert.equal(ui.isHistory(closed),true);
+      assert.match(ui.projectOverview(closed,"zh",false,5),/data-key="history-abc"/);
+      assert.doesNotMatch(ui.projectOverview(closed,"zh",true,5),/data-key="history-abc"/);
+    }
+    const pending=ui.projectOverview(delivered,"zh",false,5,{code:"preparing",at:now/1000});
+    assert.match(pending,/Gemini 正在准备/);
+    assert.match(pending,/data-key="prior-abc"/);
+    assert.doesNotMatch(ui.projectOverview(delivered,"zh",true,5,{code:"preparing",at:now/1000}),/Gemini 正在准备/);
+  } finally { Date.now=original; }
+});
+
+test("both views follow the recent delivery, a new request and an expired delivery",async()=>{
+  for (const name of ["dashboard","sidebar"]) {
+    const {buttons,root,snapshot,flush}=await mount(name,"light");
+    snapshot.config.workflow_version=5;
+    snapshot.active_calls=[];snapshot.recent_calls=[{call_id:"done",workflow:{id:"abc"},ok:true}];
+    snapshot.workflows=[{...project,stage:"complete",running:false,can_stop:false,summary:"新版回信",
+      outcome:"delivered",updated_at:new Date(Date.now()-10000).toISOString()}];
+    buttons["btn-refresh"]();await flush();
+    assert.match(root.innerHTML,/新版回信/);
+    assert.doesNotMatch(root.innerHTML,/data-key="history-abc"/);
+    snapshot.preflight={code:"preparing",at:Date.now()/1000};
+    buttons["btn-refresh"]();await flush();
+    assert.match(root.innerHTML,/data-key="prior-abc"/);
+    snapshot.preflight=null;
+    snapshot.workflows[0].updated_at=new Date(Date.now()-610000).toISOString();
+    buttons["btn-refresh"]();await flush();
+    assert.match(root.innerHTML,/data-key="history-abc"/);
+    if(name==="sidebar") assert.match(root.innerHTML,/历史调用/);
+  }
+});
+
+test("auto follow keeps a closed zero-round failure in history during local preparation and after expiry",async()=>{
+  const closed={...project,task_id:"aa0",stage:"complete",round:0,history:[],outcome:"attention",
+    problem:"OLD_PPT_FAILURE",updated_at:"2026-12-14T21:39:18+08:00",running:false,can_stop:false};
+  for(const name of ["sidebar","dashboard"]){
+    const {buttons,root,snapshot,flush}=await mount(name,"light");
+    snapshot.workflows=[closed,{...closed,task_id:"aa1"}];
+    snapshot.config.workflow_version=5;
+    snapshot.active_calls=[];snapshot.recent_calls=[{call_id:"prev",workflow:{id:"aa0"},ok:false}];
+    snapshot.preflight={code:"preparing",at:1797257541};
+    buttons["btn-refresh"]();await flush();
+    assert.match(root.innerHTML,/Gemini 正在准备/);
+    assert.ok(root.innerHTML.indexOf('data-key="prior-aa0"') < root.innerHTML.indexOf("OLD_PPT_FAILURE"));
+    snapshot.preflight=null;
+    buttons["btn-refresh"]();await flush();
+    const html=root.innerHTML;
+    assert.match(html,/暂无正在运行的 GPT 任务/);
+    assert.match(html,/自动跟随 · 全部会话/);
+    assert.match(html,/<details class="breakdown" data-key="history-aa0">[\s\S]*OLD_PPT_FAILURE/);
+    assert.doesNotMatch(html.split('data-key="history-aa0"')[0],/OLD_PPT_FAILURE|有待确认项/);
+    if(name==="sidebar") assert.match(html,/历史调用/);
+    buttons["task-picker"]({target:{value:"aa0"}});
+    assert.match(root.innerHTML,/OLD_PPT_FAILURE/);
+    assert.doesNotMatch(root.innerHTML,/暂无正在运行的 GPT 任务/);
+    buttons["task-picker"]({target:{value:""}});
+    snapshot.workflows=[{...project,task_id:"live",running:true,stage:"working"},closed];
+    buttons["btn-refresh"]();await flush();
+    assert.match(root.innerHTML,/GPT 正在实现/);
+    assert.doesNotMatch(root.innerHTML,/OLD_PPT_FAILURE|暂无正在运行的 GPT 任务/);
+  }
+});
 test("a failed start is visible in both views without an active task or raw request", async()=>{
   for (const view of ["dashboard","sidebar"]) {
     const {buttons,root,snapshot,flush}=await mount(view,"light");
@@ -490,6 +582,17 @@ test("studio shows the active role's effort and distinguishes missing and zero d
   const direct = ui.renderWorkflowOverview({...project,route:"direct",permissions:{sandbox:"read-only"}},"zh");
   assert.match(direct,/直接处理/);
   assert.doesNotMatch(direct,/studio-telemetry|实际权限|派工权限|data-end-task|<ol>/);
+});
+
+test("zero GPT rounds cannot masquerade as a fully verified team delivery", () => {
+  const warning="GPT 未返回完整结果";
+  const html=ui.renderWorkflowOverview({...project,stage:"complete",outcome:"attention",history:[],round:0,problem:warning,remaining:[warning,"由 Gemini 完成"]},"zh");
+  assert.match(html,/Gemini 单独收尾/);
+  assert.doesNotMatch(html,/第 0 \/|<ol>/);
+  assert.equal(html.split(warning).length-1,1);
+  const pre=ui.projectOverview(undefined,"zh",false,5,{code:"catalog",at:1700000000});
+  assert.match(pre,/模型目录暂不可用/);
+  assert.match(pre,/未消耗协作轮次/);
 });
 
 test("studio marks lifecycle states separately from mode and outstanding issues", () => {

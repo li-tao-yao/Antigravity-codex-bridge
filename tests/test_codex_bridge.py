@@ -86,6 +86,36 @@ class CodexBridgeUnitTests(unittest.TestCase):
         self.assertEqual(bc.format_window_label(1440), "1d window")
         self.assertEqual(bc.format_window_label(45), "45m window")
 
+    def test_monitor_write_faults_do_not_interrupt_worker_or_erase_output(self):
+        with RetryingTemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            wd=root/"work"
+            wd.mkdir()
+            def stream(cmd, **kwargs):
+                Path(cmd[cmd.index("-o")+1]).write_text(json.dumps({"summary":"work completed","ready":True}),encoding="utf8")
+                kwargs["on_event"]({"type":"thread.started","thread_id":"thread-safe"})
+                kwargs["on_event"]({"type":"turn.completed","usage":{"input_tokens":4}})
+                return (0,json.dumps({"type":"thread.started","thread_id":"thread-safe"})+"\n","",None)
+            args=cb.build_parser().parse_args(["run","--workdir",str(wd),"--prompt","demo",
+                         "--state-dir",str(root/"data"),"--no-auto-context","--raw-prompt",
+                         "--schema",str(SCHEMA_PATH.with_name("collaboration.schema.json"))])
+            args.workflow={"budget_version":5,"id":"0123456789ab","stage":"work","round":1,"limit":2,
+                           "packet_sha256":"a"*64,"user_steps":["U1"]}
+            with mock.patch.object(cb,"load_user_config",return_value={}),mock.patch.object(
+                    cb,"find_codex_binary",return_value="codex"),mock.patch.object(
+                    cb,"_run_codex_streaming",side_effect=stream) as launched,mock.patch.object(
+                    bc.BridgeTelemetryStore,"start_call",side_effect=TimeoutError()),mock.patch.object(
+                    bc.BridgeTelemetryStore,"update_call",side_effect=PermissionError(13,"telemetry.lock")),mock.patch.object(
+                    bc.BridgeTelemetryStore,"finish_call",side_effect=PermissionError()),mock.patch.object(
+                    cb,"write_handoff_and_update_board",side_effect=PermissionError()):
+                result=cb.execute_codex_turn(mode="run",args=args,alias="team-0123456789ab-builder",target_session_id=None)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["session_id"],"thread-safe")
+            self.assertEqual(result["report"]["summary"],"work completed")
+            self.assertEqual(set(result["monitor_warnings"]),{"start_call","update_call","finish_call","legacy_board"})
+            self.assertEqual(launched.call_count,1)
+            self.assertTrue(json.loads((Path(result["run_dir"])/"result.json").read_text("utf8"))["ok"])
+
     def test_models_catalog_reads_cache_and_config(self) -> None:
         with RetryingTemporaryDirectory() as td:
             ch = Path(td)
@@ -1093,7 +1123,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertIn("draft.md", trunc_res.get("reason", ""))
 
         # 7. PreToolUse guard MUST explicitly return {"decision": "allow"} on every pass-through
-        # (Antigravity rejects {} with an empty-reason denial) and deny final persuasive prose delegation
+        # (Antigravity rejects {} with an empty-reason denial) and leave unbound prose work to the director
         allow_plain = qg.handle_hook_payload(
             {
                 "hookEventName": "PreToolUse",
@@ -1105,7 +1135,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
         )
         self.assertEqual(allow_plain, {"decision": "allow"})
 
-        deny_res = qg.handle_hook_payload(
+        prose_res = qg.handle_hook_payload(
             {
                 "hookEventName": "PreToolUse",
                 "toolCall": {
@@ -1116,7 +1146,7 @@ class CodexBridgeUnitTests(unittest.TestCase):
                 },
             }
         )
-        self.assertEqual(deny_res.get("decision"), "deny")
+        self.assertEqual(prose_res, {"decision": "allow"})
 
         allow_review = qg.handle_hook_payload(
             {

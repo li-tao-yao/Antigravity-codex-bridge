@@ -1103,7 +1103,9 @@ def execute_codex_turn(
         if args.config and any(re.match(r"\s*(?:sandbox|approval_policy|permissions|profile|model)", c) for c in args.config):
             raise ValueError("Use explicit review settings. Permission overrides are not allowed.")
         effective_sandbox = "read-only"
-    auto_worker = defaults["model"] in FLAGSHIP_POLICIES and not is_review_phase
+    # Only the bound team dispatcher can select a validated alternative worker.
+    explicit_worker = getattr(args, "selected_team_worker", None)
+    auto_worker = defaults["model"] in FLAGSHIP_POLICIES and not is_review_phase and not explicit_worker
     if effective_model in FLAGSHIP_POLICIES or auto_worker:
         catalog = getattr(args, "worker_catalog", None) or read_codex_models_catalog(
             codex_bin=codex_bin, refresh=not is_review_phase)
@@ -1189,7 +1191,19 @@ def execute_codex_turn(
     env = build_codex_env(allow_api_key=effective_allow_api_key)
     telemetry = BridgeTelemetryStore(resolve_telemetry_dir(state_dir))
     call_id = f"{alias}-{uuid.uuid4().hex[:8]}"
-    telemetry.start_call(
+    # The worker owns the result. A busy or read-only monitor must never abort
+    # stdout consumption, erase an already completed turn, or cause a second dispatch.
+    telemetry_drops = set()
+
+    def publish(method, *args, **kwargs):
+        try:
+            getattr(telemetry, method)(*args, **kwargs)
+            return True
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+            telemetry_drops.add(method)
+            return False
+
+    publish("start_call",
         call_id=call_id,
         mode=mode,
         phase=effective_phase,
@@ -1209,10 +1223,19 @@ def execute_codex_turn(
     before_snap = snapshot_workspace(workdir)
     snapshot_sec = round(time.monotonic() - snapshot_start, 3)
 
+    retry_progress_at = 0.0
+
     def _on_live_event(evt: dict[str, Any]) -> None:
-        upd = extract_live_event_update(evt, workdir=workdir)
-        if upd:
-            telemetry.update_call(call_id, **upd)
+        nonlocal retry_progress_at
+        if time.monotonic() < retry_progress_at:
+            return
+        try:
+            upd = extract_live_event_update(evt, workdir=workdir)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            telemetry_drops.add("decode")
+            return
+        if upd and not publish("update_call", call_id, **upd):
+            retry_progress_at = time.monotonic() + 2.0
 
     effective_idle_timeout = (
         int(args.idle_timeout) if getattr(args, "idle_timeout", None) is not None else int(defaults["idle_timeout"])
@@ -1267,7 +1290,7 @@ def execute_codex_turn(
     # Normalize before writing conclusions, handoffs or the workspace board.
     collaboration = (getattr(args, "workflow", None) or {}).get("budget_version") == 5
     report_blocked = False
-    if collaboration:
+    if collaboration and raw_last_message:
         from team import clean_report
         from team_context import PrivateMaterial
         try:
@@ -1487,20 +1510,27 @@ def execute_codex_turn(
             store["last_alias"] = alias
         save_sessions(workdir, store, state_dir)
 
-    handoff_file, board_file = write_handoff_and_update_board(
-        workdir=workdir,
-        state_dir=state_dir,
-        run_dir=run_dir,
-        envelope=envelope,
-        sessions_store=store,
-        context_sync_meta=context_sync_meta,
-        event_tail=parsed["event_tail"],
-    )
-    envelope["handoff_path"] = str(handoff_file)
-    envelope["board_path"] = str(board_file)
+    try:
+        handoff_file, board_file = write_handoff_and_update_board(
+            workdir=workdir,
+            state_dir=state_dir,
+            run_dir=run_dir,
+            envelope=envelope,
+            sessions_store=store,
+            context_sync_meta=context_sync_meta,
+            event_tail=parsed["event_tail"],
+        )
+        envelope["handoff_path"] = str(handoff_file)
+        envelope["board_path"] = str(board_file)
+    except (OSError, ValueError):
+        if not collaboration:
+            raise
+        # Legacy board is a secondary projection. The v5 session and result are authoritative.
+        telemetry_drops.add("legacy_board")
+        envelope["handoff_path"] = envelope["board_path"] = None
     result_file.write_text(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
 
-    telemetry.finish_call(
+    publish("finish_call",
         call_id,
         ok=ok,
         status=str(final_status or ("completed" if ok else "failed")),
@@ -1517,9 +1547,16 @@ def execute_codex_turn(
         review_summary=review_summary_payload,
         timeout_reason=timeout_reason,
         context_sync=context_sync_meta,
-        handoff_path=str(handoff_file),
-        board_path=str(board_file),
+        handoff_path=envelope["handoff_path"],
+        board_path=envelope["board_path"],
     )
+
+    if telemetry_drops:
+        envelope["monitor_warnings"] = sorted(telemetry_drops)
+        try:
+            result_file.write_text(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+        except OSError:
+            pass  # The primary result has already been saved.
 
     return envelope
 

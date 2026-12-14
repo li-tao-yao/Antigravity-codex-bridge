@@ -145,7 +145,7 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(closed["outcome"],"attention")
 
     def test_recovery_does_not_spend_a_version_or_accept_a_switched_thread(self):
-        self.team.handle(self.brief())
+        self.team.handle(dict(self.brief(),max_rounds=2))
         def other(**kwargs):
             return dict(self.fake_codex(**kwargs),session_id="foreign")
         with patch.object(cb,"execute_codex_turn",side_effect=other):
@@ -178,6 +178,326 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(out["round"],0)
         self.assertEqual(out["stage"],"interrupted")
         self.assertEqual(self.send("deliver", presentation="nothing verified")["outcome"],"attention")
+
+    def test_stale_usable_disk_does_not_hide_recent_cli_after_failure_or_timeout(self):
+        for failure in (OSError("fixture"),subprocess.TimeoutExpired("fixture",10)):
+            with self.subTest(failure=type(failure).__name__):
+                root=self.base/type(failure).__name__
+                root.mkdir()
+                cache=root/"models_cache.json"
+                tc.atomic_json(cache,catalog("gpt-6.3-astra"))
+                old=time.time()-3700
+                os.utime(cache,(old,old))
+                good=SimpleNamespace(returncode=0,stdout=json.dumps(catalog("gpt-6.4-astra")))
+                with patch.object(bc,"find_codex_binary",return_value="mock"),patch.object(
+                        bc.subprocess,"run",side_effect=[good,failure,failure,failure]),patch.object(
+                        bc.time,"monotonic") as clock:
+                    for age in (0,4,299,301):
+                        clock.return_value=1000+age
+                        result=bc.read_codex_models_catalog(root,refresh=bool(age))
+                        self.assertEqual(result["used_recent_catalog"],0<age<300)
+                        self.assertEqual(result["stale"],age>300)
+                        if age>300:
+                            with self.assertRaises(bc.CatalogUnavailable):
+                                team.choose_models({"route":"build"},{},result)
+                        else:
+                            self.assertEqual(team.choose_models({"route":"build"},{},result)["worker"],"gpt-6.4-astra")
+
+    def test_round_advice_distinguishes_material_revision_use_and_final_scope(self):
+        for route in ("build","write"):
+            task=dict(round=1,limit=3,route=route)
+            clean=dict(important=[],ready=True,checks=["verified"],improvements=["tone"])
+            risk=dict(important=["inconsistent result"],ready=False,checks=[])
+            for report in [clean,risk,dict(clean,ready=False)]:
+                first=team.next_exchange(task,report)
+                self.assertIn("实质改写" if route=="write" else "实测",first)
+                self.assertIn("第 2",first)
+                self.assertEqual("未列出核查依据" in first,not report["checks"])
+                if not report["ready"]:
+                    self.assertIn("尚未确认",first)
+                second=team.next_exchange(dict(task,round=2),report)
+                self.assertIn("第 3 轮",second)
+                self.assertIn("定向修正" if report["important"] else "建议直接交付",second)
+                self.assertNotIn("第 2",second)
+                for stop in [dict(task,round=3),dict(task,limit=1),dict(task,stop_requested=True)]:
+                    self.assertIn("不再派工",team.next_exchange(stop,report,new_turn=True))
+                    self.assertNotIn("iterate",team.next_exchange(stop,report))
+
+    def test_recommendation_never_blocks_gemini_delivery_or_causes_another_call(self):
+        self.bad_report=dict(ready=False,summary="check",important=["unknown threshold"])
+        for mode in ("write","build"):
+            self.append("USER_INPUT","请检查这次"+mode+"任务")
+            view=self.team.handle(self.brief(mode))
+            self.assertTrue(view["can_iterate"])
+            self.assertIn("未列出核查依据",view["next"])
+            count=len(self.calls)
+            done=self.send("deliver",presentation="保留现有版本")
+            self.assertEqual((done["stage"],done["round"],done["outcome"]),("complete",1,"attention"))
+            self.assertEqual(len(self.calls),count)
+
+    def test_manuscripts_declared_twice_can_be_reviewed_in_place_but_evidence_stays_fixed(self):
+        docs=["正文.docx","附表.docx","回信.docx"]
+        source=self.root/"测量.csv"
+        source.write_text("1,2","utf8")
+        for n in docs:
+            (self.root/n).write_text("first","utf8")
+        self.bad_report=dict(ready=True,summary="已看数据与稿件",artifacts=["./测量.csv",*docs])
+        first=self.team.handle(dict(self.brief("write"),draft="",inputs=[source.name,*docs],outputs=docs))
+        self.assertEqual(first["outputs"],docs)
+        initial=json.loads(self.calls[0][1].prompt.splitlines()[-1])
+        self.assertEqual(list(initial["brief"]["inputs"]),[source.name])
+        self.assertEqual(initial["outputs"],docs)
+        for n in docs:
+            (self.root/n).write_text("revision","utf8")
+        self.append("USER_INPUT","更正，结论只适用于同一试件。")
+        view=self.team.status()
+        self.assertTrue(view["files_changed"] and view["can_iterate"])
+        self.assertIn("关键更正",view["next"])
+        self.assertIn("送审后文件有变化",view["next"])
+        second=self.send("iterate")
+        self.assertEqual(second["round"],2)
+        self.assertEqual((self.calls[1][0],self.calls[1][3]),("resume","sample-thread"))
+        self.assertEqual(self.calls[1][1].sandbox,"read-only")
+        packet=json.loads(self.calls[1][1].prompt.splitlines()[-1])
+        self.assertEqual(packet["revised_files"],docs)
+        self.assertIn("同一试件",str(packet["brief"]["user_words"]))
+        self.assertIn("本轮新增或改写",Path(second["handoffs"]["2"]["to_gpt"]).read_text("utf8"))
+        for n in docs:
+            self.assertNotEqual(first["history"][0]["snapshot"][n],second["history"][1]["snapshot"][n])
+        self.assertNotIn("files_changed",second)
+        source.write_text("1,3","utf8")
+        self.assertFalse(self.team.status()["can_iterate"])
+        with self.assertRaisesRegex(ValueError,"依据的文件"):
+            self.send("iterate",feedback="核对",outputs=[*docs,source.name])
+        self.assertEqual(len(self.calls),2)
+        self.assertEqual(self.send("deliver",presentation="标明原始数据变动")["outcome"],"attention")
+
+    def test_source_only_document_remains_immutable_and_inflight_revision_is_reported(self):
+        fixed=self.root/"已发表资料.docx"
+        work=self.root/"修改稿.docx"
+        for file in (fixed,work):
+            file.write_text("original","utf8")
+        def concurrent(**kwargs):
+            work.write_text("changed while reviewing","utf8")
+            return self.fake_codex(**kwargs)
+        with patch.object(cb,"execute_codex_turn",side_effect=concurrent):
+            first=self.team.handle(dict(self.brief("write"),inputs=[fixed.name],outputs=[work.name]))
+        self.assertFalse(first["last_result"]["ready"])
+        self.assertIn("审阅过程中",str(first["remaining"]))
+        fixed.write_text("other source","utf8")
+        with self.assertRaisesRegex(ValueError,"依据的文件"):
+            self.send("iterate",feedback="读修订稿",outputs=[fixed.name,work.name])
+        self.assertEqual(len(self.calls),1)
+
+    def test_same_session_new_filename_and_late_correction_have_narrow_third_round(self):
+        for n in ("v1.md","v2.md"):
+            (self.root/n).write_text(n,"utf8")
+        first=self.team.handle(dict(self.brief("write"),draft="",outputs=["v1.md"]))
+        second=self.send("iterate",outputs=["v2.md"])
+        self.assertEqual(second["history"][1]["outputs"],["v2.md"])
+        self.append("USER_INPUT","改为按同一块试件统计")
+        view=self.team.status()
+        self.assertIn("关键更正",view["next_exchange"])
+        self.assertIn("第 3 轮",view["next"])
+        last=self.send("iterate",feedback="核对样本单位")
+        self.assertTrue(last["auto_closed"])
+        self.assertFalse(last["can_iterate"])
+        self.assertEqual(last["task_id"],first["task_id"])
+        self.assertEqual(len(self.calls),3)
+
+    def test_newer_account_catalog_survives_partial_refresh_without_silent_downgrade(self):
+        root=self.base/"cli"
+        root.mkdir()
+        cache=root/"models_cache.json"
+        tc.atomic_json(cache,catalog("gpt-6.3-astra","gpt-6.2-sol"))
+        incomplete=SimpleNamespace(returncode=0,stdout=json.dumps(catalog("gpt-6.2-astra")))
+        with patch.object(bc,"find_codex_binary",return_value="codex"),patch.object(
+                bc.subprocess,"run",return_value=incomplete) as run:
+            live=bc.read_codex_models_catalog(codex_home=root,refresh=True)
+            self.assertTrue(live["used_recent_catalog"])
+            self.assertFalse(live["stale"])
+            self.assertEqual(bc.flagship_worker(live,"xhigh"),("gpt-6.3-astra","xhigh"))
+            run.return_value=SimpleNamespace(returncode=0,stdout=json.dumps(catalog("gpt-6.4-astra")))
+            fresh=bc.read_codex_models_catalog(codex_home=root,refresh=True)
+            self.assertEqual(bc.latest_flagship(fresh),"gpt-6.4-astra")
+            cache.write_text("{}",encoding="utf8")
+            run.side_effect=OSError("transient model list")
+            fallback=bc.read_codex_models_catalog(codex_home=root,refresh=True)
+            self.assertEqual(bc.latest_flagship(fallback),"gpt-6.4-astra")
+            with patch.object(bc.time,"monotonic",return_value=time.monotonic()+310):
+                expired=bc.read_codex_models_catalog(codex_home=root,refresh=True)
+                self.assertTrue(expired["stale"])
+                with self.assertRaises(bc.CatalogUnavailable):
+                    bc.latest_flagship(expired)
+
+    def test_monitor_busy_read_still_returns_the_authoritative_task(self):
+        result = self.team.handle(self.brief())
+        self.send("deliver",presentation="已交付",checks=["已检查"])
+        svc=server.BridgeMonitorService()
+        store=svc._store(Path(self.state))
+        store.start_call(call_id="dropped",mode="run",alias=f"team-{result['task_id']}-builder",
+                         workdir=str(self.root),model="fixture",effort="high",sandbox="workspace-write",
+                         ephemeral=False,prompt_preview="example", workflow={"id":result["task_id"],"round":1,
+                         "budget_version":5,"stage":"work","owner_key":self.team.folder.name})
+        with patch.object(bc,"_file_lock",side_effect=PermissionError("telemetry.lock")),patch.object(
+                server.BridgeMonitorService,"_dir_size",return_value={"bytes":0}),patch.object(
+                server.BridgeMonitorService,"_sqlite_size",return_value={"bytes":0}):
+            snapshot=svc.get_snapshot()
+        self.assertTrue(snapshot["telemetry_delayed"])
+        self.assertEqual(snapshot["workflows"][0]["outcome"],"delivered")
+        self.assertEqual(snapshot["summary"]["active_count"],0)
+        self.assertFalse(snapshot["active_calls"])
+
+    def test_missing_catalog_is_visible_before_dispatch(self):
+        with patch.object(team,"read_codex_models_catalog",return_value=catalog("gpt-6.2-sol")):
+            with self.assertRaises(bc.CatalogUnavailable):
+                self.team.handle(self.brief())
+        self.assertEqual(server.recent_preflight(Path(self.state))["code"],"catalog")
+        self.assertFalse(self.calls)
+        self.assertFalse(self.team.path.exists())
+
+    def test_effort_choice_and_director_model_do_not_force_extra_calls(self):
+        self.assertEqual(team.requested_efforts("请用6.3Astra-xhigh实现"),["xhigh"])
+        self.assertEqual(team.requested_efforts("为什么没有用 xhigh？"),[])
+        self.assertEqual(team.requested_efforts("审核模型用 xhigh"),[])
+        self.assertEqual(team.requested_efforts("执行模型至少 high"),[])
+        view=self.team.handle(dict(self.brief(),goal="跨软件 OOXML 原生公式编辑",
+                                   models={"work_model":"gpt-6.3-astra","work_effort":"xhigh"}))
+        self.assertEqual(view["models"]["work_effort"],"xhigh")
+        self.assertEqual(view["models"]["effort_source"],"gemini")
+        self.assertIn("独立判断",view["next_exchange"])
+        self.send("deliver",presentation="验收通过",checks=["已打开核实"])
+        self.assertEqual(len(self.calls),1)
+        self.append("USER_INPUT","另一件简单任务")
+        second=self.team.handle(dict(self.brief(),models={"work_model":"gpt-6.2-sol","work_effort":"high"}))
+        self.assertEqual(second["models"]["worker"],"gpt-6.2-sol")
+        self.assertEqual(second["models"]["work_effort"],"high")
+        self.assertTrue(self.calls[-1][1].selected_team_worker)
+
+    def test_requested_description_is_not_a_fake_file_or_a_way_around_path_checks(self):
+        description="可复现误差来源的 Python 程序和中文验证说明。"
+        with self.assertRaises(ValueError):
+            self.team.handle(dict(self.brief(),outputs=["../工作区外。"]))
+        self.assertFalse(self.calls)
+        first=self.team.handle(dict(self.brief(),outputs=[description]))
+        self.assertIn(description,first["shared_brief"]["acceptance"])
+        self.assertNotIn(description,first["outputs"])
+        self.assertIn("未定位到文件",str(first["remaining"]))
+        view=self.send("iterate",feedback="补充结果",outputs=[description,"实际结果.json"])
+        self.assertEqual(view["outputs"],["实际结果.json"])
+        self.assertIn("尚未生成",str(view["remaining"]))
+        self.assertEqual(view["shared_brief"]["acceptance"].count(description),1)
+
+    def test_plain_handoff_notes_survive_review_and_delivery_without_waiving_risks(self):
+        self.bad_report = {"ready":False, "summary":"review", "important":["请核对速度假设"]}
+        self.team.handle(dict(self.brief("write"),focus="解释来回的时间",acceptance="小学生能听懂"))
+        view=self.send("iterate",draft="第二稿",decisions="保留原用词",checks="自己朗读过")
+        self.assertIn("保留原用词",Path(view["handoffs"]["2"]["to_gpt"]).read_text("utf8"))
+        notes=["采纳补全反射面的建议","保留这个比喻"]
+        result=self.send("deliver",draft="最终稿",presentation="可朗读",decisions=notes,checks="已核对字数")
+        self.assertEqual(result["decisions"]["notes"],notes)
+        self.assertEqual(result["remaining"],["请核对速度假设"])
+        self.assertEqual(len(self.calls),2)
+        self.assertEqual(result["checks"],["已核对字数"])
+        self.assertEqual(result["stage"],"complete")
+
+    def test_no_keyword_routing_or_planned_second_exchange(self):
+        req = dict(self.brief(),goal="复杂论文 OOXML 数值验证与重构",design="",models={})
+        view = self.team.handle(req)
+        self.assertEqual((view["round"],view["limit"],view["stage"]),(1,3,"decide"))
+        self.assertEqual(view["models"]["effort_source"],"fallback")
+        self.assertEqual(view["models"]["work_effort"],"high")
+        self.assertEqual(json.loads(self.calls[0][1].prompt.splitlines()[-1])["directions"],req["goal"])
+        result=self.send("deliver",presentation="已核实",reason="已复算关键值，无需再改。")
+        self.assertEqual(result["decision_reason"],"已复算关键值，无需再改。")
+        self.assertEqual(len(self.calls),1)
+
+    def test_director_can_change_effort_for_same_goal_even_with_ready_and_no_open_issue(self):
+        view=self.team.handle(dict(self.brief(),models={"work_effort":"high"},design="",handoff="核对基线"))
+        self.assertIn("核对基线",self.calls[0][1].prompt)
+        self.assertTrue(view["last_result"]["ready"])
+        again=self.send("iterate",handoff="独立重算边界点",reason="验证临界值",models={
+            "work_effort":"xhigh","reason":"临界点会改变结论"})
+        self.assertEqual(again["history"][1]["decision_reason"],"验证临界值")
+        self.assertEqual(again["history"][1]["models"]["reason"],"临界点会改变结论")
+        self.assertTrue(again["can_iterate"])
+        last=self.send("iterate",feedback="按校正值生成最终图")
+        self.assertEqual(last["models"]["effort_source"],"inherited")
+        self.assertEqual(last["models"]["reason"],"")
+        self.assertTrue(last["auto_closed"])
+        self.assertEqual([args.effort for _,args,*_ in self.calls],["high","xhigh","xhigh"])
+        self.assertEqual([row[3] for row in self.calls],[None,"sample-thread","sample-thread"])
+        with self.assertRaises(ValueError):
+            self.send("iterate",feedback="第四轮")
+        self.assertEqual(len(self.calls),3)
+
+    def test_latest_user_can_hand_control_back_to_director(self):
+        self.append("USER_INPUT","执行模型用 xhigh")
+        view=self.team.handle(self.brief())
+        self.assertEqual(view["models"]["effort_source"],"user")
+        self.assertEqual(self.calls[0][1].effort,"xhigh")
+        self.append("USER_INPUT","执行强度由 Gemini 自主选择")
+        self.append("USER_INPUT","继续")
+        updated=self.send("iterate",feedback="更正时间轴",models={"work_effort":"high"})
+        self.assertEqual(updated["models"]["effort_source"],"gemini")
+        self.assertEqual(self.calls[-1][1].effort,"high")
+        self.assertIsNone(team.effort_change("为什么之前没有用 xhigh？"))
+        self.assertIsNone(team.effort_change("审核强度由 Gemini 自主选择"))
+
+    def test_review_effort_is_independent_and_user_floor_is_build_only(self):
+        initial=self.team.handle(dict(self.brief("write"),models={"review_effort":"medium"}))
+        self.assertEqual(initial["models"]["effort_source"],"gemini")
+        second=self.send("iterate",draft="新稿",models={"review_effort":"xhigh"})
+        self.assertEqual(second["models"]["review_effort"],"xhigh")
+        self.assertTrue(all(c[1].sandbox=="read-only" for c in self.calls))
+        self.assertEqual(self.send("deliver",presentation="完成")["round"],2)
+        self.append("USER_INPUT","请制作报表")
+        new=self.team.handle(dict(self.brief(),models={"work_effort":"low"}))
+        self.assertEqual(new["models"]["work_effort"],"high")
+        self.assertEqual(new["models"]["effort_source"],"minimum")
+
+    def test_mirrored_handoffs_survive_two_rounds_and_show_in_preview(self):
+        self.append("USER_INPUT","请用 GPT 6.3 Astra xhigh 处理本次任务。")
+        view=self.team.handle(dict(self.brief(),max_rounds=2,context="只用虚构测站数据",design="核对三个测点"))
+        self.assertEqual(self.calls[0][1].effort,"xhigh")
+        self.assertTrue(view["can_iterate"])
+        self.assertIn("核对三个测点",Path(view["handoffs"]["1"]["to_gpt"]).read_text("utf8"))
+        self.assertIn("checked sum",Path(view["handoffs"]["1"]["from_gpt"]).read_text("utf8"))
+        self.append("USER_INPUT","单位改用秒")
+        self.append("USER_INPUT","继续")
+        result=self.send("iterate",feedback="换算单位",checks=["第一版读回无误"])
+        self.assertEqual(self.calls[-1][1].effort,"xhigh")
+        self.assertEqual(self.calls[-1][-1],"sample-thread")
+        self.assertEqual(len(self.calls),2)
+        self.assertFalse(result["can_iterate"])
+        self.assertNotIn("修第二版",result["next_exchange"])
+        self.assertEqual(len(server._artifact_preview(view["task_id"])["handoffs"]),4)
+        self.assertIn("单位改用秒",Path(result["handoffs"]["2"]["to_gpt"]).read_text("utf8"))
+        self.assertNotIn("单位改用秒",str(server.recent_workflows(Path(self.state))))
+
+    def test_handoff_distinguishes_runtime_evidence_from_dispatch_settings(self):
+        observed = dict(model="gpt-6.3-astra",effort="xhigh",sandbox="workspace-write")
+        with patch.object(team,"runtime_metadata",return_value=observed):
+            first=self.team.handle(dict(self.brief(),models={"work_effort":"xhigh"}))
+        text=Path(first["handoffs"]["1"]["from_gpt"]).read_text("utf8")
+        self.assertIn("运行记录已核实",text)
+        self.assertIn("gpt-6.3-astra · xhigh",text)
+        later=self.send("iterate",feedback="核实导出")
+        self.assertIn("未取得独立运行记录",Path(later["handoffs"]["2"]["from_gpt"]).read_text("utf8"))
+
+    def test_optional_handoff_failure_never_consumes_a_retry(self):
+        with patch.object(team,"write_exchange",side_effect=PermissionError("busy")):
+            view=self.team.handle(self.brief("write"))
+        self.assertEqual(view["round"],1)
+        self.assertEqual(view["stage"],"decide")
+        self.assertEqual(len(self.calls),1)
+        self.assertIn("结构化交接",view["handoff_warning"])
+
+    def test_technical_brief_can_reference_instruction_file_without_retyping_it(self):
+        (self.root/"brief.md").write_text("核对表格",encoding="utf8")
+        view=self.team.handle(dict(self.brief(),design="",inputs=["brief.md"],goal="按 brief.md 实施"))
+        self.assertEqual(view["round"],1)
+        self.assertIn("brief.md",self.calls[0][1].prompt)
 
     def test_no_switch_to_stale_flagship(self):
         info=catalog("gpt-6.3-astra")
@@ -226,7 +546,7 @@ class TeamTests(unittest.TestCase):
 
     def test_unresolved_at_cap_is_shown_without_an_extra_review(self):
         self.bad_report = {"ready":False, "summary":"unit mismatch", "important":["check mm vs cm"]}
-        self.team.handle(self.brief("write"))
+        self.team.handle(dict(self.brief("write"),max_rounds=2))
         result = self.send("iterate",draft="new version",feedback="please check units")
         self.assertEqual(result["stage"],"complete")
         self.assertEqual(result["outcome"],"attention")
@@ -277,7 +597,7 @@ class TeamTests(unittest.TestCase):
             self.team.handle(dict(action="deliver",revision=view["revision"],presentation="stale"))
 
     def test_continue_collects_corrections_and_verified_gemini_findings(self):
-        self.team.handle(dict(self.brief("write"), history=[], context="为审稿人解释压力单位"))
+        self.team.handle(dict(self.brief("write"), max_rounds=2, history=[], context="为审稿人解释压力单位"))
         self.append("USER_INPUT", "把压力改成 kPa，之前的 MPa 作废。")
         self.append("PLANNER_RESPONSE", "已核对图表。图三仍是旧单位。无关的对话不需要发送。")
         self.append("USER_INPUT", "接着修复这些问题")
@@ -443,6 +763,7 @@ class TeamTests(unittest.TestCase):
         self.assertNotIn("user_words",json.dumps(item))
         self.assertTrue(server._end_iterations(view["task_id"])["ok"])
         self.assertTrue(self.team.status()["stop_requested"])
+        self.assertNotIn("next_exchange",self.team.status())
         with self.assertRaises(ValueError):
             self.send("iterate",feedback="blocked by stop")
         self.assertEqual(self.send("deliver",presentation="available")["stage"],"complete")
@@ -1328,7 +1649,7 @@ class TeamTests(unittest.TestCase):
                 self.assertEqual(cs.redact_secrets(text),(text,0))
 
     def test_cb23_unsafe_followup_does_not_spend_audit_or_touch_state(self):
-        self.team.handle(self.brief("write"))
+        self.team.handle(dict(self.brief("write"),max_rounds=2))
         before=self.team.path.read_bytes()
         calls=len(self.calls)
         for draft in ('“Cookie: SameSite=Lax”; sid=EXAMPLE',
@@ -1544,6 +1865,31 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(self.calls[0][1].effort, "high")
         self.assertEqual(self.calls[0][1].sandbox, "read-only")
         self.assertIsNone(server.recent_preflight(Path(self.state)))
+
+    def test_long_gemini_preparation_neither_revives_an_old_failure_nor_reports_a_gpt_call(self):
+        gate.evaluate_pre_invocation(self.payload)
+        path = self.team.folder / "preflight.json"
+        event = tc.read_json(path)
+        self.assertEqual(event["code"], "preparing")
+        self.assertNotIn("检查加法", path.read_text("utf8"))
+        event["at"] = time.time() - 720
+        tc.atomic_json(path, event)
+        os.utime(path, (event["at"],event["at"]))
+        check = lambda: server.recent_preflight(Path(self.state))
+        self.assertIsNone(check())
+        payload=dict(self.payload, toolCall={"name":"run_command","args":{"CommandLine":"python --version"}})
+        gate.evaluate_pre_tool_use(dict(payload,lastUserInput="换个目标"))
+        self.assertIsNone(check())
+        self.assertEqual(gate.evaluate_pre_tool_use(payload),{"decision":"allow"})
+        self.assertEqual(check()["code"],"preparing")
+        self.assertEqual(set(check()),{"at","code"})
+        self.assertFalse(self.calls)
+        tc.preflight(self.team.folder,"catalog")
+        gate.evaluate_pre_tool_use(payload)
+        self.assertEqual(check()["code"],"catalog")
+        tc.preflight(self.team.folder,"")
+        gate.evaluate_pre_tool_use(payload)
+        self.assertIsNone(check())
 
     def test_preflight_does_not_mask_a_more_recent_success_or_imply_a_hung_call(self):
         folder = tc.conversation_dir("other", self.state)

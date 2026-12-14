@@ -159,7 +159,7 @@ class LiveWorkflowTests(unittest.TestCase):
         views = [self.receive(i)["structuredContent"] for i in (1, 2)]
         self.assertEqual(views[0], views[1])
         self.assertEqual(views[0]["stage"], "decide")
-        self.assertEqual((views[0]["round"], views[0]["limit"]), (1, 2))
+        self.assertEqual((views[0]["round"], views[0]["limit"]), (1, 3))
         self.assertFalse(views[0]["dual_approved"])
         self.execute.assert_called_once()
         self.submit.assert_called_once()

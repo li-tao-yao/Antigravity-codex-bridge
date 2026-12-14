@@ -188,6 +188,56 @@ def _read_config_toml_defaults(config_path: Path) -> dict[str, Any]:
     return out
 
 
+def _visible_models(raw_models):
+    models: list[dict[str, Any]] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str) or not slug:
+            continue
+        visibility = item.get("visibility", "list")
+        if visibility not in ("list", None, ""):
+            continue
+        efforts = [
+            lvl.get("effort") if isinstance(lvl, dict) else lvl
+            for lvl in (item.get("supported_reasoning_levels") or [])
+            if (isinstance(lvl, dict) and lvl.get("effort")) or isinstance(lvl, str)
+        ]
+        models.append(
+            {
+                "slug": slug,
+                "display_name": item.get("display_name") or slug,
+                "description": item.get("description") or "",
+                "is_flagship": item.get("is_flagship") is True,
+                "default_reasoning_level": item.get("default_reasoning_level"),
+                "supported_reasoning_levels": efforts,
+                "priority": item.get("priority", 999),
+            }
+        )
+    models.sort(key=lambda m: (m.get("priority", 999), m["slug"]))
+    return models
+
+
+class CatalogUnavailable(ValueError):
+    """No verified default worker in the available local account catalog."""
+
+
+def _usable_worker(models):
+    try:
+        cat = {"models": models}
+        worker = latest_flagship(cat)
+        return worker if worker_efforts(cat, worker) else None
+    except CatalogUnavailable:
+        return None
+
+
+# Short-lived bridge between "list models" and dispatch. No credentials, user
+# prompts, or persisted model overrides. A fallback never refreshes its own TTL.
+_RECENT_CATALOGS = {}
+_CATALOG_LOCK = threading.Lock()
+
+
 def read_codex_models_catalog(
     codex_home: Path | None = None,
     *,
@@ -212,12 +262,13 @@ def read_codex_models_catalog(
             pass
 
     stale = False
-    if raw_models and allow_cli_fallback:
+    if raw_models:
         try:
             stale = time.time() - cache_path.stat().st_mtime > 3600
         except OSError:
             stale = True
-    if (refresh or stale or not raw_models) and allow_cli_fallback:
+    recent = raw_models if not stale else []
+    if (refresh or stale or not _usable_worker(_visible_models(raw_models))) and allow_cli_fallback:
         try:
             exe = find_codex_binary(codex_bin, codex_home=base)
             proc = subprocess.run(
@@ -240,38 +291,42 @@ def read_codex_models_catalog(
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
 
-    models: list[dict[str, Any]] = []
-    for item in raw_models:
-        if not isinstance(item, dict):
-            continue
-        slug = item.get("slug")
-        if not slug:
-            continue
-        visibility = item.get("visibility", "list")
-        if visibility not in ("list", None, ""):
-            continue
-        efforts = [
-            lvl.get("effort")
-            for lvl in (item.get("supported_reasoning_levels") or [])
-            if isinstance(lvl, dict) and lvl.get("effort")
-        ]
-        models.append(
-            {
-                "slug": slug,
-                "display_name": item.get("display_name") or slug,
-                "description": item.get("description") or "",
-                "is_flagship": item.get("is_flagship") is True,
-                "default_reasoning_level": item.get("default_reasoning_level"),
-                "supported_reasoning_levels": efforts,
-                "priority": item.get("priority", 999),
-            }
-        )
-    models.sort(key=lambda m: (m.get("priority", 999), m["slug"]))
+    models = _visible_models(raw_models)
+    recovered = False
+    if refresh and source == "codex debug models" and not _usable_worker(models) and recent:
+        # A temporary partial CLI response must not replace a usable, fresh local catalog.
+        fallback = _visible_models(recent)
+        if _usable_worker(fallback):
+            models, source, recovered = fallback, str(cache_path), True
+    elif refresh and source != "codex debug models" and recent and _usable_worker(models):
+        recovered = True
+
+    if allow_cli_fallback:
+        key = (str(base.resolve()), codex_bin)
+        now = time.monotonic()
+        with _CATALOG_LOCK:
+            for old in list(_RECENT_CATALOGS):
+                if now >= _RECENT_CATALOGS[old][0]:
+                    del _RECENT_CATALOGS[old]
+            if not stale and _usable_worker(models) and not recovered:
+                # Respect the original file's expiry even if the reader polls repeatedly.
+                ttl = 300.0
+                if source == str(cache_path):
+                    try:
+                        ttl = min(ttl, 3600.0 - (time.time() - cache_path.stat().st_mtime))
+                    except OSError:
+                        ttl = 0.0
+                if ttl > 0:
+                    _RECENT_CATALOGS[key] = (now + ttl, deepcopy(models))
+            elif (stale or not models or not _usable_worker(models)) and key in _RECENT_CATALOGS:
+                models = deepcopy(_RECENT_CATALOGS[key][1])
+                source, recovered, stale = "recent verified catalog", True, False
 
     return {
         "codex_home": str(base),
         "source": source,
-        "stale": stale or (refresh and source != "codex debug models"),
+        "stale": stale or (refresh and source != "codex debug models" and not recovered),
+        "used_recent_catalog": recovered,
         "configured_default_model": defaults["default_model"],
         "configured_default_effort": defaults["default_reasoning_effort"],
         "service_tier": defaults["service_tier"],
@@ -295,7 +350,7 @@ def latest_flagship(catalog: dict[str, Any]) -> str:
         if match[3] == "astra" or explicitly_flagship:
             versions[(int(match[1]), int(match[2] or 0), int(bool(explicitly_flagship)))] = slug
     if not versions or max(versions)[:2] < (6, 3):
-        raise ValueError("No current GPT flagship available. Refresh the model catalog before dispatch.")
+        raise CatalogUnavailable("当前目录未列出可确认的 GPT 旗舰，未启动 GPT。请读取 codex_bridge_models 核对可用模型。")
     return versions[max(versions)]
 
 
@@ -719,11 +774,13 @@ def _file_lock(lock_path: Path, timeout_sec: float = 10.0) -> Iterator[None]:
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            os.close(fd)
+            try:
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            finally:
+                os.close(fd)
             acquired = True
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             try:
                 if time.time() - lock_path.stat().st_mtime > 30.0:
                     lock_path.unlink(missing_ok=True)
@@ -737,7 +794,15 @@ def _file_lock(lock_path: Path, timeout_sec: float = 10.0) -> Iterator[None]:
         yield
     finally:
         if acquired:
-            lock_path.unlink(missing_ok=True)
+            # Windows may briefly hold a just-closed file during another process's open.
+            for delay in (0.01, 0.03, 0.08, None):
+                try:
+                    lock_path.unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
 
 
 class BridgeTelemetryStore:
@@ -836,7 +901,7 @@ class BridgeTelemetryStore:
             "prompt_preview": prompt_preview[:240],
             "prompt_summary": summary_text,
         }
-        with _file_lock(self.lock_file):
+        with _file_lock(self.lock_file, timeout_sec=0.4):
             active = self._prune_stale_active_unlocked(self._read_active_unlocked())
             active[call_id] = entry
             self._write_active_unlocked(active)
@@ -857,7 +922,7 @@ class BridgeTelemetryStore:
         inc_metrics: dict[str, int] | None = None,
         usage: dict[str, Any] | None = None,
     ) -> None:
-        with _file_lock(self.lock_file):
+        with _file_lock(self.lock_file, timeout_sec=0.15):
             active = self._read_active_unlocked()
             entry = active.get(call_id)
             if not isinstance(entry, dict):
@@ -937,7 +1002,7 @@ class BridgeTelemetryStore:
         board_path: str | None = None,
         snapshot_sec: float | None = None,
     ) -> None:
-        with _file_lock(self.lock_file):
+        with _file_lock(self.lock_file, timeout_sec=0.6):
             active = self._read_active_unlocked()
             entry = active.pop(call_id, None) or {"call_id": call_id}
             self._write_active_unlocked(active)
@@ -1070,12 +1135,24 @@ class BridgeTelemetryStore:
     def read_snapshot(self, limit: int = 50, *, active_only: bool = False) -> dict[str, Any]:
         # A status poll has already spent its wait budget. Do not queue behind
         # a longer dashboard read or walk the full JSONL history to report one step.
-        with _file_lock(self.lock_file, timeout_sec=0.1 if active_only else 10.0):
+        missed = False
+        try:
+            with _file_lock(self.lock_file, timeout_sec=0.1 if active_only else 0.5):
+                active_map = self._prune_stale_active_unlocked(self._read_active_unlocked())
+                if active_only:
+                    recent, summary = self._summarize((), 1)
+                else:
+                    recent, summary = self._history_unlocked(max(1, limit))
+        except OSError:
+            # active_calls.json is replaced atomically. Leave the append-only history
+            # alone on a contended read. The team record remains authoritative.
+            missed = True
             active_map = self._prune_stale_active_unlocked(self._read_active_unlocked())
-            if active_only:
-                recent, summary = self._summarize((), 1)
+            if not active_only and self._history_cache is not None:
+                recent, summary = deepcopy(self._history_cache[1:])
+                recent = recent[:max(1, limit)]
             else:
-                recent, summary = self._history_unlocked(max(1, limit))
+                recent, summary = self._summarize((), 1)
 
         now = time.time()
         active_list = []
@@ -1086,6 +1163,7 @@ class BridgeTelemetryStore:
 
         return {
             "telemetry_dir": str(self.base_dir),
+            "telemetry_delayed": missed,
             "active_calls": active_list,
             "recent_calls": recent,
             "summary": {**summary, "active_count": len(active_list)},

@@ -275,13 +275,13 @@ export function renderTaskSwitcher(tasks: WorkflowSummary[], pinned: string, lan
   const zh = lang === "zh";
   const title = zh ? "切换任务" : "Switch task";
   const rows = tasks.map(t => {
-    const label = [t.budget_version===5?t.goal.slice(0,28):"", t.archived ? (zh ? "历史" : "Past") : "", t.workdir_name, fmtDateTime(t.updated_at, lang), "#" + t.task_id.slice(-4)].filter(Boolean).join(" · ");
+    const label = [t.budget_version===5?t.goal.slice(0,28):"", isHistory(t) ? (zh ? "历史" : "Past") : "", t.workdir_name, fmtDateTime(t.updated_at, lang), "#" + t.task_id.slice(-4)].filter(Boolean).join(" · ");
     return `<option value="${esc(t.task_id)}" ${t.task_id === pinned ? "selected" : ""}>${t.running ? "● " : ""}${esc(label)}</option>`;
   }).join("");
   return `<div class="task-switch">
     <label for="task-picker">${icon("layers")}${title}</label>
     <select id="task-picker" aria-label="${title}">
-      <option value="">${zh ? "自动跟随" : "Auto"} · ${tasks.length} ${zh ? "项" : "tasks"}</option>${rows}
+      <option value="">${zh ? "自动跟随 · 全部会话" : "Auto · All conversations"} · ${tasks.length} ${zh ? "项" : "tasks"}</option>${rows}
     </select>
     ${pinned ? `<button class="btn" id="task-follow">${zh ? "恢复跟随" : "Follow latest"}</button>` : ""}
   </div>`;
@@ -292,13 +292,14 @@ function dispatchNotice(event: Snapshot["preflight"], lang: Lang): string {
   const zh = lang === "zh";
   const copy = {
     preparing: ["Gemini 正在准备", "正在整理目标和材料，还没有发给 GPT。", "Gemini is preparing", "Organizing the brief. Nothing has been sent to GPT yet."],
-    waiting: ["还没收到派工确认", "已等待超过 90 秒。请 Gemini 核对工具权限和派工状态，不要重复提交。", "Still awaiting confirmation", "Over 90 seconds without confirmation. Check permissions and task status before retrying."],
+    waiting: ["还没收到派工确认", "Gemini 可能仍在本地处理。尚未收到新的派工状态，无需重复提交。", "Still awaiting confirmation", "Gemini may still be working locally. No new dispatch status yet. Do not resubmit."],
     checking: ["正在检查派工条件", "正在核对当前对话、模型和材料。", "Checking the brief", "Checking the conversation, model and materials."],
     user: ["用户原话需要核对", "当前或选中的历史消息含凭据或明确的本地限制。请核对相应消息。", "Check the user message", "Check the current or selected earlier message for credentials or sharing restrictions."],
     draft: ["派工材料需要核对", "请 Gemini 检查草稿、文件名和派工说明中的凭据或本地限制。", "Check the materials", "Ask Gemini to check the draft, filenames and instructions for restricted content."],
     workspace: ["当前工作区仅限本地", "请 Gemini 在本地处理，并说明哪些内容未交给 GPT。", "Local workspace", "Gemini should work locally and identify what GPT has not seen."],
     context: ["需要补充前文", "请 Gemini 补上对应的原话、审查结论或依据文件。", "Context needed", "Ask Gemini to include the relevant request, findings or source file."],
     request: ["派工请求未通过", "请 Gemini 核对任务状态、模型和提交内容，告知具体原因。", "Request not accepted", "Ask Gemini to check task state, model and request details."],
+    catalog: ["模型目录暂不可用", "尚未核实可用型号。请 Gemini 重新读取目录，保留原任务和指定档位。", "Model catalog unavailable", "Ask Gemini to refresh the catalog. Keep the task and requested effort."],
     not_sent: ["本轮未调用 GPT", "Gemini 已结束本轮，没有提交协作任务。", "No GPT call", "Gemini finished without submitting a task."],
   };
   const code = event.code;
@@ -315,13 +316,39 @@ function dispatchNotice(event: Snapshot["preflight"], lang: Lang): string {
   </section>`;
 }
 
+export function isHistory(task?: WorkflowSummary) {
+  if (!task || task.running) return false;
+  if (task.archived || task.stage === "cancelled" || task.stage === "direct") return true;
+  if (task.stage !== "complete") return false;
+  if (task.budget_version !== 5 || task.route === "direct" || !(Number(task.round) >= 1)) return true;
+  const age = Date.now() - Date.parse(task.updated_at || "");
+  return !(age >= 0 && age < 10 * 60 * 1000);
+}
+
 export function projectOverview(task: WorkflowSummary | undefined, lang: Lang, pinned: boolean, version?: number, preflight?: Snapshot['preflight']) {
   const detail = renderWorkflowOverview(task,lang,pinned);
   const notice = !pinned && dispatchNotice(preflight,lang);
   if (notice) return !detail ? notice : `<div class="studio-stack">${notice}${task?.running ? detail :
     `<details class="breakdown" data-key="prior-${esc(task?.task_id)}"><summary>${lang==="zh"?"查看上次任务":"Previous task"}${icon("chevron")}</summary>${detail}</details>`}</div>`;
-  if (version !== 5 || pinned || task?.budget_version === 5 || task?.running) return detail;
   const zh = lang === "zh";
+  if (task?.budget_version === 5 && isHistory(task) && !pinned) {
+    const last = [task.workdir_name,fmtDateTime(task.updated_at,lang)].filter(Boolean).join(" · ");
+    const outcome = task.stage === "cancelled" ? (zh?"已取消":"Cancelled") :
+      task.route === "direct" ? (zh?"Gemini 直接处理":"Gemini only") :
+      !task.round ? (zh?"GPT 未返回成果":"No GPT result") :
+      task.outcome === "attention" ? (zh?"留有待核对项":"Has open items") :
+      task.outcome === "delivered" ? (zh?"已交付":"Delivered") : (zh?"已结束":"Closed");
+    return `<div class="studio-stack"><section class="studio" data-state="ready">
+      <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b>
+        <span class="studio-round">${zh?"全部会话":"All conversations"}</span></div>
+        <h2>${zh?"暂无正在运行的 GPT 任务":"No GPT task running"}</h2>
+        <div class="studio-meta">${zh?"Gemini 单独工作时，这里不会显示 GPT 进度。":"Gemini’s local work has no GPT progress to display."}</div>
+      </header></section>
+      <details class="breakdown" data-key="history-${esc(task.task_id)}">
+        <summary>${zh?"上次任务":"Previous task"} · ${esc(last)} · ${outcome}${icon("chevron")}</summary>${detail}
+      </details></div>`;
+  }
+  if (version !== 5 || pinned || task?.budget_version === 5 || task?.running) return detail;
   return `<div class="studio-stack"><section class="studio" data-state="ready">
     <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 5.0</span></div>
       <h2>${zh?"接下来想做什么？":"What are you making?"}</h2>
@@ -332,7 +359,7 @@ export function projectOverview(task: WorkflowSummary | undefined, lang: Lang, p
         <section class="kept"><h3>${icon("pen")}${zh?"让 GPT 帮你把关":"Feedback"}<span>${zh?"严谨写作":"Writing"}</span></h3><p>${zh?"Gemini 先创作，GPT 提意见，Gemini 取舍定稿。":"Gemini drafts, GPT advises, Gemini decides."}</p></section>
         <section class="chosen"><h3>${icon("layers")}${zh?"让 GPT 动手实现":"Implementation"}<span>${zh?"技术实施":"Build"}</span></h3><p>${zh?"Gemini 定设计，GPT 制作并自测，Gemini 体验后交付。":"Gemini designs, GPT builds and tests, Gemini checks."}</p></section>
       </div>
-      <footer>${zh?"通常两轮，最多三轮，满意即可结束。":"Usually two rounds. Three at most. Finish early when ready."}</footer>
+      <footer>${zh?"每次验看后决定是否继续，最多三轮。":"Decide after each result. Up to three exchanges."}</footer>
     </div></section>
     ${detail?`<details class="breakdown" data-key="legacy-${esc(task?.task_id)}"><summary>${zh?"查看旧版任务记录":"View earlier workflow"}${icon("chevron")}</summary>${detail}</details>`:""}</div>`;
 }
@@ -513,7 +540,7 @@ export function renderConfig(cfg: Snapshot["config"], lang: Lang): string {
     <div class="files">
       <span class="c-chip model">${zh ? "最新 GPT 旗舰实施" : "Latest GPT flagship"} · ${esc(cfg.model)} · ≥ ${esc(cfg.min_work_effort ?? "high")}</span>
       <span class="c-chip dir">${zh ? "Gemini 主控、终审与定稿，按任务选择复核模型和推理强度" : "Gemini leads, selects the reviewer and efforts per task, signs off and delivers"}</span>
-      <span class="c-chip time">${cfg.workflow_version === 5 ? (zh ? "单会话 · 通常两轮，最多三轮" : "One session · usually two rounds, three at most") : zh ? `独立评估单列 · 讨论 ≤ ${discussion} 轮 · 复核 ≤ ${audit} 轮 · 返工核对 ≤ ${esc(cfg.repair_limit ?? 2)} 轮` : `Assessment separate · Discussions ≤ ${discussion} · Reviews ≤ ${audit} · Repairs ≤ ${esc(cfg.repair_limit ?? 2)}`}</span>
+      <span class="c-chip time">${cfg.workflow_version === 5 ? (zh ? "单会话 · 按需协作，最多三轮" : "One session · up to three exchanges") : zh ? `独立评估单列 · 讨论 ≤ ${discussion} 轮 · 复核 ≤ ${audit} 轮 · 返工核对 ≤ ${esc(cfg.repair_limit ?? 2)} 轮` : `Assessment separate · Discussions ≤ ${discussion} · Reviews ≤ ${audit} · Repairs ≤ ${esc(cfg.repair_limit ?? 2)}`}</span>
       <span class="c-chip" title="${esc(cfg.sandbox)}">${zh ? "默认沙箱" : "Default sandbox"} · ${esc(sandboxLabel(cfg.sandbox, lang))}</span>
     </div>
   </details>`;

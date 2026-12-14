@@ -1,13 +1,15 @@
 import { Access, esc, fmtDateTime, fmtDuration, Lang, permissionLabel, WorkflowSummary } from "./shared";
 
-type Choices = {accepted?: string[], declined?: string[]};
+type Choices = {accepted?: string[], declined?: string[], notes?: string[]};
 export interface Edition {
+  models?: WorkflowSummary["models"]; decision_reason?: string;
   permissions?: Access;
   round: number; summary: string; duration?: number; ready?: boolean;
   important: string[]; improvements: string[]; optional: string[]; checks: string[];
   changes?: { path: string; status: string }[]; decisions?: Choices;
 }
 export interface StudioFields {
+  next_exchange?: string; monitor_warning?: string; decision_reason?: string;
   permissions?: Access;
   history?: Edition[]; format?: string; summary?: string; round?: number; limit?: number;
   resolution?: string; remaining?: string[]; important_files?: string[]; checks?: string[]; decisions?: Choices;
@@ -15,6 +17,16 @@ export interface StudioFields {
 }
 
 type Icon = typeof import("./components").icon;
+
+function effortOrigin(source: string | null | undefined, lang: Lang) {
+  const names: Record<string, [string,string]> = {
+    gemini: ["Gemini 自选","Gemini choice"], user: ["用户指定","User choice"],
+    inherited: ["沿用上轮","Inherited"], minimum: ["执行下限","Build minimum"],
+    complexity: ["按 Gemini 难度判断换算","From Gemini’s complexity rating"],
+    fallback: ["插件兜底","Fallback"]
+  };
+  return source && Object.hasOwn(names,source) ? names[source][lang === "zh" ? 0 : 1] : "";
+}
 
 function telemetry(task: WorkflowSummary, lang: Lang, icon: Icon) {
   if (task.route === "direct") return "";
@@ -24,6 +36,7 @@ function telemetry(task: WorkflowSummary, lang: Lang, icon: Icon) {
   const review = write ? !!models.reviewer || !models.worker : !models.worker && !!models.reviewer;
   const model = review ? models.reviewer : models.worker;
   const effort = review ? models.review_effort : models.work_effort;
+  const origin = effortOrigin(models.effort_source,lang);
   const history = task.history || [];
   const timed = history.length && history.every(row => Number.isFinite(row.duration) && row.duration! >= 0);
   const duration = timed ? fmtDuration(history.reduce((sum, row) => sum + row.duration!, 0)) : "—";
@@ -36,6 +49,7 @@ function telemetry(task: WorkflowSummary, lang: Lang, icon: Icon) {
       <h3>${icon("chip")}${write ? (zh?"审阅模型":"Review model") : (zh?"执行模型":"Build model")}</h3>
       <div class="studio-model-value"><strong>${esc(model || "GPT")}</strong>
         ${effort ? `<span class="studio-effort" data-effort="${esc(effort)}">${esc(effort)}</span>` : ""}</div>
+      ${origin ? `<span class="studio-duration">${esc(origin)}</span>` : ""}
       <span class="studio-duration">${icon("clock")}${zh?"GPT 用时":"GPT time"} ${esc(duration)}</span>
     </section>
     ${access ? `<section class="studio-access" data-scope="${scope}">
@@ -68,7 +82,9 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
     running: write ? pick("GPT 正在审阅","GPT reviewing") : pick("GPT 正在实现","GPT building"),
     decide: write ? pick("Gemini 正在取舍","Gemini deciding") : pick("等待 Gemini 实测","Gemini to test"),
   };
-  const title = task.stop_requested && !done && !waiting && !stopped ? pick("本轮后结束","Ending after this round") : titles[state];
+  const noResult = !direct && !history.length && (done || waiting) && !task.round;
+  const title = noResult ? (done ? pick("Gemini 单独收尾","Gemini only") : pick("GPT 未返回成果","No GPT result"))
+    : task.stop_requested && !done && !waiting && !stopped ? pick("本轮后结束","Ending after this round") : titles[state];
   const mode = direct ? pick("直接处理","Direct") : write ? pick("严谨写作","Writing") : pick("技术实施","Build");
   const stops = write ? [pick("初稿","Draft"),pick("审阅","Feedback"),pick("修订","Revise"),pick("交付","Deliver")]
     : [pick("设计","Design"),pick("实现","Build"),pick("实测","Test"),pick("交付","Deliver")];
@@ -84,7 +100,8 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
   }
   function choices(row?: Choices) {
     const cards = points(pick("采纳","Applied"), row?.accepted, "chosen")
-      + points(pick("保留原方案","Kept original"), row?.declined, "kept");
+      + points(pick("保留原方案","Kept original"), row?.declined, "kept")
+      + points(pick("取舍说明","Decision notes"), row?.notes);
     return cards ? `<div class="studio-decisions">${cards}</div>` : "";
   }
   const marks = {brief:"file", checks:"inspect", feedback:"pen", files:"folder", versions:"layers"} as const;
@@ -109,6 +126,10 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
       ${row.round === task.selected_round ? `<strong>${icon("done")}${pick("交付选用","Selected")}</strong>` : ""}
       ${typeof row.duration === "number" ? `<small>${icon("clock")}${esc(fmtDuration(row.duration))}</small>` : ""}
     </div>
+    ${row.models?.effort_source ? `<p>${esc([row.models.worker || row.models.reviewer,
+      row.models.work_effort || row.models.review_effort,effortOrigin(row.models.effort_source,lang),
+      row.models.reason].filter(Boolean).join(" · "))}</p>` : ""}
+    ${row.decision_reason ? `<p>${esc(row.decision_reason)}</p>` : ""}
     <p>${esc(row.summary)}</p>
     ${choices(row.decisions)}
     ${points(pick("当时的重要问题","Important at this point"),row.important,"attention")}
@@ -129,7 +150,7 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
     <header>
       <div class="studio-status">
         <b><i></i>${title}</b><span class="studio-mode">${mode}</span>
-        <span class="studio-round">${direct ? "Gemini" : esc(pick(`第 ${task.round || 0} / ${task.limit ?? "—"} 轮`,`Round ${task.round || 0} / ${task.limit ?? "—"}`))}</span>
+        <span class="studio-round">${noResult ? pick("GPT 未完成首轮","First round incomplete") : direct ? "Gemini" : esc(done || stopped ? pick(`共 ${task.round || 0} 轮`,`${task.round || 0} round${task.round === 1 ? "" : "s"}`) : pick(`第 ${task.round || 0} 轮 · 最多 ${task.limit ?? "—"} 轮`,`Round ${task.round || 0} · Max ${task.limit ?? "—"}`))}</span>
       </div>
       <h2 title="${esc(task.goal)}">${esc(task.goal || task.format)}</h2>
       <div class="studio-meta">
@@ -137,7 +158,7 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
         ${task.workdir_name ? `<span>${icon("folder")}${esc(task.workdir_name)}</span>` : ""}
         ${task.updated_at ? `<time>${icon("clock")}${esc(fmtDateTime(task.updated_at,lang))}</time>` : ""}
       </div>
-      ${direct ? "" : `<ol>${stops.map((name,i) => `<li class="${i<current || done?"past":i===current?"here":""}" ${i===current?'aria-current="step"':""}><i></i>${name}</li>`).join("")}</ol>`}
+      ${direct || noResult ? "" : `<ol>${stops.map((name,i) => `<li class="${i<current || done?"past":i===current?"here":""}" ${i===current?'aria-current="step"':""}><i></i>${name}</li>`).join("")}</ol>`}
     </header>
     <div class="studio-body">
       ${telemetry(task, lang, icon)}
@@ -148,8 +169,12 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
         </div>
         <p>${summary ? (task.running?pick("上一版　","Previous · "):"") + esc(summary) : fallback}</p>
       </section>
+      ${!direct && task.models?.effort_source && task.models.reason ? points(pick("选档依据","Effort rationale"),[task.models.reason]) : ""}
+      ${!direct && task.decision_reason ? points(done ? pick("收尾依据","Why finish") : pick("本次取舍","Why this exchange"),[task.decision_reason]) : ""}
+      ${task.next_exchange && !done && !waiting ? points(pick("交给 Gemini","Next for Gemini"),[task.next_exchange]) : ""}
+      ${task.monitor_warning ? points(pick("进度记录","Monitor"),[task.monitor_warning]) : ""}
       ${task.problem ? points(pick("异常提示","Issue"),[task.problem],"alert") : ""}
-      ${points(pick("需要关注","Needs attention"),task.remaining || latest?.important,"attention")}
+      ${points(pick("需要关注","Needs attention"),(task.remaining || latest?.important || []).filter(v=>v!==task.problem),"attention")}
       ${points(pick("重要文件变动","Important changes"),task.important_files,"attention")}
       ${choices(task.decisions)}
       ${task.goal.length > 28 ? fold("brief",pick("任务要求","Brief"),1,`<p>${esc(task.goal)}</p>`) : ""}
@@ -178,10 +203,13 @@ export function bindStudio(root: HTMLElement, lang: Lang, send: (id:string)=>Pro
       try {
         const data = await preview(button.dataset.preview!);
         const files = Array.isArray(data.files) ? data.files : [];
+        const handoffs = Array.isArray(data.handoffs) ? data.handoffs : [];
         body.innerHTML = `<p>${esc(data.text || data.summary || (zh?"尚未返回内容":"No result yet"))}</p>
           ${data.truncated?`<small>${zh?"内容较长，完整版本见对话。":"See conversation for full text."}</small>`:""}
           ${files.length?`<h3>${zh?"工作区文件 · 可复制路径":"Workspace files · copy path"}</h3>`:""}
-          ${files.map(f=>`<code>${esc(f)}</code>`).join("")}`;
+          ${files.map(f=>`<code>${esc(f)}</code>`).join("")}
+          ${handoffs.length?`<h3>${zh?"双方交接文档 · 可复制路径":"Handoff documents"}</h3>`:""}
+          ${handoffs.map(f=>`<code>${esc(f)}</code>`).join("")}`;
       } catch {
         body.textContent = zh?"暂时无法获取。请在当前对话查看文件。":"Please check the conversation for files.";
       }

@@ -81,17 +81,20 @@ def read_json(path: Path) -> dict:
     return obj
 
 
-# Persist only an allow-listed state and a timestamp. No prompt, path or exception text.
-PREFLIGHT_CODES = {"cleared", "preparing", "checking", "user", "draft", "workspace", "context", "request", "not_sent"}
+# The optional request fingerprint ties preparation activity to this turn. No raw text.
+PREFLIGHT_CODES = {"cleared", "preparing", "checking", "user", "draft", "workspace", "context", "request", "catalog", "not_sent"}
 
 
-def preflight(folder: Path, code: str) -> None:
+def preflight(folder: Path, code: str, *, request: str = "") -> None:
     if code and code not in PREFLIGHT_CODES:
         raise ValueError("Unknown dispatch state.")
     try:
         path = folder / "preflight.json"
         if code or path.exists():
-            atomic_json(path, {"code": code or "cleared", "at": time.time()})
+            event = {"code": code or "cleared", "at": time.time()}
+            if code == "preparing" and request.strip():
+                event["request_key"] = digest(request.strip())
+            atomic_json(path, event)
     except OSError:
         pass  # Visual feedback must not change dispatch or its error.
 

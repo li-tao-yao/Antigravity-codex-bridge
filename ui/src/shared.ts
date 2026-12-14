@@ -97,6 +97,7 @@ export interface WorkflowSummary extends StudioFields {
     work_effort?: string | null;
     reviewer?: string | null;
     review_effort?: string | null;
+    effort_source?: string | null;
     reason?: string | null;
   };
   criteria_count: number;
@@ -180,7 +181,7 @@ export interface CallRecord {
 }
 
 export interface Snapshot {
-  preflight?: { code: "preparing" | "checking" | "waiting" | "user" | "draft" | "workspace" | "context" | "request" | "not_sent"; at: number } | null;
+  preflight?: { code: "preparing" | "checking" | "waiting" | "user" | "draft" | "workspace" | "context" | "request" | "catalog" | "not_sent"; at: number } | null;
   telemetry_dir: string;
   workflows?: WorkflowSummary[];
   active_calls: CallRecord[];

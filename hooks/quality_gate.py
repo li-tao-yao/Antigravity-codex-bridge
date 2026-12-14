@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 """Antigravity PreToolUse + Stop lifecycle hook for Codex Bridge quality enforcement.
 
-1. `PreToolUse` (`run_command`):
-   Prevents delegating final human-facing persuasive prose (e.g., peer-review rebuttal
-   letters, cover letters, manuscript prose rewrites into .docx/.md) directly to Codex
-   write subcommands (`run` / `resume` / `fork`). Read-only `review`, plotting/figure
-   tasks, numerical simulations, code modules, and evidence-extraction jobs pass freely.
+1. PreToolUse keeps managed exchanges on their bound session, guards against
+   accidental short timeouts and records activity while Gemini prepares a handoff.
 
 2. `Stop` (normal turn completion with `fullyIdle=true`):
    Inspects the current turn in `transcript.jsonl` (with automatic `transcript_full.jsonl`
@@ -107,51 +104,6 @@ TRIVIAL_CMD_RE = re.compile(
     r"^\s*(?:echo|write-output|write-host|ls|dir|pwd|cd|set-location|get-location|true|clear|cls)\b",
     re.IGNORECASE,
 )
-
-# Upstream PreToolUse guard patterns for forbidden final persuasive prose delegation
-FORBIDDEN_PROSE_SIGNALS = (
-    "审稿回信",
-    "回复审稿人",
-    "审稿意见回复",
-    "审稿人回复",
-    "response letter",
-    "rebuttal letter",
-    "response to reviewer",
-    "response to reviewers",
-    "point-by-point response",
-    "cover letter",
-    "论文润色",
-    "正文润色",
-    "润色正文",
-    "polish manuscript prose",
-    "rewrite the response letter",
-    "rewrite rebuttal",
-)
-
-PROSE_EXEMPT_SIGNALS = (
-    "read-only",
-    "audit only",
-    "only extract",
-    "evidence table",
-    "evidence json",
-    "evidence.json",
-    "structured evidence",
-    "仅提取证据",
-    "仅提取数据",
-    "只做技术审计",
-    "只读审查",
-    "画图",
-    "绘图",
-    "出图",
-    "流程图",
-    "matplotlib",
-)
-
-PROSE_DOC_TARGET_RE = re.compile(
-    r"(?:\.(?:docx?|md|markdown|txt|tex|html)\b|word\s*(?:文档|文件|回信)|回信\s*(?:文档|文件|正文|草稿|全文)|撰写.*回信|重写.*回信|write.*rebuttal|draft.*response)",
-    re.IGNORECASE,
-)
-
 
 def _unquote_arg(val: Any) -> str:
     if not isinstance(val, str):
@@ -657,15 +609,16 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
         return {}
     atomic_json(marker, {"sig": signature})
     if not stopping and explicit and not current and not active and not payload.get("invocationNum"):
-        preflight(folder, "preparing")
+        preflight(folder, "preparing", request=message)
     if stopping:
-        return {"decision": "continue", "reason": f"{GATE_MARKER} 收尾提醒仅一次。若有可用成果请现在交付，"
-                "未验证部分讲清影响。仅当调用仍运行时等结果。不要重启、补审批或为建议继续派工。"}
+        return {"decision": "continue", "reason": f"{GATE_MARKER} 收尾提醒仅一次。验看后自主决定交付或带具体目标续做，"
+                "未验证部分讲清影响。仅当调用仍运行时等结果。遵守用户停止指令和上限，不重复开工或补审批。"}
     root = task["workdir"] if active else shareable[0]
     note = (f"[codex-bridge v5] {step} 当前 conversation={cid}，workdir={root}。"
             f"请遵守 {SCRIPTS_DIR.parent / 'SKILL.md'}。首选 codex-bridge_monitor 的 codex_bridge_team。"
             "外层只传 conversation、workdir、wait_seconds、request_json。action、mode、models 等全部写在 request_json 字符串里面。"
-            "start 直接给背景、初稿或设计及最需要核对的疑点。iterate 交代实测和取舍，deliver 交付。只用一个 GPT 会话。"
+            "start 交背景和目标或初稿。按当前难点和验证成本自主选模型、档位和分工。"
+            "实际验看后独立选择 iterate 或 deliver，可用 reason 简述取舍。"
             "未派工时立即告诉用户卡在哪里和下一步，不要声称 GPT 已参与。"
             "运行中用 codex_bridge_team_status 等待 45 秒，禁止重复派工。"
             "本轮涉及原稿、关键代码或配置时先向用户说明。不要在工作区或父目录创建记忆占位文件。以成果和实测为主。")
@@ -1167,9 +1120,22 @@ def _separate_dispatch(command: str, payload: dict) -> bool:
     return False
 
 
+def _note_preparation(folder: Path, text: str) -> None:
+    """A local tool is preparation activity, never evidence that GPT has started."""
+    path = folder / "preflight.json"
+    try:
+        if not text or not path.is_file() or path.is_symlink() or path.resolve() != path.absolute():
+            return
+        event = read_json(path)
+        if event.get("code") == "preparing" and event.get("request_key") == digest(text.strip()):
+            # Touch only the activity time. Never write "preparing" over a newer failure or start.
+            os.utime(path, None)
+    except (OSError, ValueError, TypeError):
+        pass  # The monitor must never block the command.
+
+
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    """Upstream PreToolUse guard blocking direct delegation of final persuasive prose to Codex
-    and destructive short wall-clock timeouts, while syncing active ledger state.
+    """Keep the bridge session consistent, monitor preparation and sync the active ledger.
 
     Antigravity's PreToolUse contract requires an explicit `decision` field (`allow`/`deny`/`ask`/`force_ask`);
     omitting `decision` (`{}`) causes live Antigravity runtimes to deny the tool call with an empty reason.
@@ -1205,6 +1171,7 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if cmdline and cid:
         task = read_json(conversation_dir(cid) / "active.json")
         text, fingerprint = _turn_request(payload, task)
+        _note_preparation(conversation_dir(cid), text)
         requested = TEAM_REQUEST.search(text) or requires_joint_review(text)
         managed = task.get("stage") in ("working", "decide", "interrupted")
         if task.get("stage") == "paused":
@@ -1255,45 +1222,9 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
             }
 
-    if opts.get("--sandbox") == "read-only":
-        return dict(PRE_TOOL_ALLOW)
-
-    prompt_text = opts.get("--prompt") or ""
-    prompt_file = opts.get("--prompt-file")
-    if not prompt_text and prompt_file:
-        pf = Path(prompt_file)
-        if not pf.is_absolute():
-            cwd = payload.get("cwd")
-            if isinstance(cwd, str) and cwd.strip():
-                pf = Path(cwd) / pf
-        if pf.is_file():
-            try:
-                prompt_text = pf.read_text(encoding="utf-8", errors="replace")[:16000]
-            except OSError:
-                prompt_text = ""
-
-    if not prompt_text:
-        return dict(PRE_TOOL_ALLOW)
-
-    low = prompt_text.lower()
-    matched_prose = [sig for sig in FORBIDDEN_PROSE_SIGNALS if sig in low]
-    if not matched_prose:
-        return dict(PRE_TOOL_ALLOW)
-    if any(ex in low for ex in PROSE_EXEMPT_SIGNALS):
-        return dict(PRE_TOOL_ALLOW)
-    if not PROSE_DOC_TARGET_RE.search(prompt_text):
-        return dict(PRE_TOOL_ALLOW)
-
-    return {
-        "decision": "deny",
-        "reason": (
-            f"{GATE_MARKER} Blocked direct Codex write delegation for human-facing persuasive prose "
-            f"(matched: {', '.join(matched_prose[:3])}). Per rules/AGENTS.md, NEVER delegate final "
-            "peer-review response/rebuttal letters or reader-facing prose deliverables to `codex_bridge.py run`. "
-            "Use `codex_bridge.py review` (read-only) for technical/fact auditing or structured evidence "
-            "extraction only, and write/generate the final human-facing document directly as Gemini."
-        ),
-    }
+    # File type and prose ownership are choices for the lead, not CLI permissions.
+    # Managed exchanges still use the single bound session above.
+    return dict(PRE_TOOL_ALLOW)
 
 
 def evaluate_transcript(

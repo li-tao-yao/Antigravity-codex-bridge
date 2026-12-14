@@ -67,14 +67,14 @@ RESOURCES: list[dict[str, Any]] = [
 # Antigravity may expose only content[].text to Gemini. Keep this example beside
 # the model list as well as in the tool schema, without sending any task data.
 REQUEST_HINT = (
-    'action 放在 request_json 字符串内部。写作示例 '
-    '{"action":"start","mode":"writing","goal":"核对数字",'
-    '"draft":"实际初稿","models":{"review_model":"具体型号","review_effort":"high"}}。'
-    '实施用 mode=building、design 和 models.work_effort（sharing 可选）。'
-    '交付用 {"action":"deliver","revision":"最新值","presentation":"交付说明","draft":"写作最终成稿",'
-    '"checks":["实际核对内容"],"resolution":"重要问题如何处理及依据","remaining":[]}，未解决的问题应列入 remaining。'
-    'context 简述背景、已做的事和依据。确有实质改进才 iterate，加 revision、feedback 或 draft，'
-    'checks 交代实测，decisions 说明采纳和不采纳的理由。无需为增加意见或达成一致用完轮次。'
+    'action 放在 request_json 字符串内部。start 传 goal，按 GPT 的分工选 mode。'
+    'writing 用 draft 或 outputs 交当前稿，原始数据和固定依据放 inputs。修订原路径也可复看。building 交实施目标，可附 handoff 或 design。'
+    'context 可补充背景、文件及已有工作。outputs 只填确定的相对文件路径，预期效果写进 acceptance。按本轮收益、风险、可验证性与时间自主选择 '
+    'models.work_model / work_effort 或 review_model / review_effort，models.reason 可说明依据。'
+    '实施默认最新旗舰，至少 high。档位从可用清单中选，额外推理值得时可用 xhigh 或更高档。'
+    '收到结果后亲自核实。实质改稿或实测发现缺口时建议 iterate，带 revision 和反馈或修订稿。第三轮仅处理重大遗留、回归或关键更正。'
+    '交付用 deliver 加 revision、presentation，可附成稿 draft、实测 checks 和重要未决事项 remaining。'
+    'reason 可说明继续或收尾的依据。无需预设轮数，最多三轮。'
 )
 
 
@@ -97,7 +97,7 @@ def team_request(args: dict) -> dict:
         raise ValueError("只读要求与实施模式冲突。请用 writing 审阅。")
     for key, dest in (("reviewer_model", "review_model"), ("reviewer", "review_model"),
                       ("review_model", "review_model"), ("review_effort", "review_effort"),
-                      ("work_effort", "work_effort")):
+                      ("work_model", "work_model"), ("work_effort", "work_effort")):
         if key in data:
             choice = data.setdefault("models", {})
             if not isinstance(choice, dict) or dest in choice and choice[dest] != data[key]:
@@ -155,14 +155,14 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_models",
         "title": "Codex Local Models",
-        "description": "List the latest GPT flagship, worker effort options (minimum high), and available reviewers with their own supported efforts. Gemini decides per task.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "List the latest GPT flagship and visible models with supported efforts. Set refresh=true after a catalog failure.",
+        "inputSchema": {"type": "object", "properties": {"refresh":{"type":"boolean"}}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "codex_bridge_team",
         "title": "Submit one Gemini and Codex exchange",
-        "description": "Gemini leads. For user-authorized research, public or synthetic material start with a draft for read-only feedback (writing) or a design for direct implementation (building). Use iterate only for concrete changes in the same session, usually two rounds and never more than three. Deliver at any round with Gemini decisions, checks and important open questions. No separate approval or GPT self-review. Use cancel to end. Report a failed start immediately. See prompt_contract.md.",
+        "description": "Gemini leads. For user-authorized research, public or synthetic material start with a draft for read-only feedback (writing) or a design for direct implementation (building). Decide after inspecting each result whether to iterate in the same session or deliver. Three is a ceiling, not a target. Deliver at any round with Gemini decisions, checks and important open questions. No separate approval or GPT self-review. Use cancel to end. Report a failed start immediately. See prompt_contract.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -385,20 +385,25 @@ def _studio_summary(task: dict) -> dict:
 
     def decisions(source):
         item = source.get("decisions") or {}
-        return {name: strings(item.get(name)) for name in ("accepted", "declined")}
+        return {name: strings(item.get(name)) for name in ("accepted", "declined", "notes")}
+
+    def selection(item):
+        models = item.get("models") or {}
+        return {k: _summary_text(models.get(k), 160) for k in
+                ("worker", "work_effort", "reviewer", "review_effort", "reason", "effort_source")}
 
     history = []
     for entry in task.get("history", [])[-3:]:
         history.append({
             "round": entry["round"], "duration": entry.get("duration"), "permissions": _permission_summary(entry),
-            "summary": _summary_text(entry.get("summary"), 360),
+            "summary": _summary_text(entry.get("summary"), 360), "models": selection(entry),
+            "decision_reason": _summary_text(entry.get("decision_reason"), 220),
             "ready": entry.get("ready") is True, "decisions": decisions(entry),
             **{k: strings(entry.get(k)) for k in ("important", "improvements", "optional", "checks", "important_files")},
             "changes": [{"path": _summary_text(n, 180), "status": _summary_text(str(label), 35)}
                         for n, label in list((entry.get("changed") or {}).items())[:30]],
         })
     last = history[-1] if history else {}
-    models = task.get("models", {})
     stage = task["stage"]
     running = bool(task.get("inflight"))
     closed = task.get("auto_closed") or task.get("stop_requested")
@@ -418,12 +423,14 @@ def _studio_summary(task: dict) -> dict:
         "outcome": "attention" if stale else task.get("outcome"), "stop_requested": bool(task.get("stop_requested")),
         "can_stop": stage in {"working", "decide"} and not closed and task["round"] + int(running) < task["limit"],
         "summary": _summary_text(task.get("presentation") or last.get("summary"), 460),
-        "problem": _summary_text(problem, 240), "remaining": strings(task.get("remaining")),
+        "problem": _summary_text(problem, 240),
+        "remaining": strings([item for item in task.get("remaining", []) if item != problem]),
+        "monitor_warning": _summary_text(task.get("monitor_warning"), 180),
+        "next_exchange": _summary_text(task.get("next_exchange"), 320) if stage == "decide" and not closed else "",
         "decisions": decisions(task), "checks": strings(task.get("checks")),
         "outputs": strings(task.get("outputs")), "outputs_count": len(task.get("outputs") or []),
         "important_files": strings(task.get("important_files")), "resolution": _summary_text(task.get("resolution"), 280),
-        "models": {k: _summary_text(models.get(k), 160) for k in
-                   ("worker", "work_effort", "reviewer", "review_effort", "reason")},
+        "models": selection(task), "decision_reason": _summary_text(task.get("decision_reason"), 220),
         "next": NEXT.get(stage, ""), "dual_approved": False,
     }
 
@@ -452,7 +459,13 @@ def _artifact_preview(task_id: str) -> dict:
                         files.append(str(path))
                 except (OSError, ValueError):
                     continue
-            return {"text": preview, "files": files, "round": number,
+            handoffs = []
+            for i in range(1, 4):
+                for label in ("Gemini-to-GPT", "GPT-to-Gemini"):
+                    path = folder / "handoffs" / task_id / f"{i}-{label}.md"
+                    if path.is_file() and path.resolve() == path.absolute():
+                        handoffs.append(str(path))
+            return {"text": preview, "files": files, "handoffs": handoffs, "round": number,
                     "truncated": len(draft) > 12000, "summary": _summary_text(
                         task.get("presentation") or selected.get("summary"), 800)}
     raise ValueError("This version is no longer available.")
@@ -564,6 +577,11 @@ def recent_preflight(directory: Path) -> dict | None:
             code, at = event.get("code"), event.get("at")
             if not isinstance(code, str) or code not in PREFLIGHT_CODES or type(at) not in (int, float):
                 continue
+            if code == "preparing" and event.get("request_key"):
+                # Keep a long local edit visible only while its own tool activity continues.
+                touched = path.stat().st_mtime
+                if at <= touched <= now:
+                    at = touched
             if 0 <= now - at < 600 and (not newest or at > newest["at"]):
                 newest = {"code": code, "at": at}
         except (OverflowError, OSError, ValueError):
@@ -770,6 +788,14 @@ class BridgeMonitorService:
         if len(self._task_owners) > 500:
             self._task_owners.clear()
         annotate_calls(snap, tel_dir, self._task_owners, read_task=read_task)
+        # A dropped finish_call must not make a completed task appear to run for an hour.
+        finished = {item["task_id"] for item in snap["workflows"]
+                    if item.get("budget_version") == 5 and not item.get("running")}
+        snap["active_calls"] = [row for row in snap["active_calls"]
+                                if (row.get("workflow") or {}).get("id") not in finished]
+        snap["summary"]["active_count"] = len(snap["active_calls"])
+        if snap.get("telemetry_delayed") and snap["workflows"]:
+            snap["workflows"][0]["monitor_warning"] = "进度明细暂时延迟，任务状态仍可查看。"
         codex_home = bc.get_codex_home()
         now = time.monotonic()
         if self._footprint is None or self._footprint[1] != codex_home or now - self._footprint[0] >= 60:
@@ -863,9 +889,9 @@ class BridgeMonitorService:
         return any(isinstance(w.get("resets_at"), (int,float)) and 0 < w["resets_at"] <= time.time()
                    for w in payload.get("windows", []))
 
-    def get_models(self) -> dict[str, Any]:
+    def get_models(self, refresh=False) -> dict[str, Any]:
         defaults = cb.resolve_defaults()
-        cat = bc.read_codex_models_catalog(codex_bin=defaults.get("codex_bin"))
+        cat = bc.read_codex_models_catalog(codex_bin=defaults.get("codex_bin"), refresh=refresh)
         try:
             worker = bc.latest_flagship(cat) if not cat.get("stale") else None
         except ValueError:
@@ -1120,12 +1146,12 @@ class StdioMcpServer:
                 return {"content": [{"type": "text", "text": _format_quota_text(quota)}], "structuredContent": quota}
 
             if name == "codex_bridge_models":
-                cat = self.service.get_models()
+                cat = self.service.get_models(refresh=True) if args.get("refresh") is True else self.service.get_models()
                 # Antigravity can expose only content[].text to Gemini, omitting structuredContent.
                 worker = cat["bridge_defaults"]["model"] or "unavailable, refresh before implementation"
                 levels = ", ".join(cat["bridge_defaults"]["worker_efforts"]) or "unavailable"
                 lines = [REQUEST_HINT, f"Worker = {worker}. Choose work_effort from [{levels}], minimum high.",
-                         "Gemini chooses each effort and reviewer per task. Reviewers [supported review efforts]"]
+                         "Choose the model and effort for this exchange. Models [supported efforts]"]
                 for m in cat.get("models") or []:
                     levels = ", ".join(m.get("supported_reasoning_levels") or []) or "unconfirmed"
                     description = " ".join((m.get("description") or "").split())[:105]
