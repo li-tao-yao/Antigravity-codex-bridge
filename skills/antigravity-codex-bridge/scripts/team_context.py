@@ -110,7 +110,10 @@ def private_workspace(root: Path, *, research=False) -> bool:
     return False
 
 
-BRIDGE_COMMAND = re.compile(r"^\s*(?:/codex-bridge\b|\[codex-bridge\]\\?\(slashCommand;codex-bridge\\?\))\s*", re.I)
+BRIDGE_COMMAND = re.compile(
+    r"^\s*(?:/(?:antigravity-)?codex-bridge\b|\[(?:antigravity-)?codex-bridge\]\\?\(slashCommand;(?:antigravity-)?codex-bridge\\?\))\s*",
+    re.I,
+)
 
 
 def explicit_research_request(text: str) -> bool:

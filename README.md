@@ -5,7 +5,7 @@
 **面向 Google Antigravity 的 Gemini × GPT 双模型协作插件（v5.0）**<br/>
 *Gemini-led dual-model collaboration plugin for Google Antigravity: read-only GPT peer review or latest-flagship execution in 1–3 rounds.*
 
-**简体中文** · [English](README_EN.md) · [Gemini 协作规范](skills/codex-bridge/SKILL.md) · [协作协议示例](skills/codex-bridge/references/prompt_contract.md)
+**简体中文** · [English](README_EN.md) · [Gemini 协作规范](skills/antigravity-codex-bridge/SKILL.md) · [协作协议示例](skills/antigravity-codex-bridge/references/prompt_contract.md)
 
 `v5.0.0` · `Python 3.10+` · `零运行时依赖` · `MIT License`
 
@@ -21,7 +21,7 @@
 - **单会话、快收口**：每个任务只续用 1 个 Codex 会话，通常 **1–2 轮**、硬上限 **3 轮**，达标即可提前交付，绝不死循环消耗额度。
 - **自动跟进最新 GPT 旗舰 + 按难度动态选档**：技术实施自动从本机 Codex 模型目录解析当前最新旗舰（最低 `high`，可随复杂度动态升档至 `xhigh` / `max` / `ultra` / `persistent`）；审阅模型与思考强度由 Gemini 按任务难度自主选择。
 - **高区分度可视化状态看板**：配套零依赖单文件 MCP Apps 面板——右侧边栏 **Codex Status** 与全屏 **Codex Monitor**，半秒看清状态、模型/档位、实际权限、核心结论、待关注风险与双方取舍。
-- **安全可控且不误拦日常工作**：支持科研目录 `/codex-bridge` 主动授权、按目录分级配置联网或完全本地访问、同会话多绑定目录自动协作；硬拦截聚焦真实凭据、私密文件与明确本地禁令，不再误伤正常规则讨论。
+- **安全可控且不误拦日常工作**：支持科研目录 `/antigravity-codex-bridge` 主动授权、按目录分级配置联网或完全本地访问、同会话多绑定目录自动协作；硬拦截聚焦真实凭据、私密文件与明确本地禁令，不再误伤正常规则讨论。
 
 ---
 
@@ -50,7 +50,7 @@
 
 ```mermaid
 flowchart LR
-    U["用户需求 (/codex-bridge)"] --> G["Gemini 理解意图与分流"]
+    U["用户需求 (/antigravity-codex-bridge)"] --> G["Gemini 理解意图与分流"]
     G -->|"简单问答 / 局部润色"| D["Gemini 直接完成并交付"]
     G -->|"writing · 写作 / 论文 / 展板 / 方案"| W1["Gemini 写初稿"] --> W2["GPT 只读审阅<br/>(区分重要问题 / 建议 / 偏好)"] --> W3["Gemini 自主取舍<br/>(1–3 轮收口)"] --> OUT["交付成稿与依据"]
     G -->|"building · 代码 / 算法 / 前端 / 数据 / 动画"| B1["Gemini 定设计与验收标准"] --> B2["GPT 最新旗舰直接实现与自测<br/>(≥ high · 可用子智能体 · 多绑定目录)"] --> B3["Gemini 实测验看<br/>(复算 / 运行 / 浏览器实操)"] --> OUT
@@ -65,11 +65,11 @@ flowchart LR
 ### 直接可用的开场示例
 
 ```text
-/codex-bridge 先为科普展板起草一段钢轨超声相控阵原理解说，请 GPT 只读检查物理公式与逻辑跳跃。你自主决定采纳哪些建议，最多两轮，给我最终成稿。
+/antigravity-codex-bridge 先为科普展板起草一段钢轨超声相控阵原理解说，请 GPT 只读检查物理公式与逻辑跳跃。你自主决定采纳哪些建议，最多两轮，给我最终成稿。
 ```
 
 ```text
-/codex-bridge 用虚构模拟数据做一个单页超声 A-scan 波形分析教学工作台。你设计仪器质感界面与交互，交给最新 GPT 旗舰实现并自测，最后你亲自在浏览器里操作验看再交付。
+/antigravity-codex-bridge 用虚构模拟数据做一个单页超声 A-scan 波形分析教学工作台。你设计仪器质感界面与交互，交给最新 GPT 旗舰实现并自测，最后你亲自在浏览器里操作验看再交付。
 ```
 
 ---
@@ -99,7 +99,7 @@ agy plugin validate --strict .
 agy plugin install .
 ```
 
-> 说明：遵循 Antigravity 插件规范，`plugin.json` 中展示名 `displayName` 为 **`Antigravity-codex-bridge`**，底层唯一键 `name` 与斜杠命令保留小写 **`codex-bridge` / `/codex-bridge`**，既统一项目展示名称，又保持命令输入简短与兼容性。安装或升级后请**完全退出并重启 Antigravity** 使新版面板与钩子生效。
+> 说明：遵循 Antigravity 插件规范，`plugin.json` 中展示名 `displayName` 为 **`Antigravity-codex-bridge`**，斜杠命令为 **`/antigravity-codex-bridge`**（同时在钩子与科研授权检测中向下兼容旧命令 `/codex-bridge`）；底层插件唯一键 `name` 与安装目录保留 **`codex-bridge`**，确保既有配置、钩子和 MCP 工具名无缝兼容。安装或升级后请**完全退出并重启 Antigravity** 使新版命令、面板与钩子生效。
 
 ### 方式二：安装为独立全局 Skill
 
@@ -137,7 +137,7 @@ python scripts/install_global.py --mode skill --force
 ### 2. 隐私与防误拦机制
 
 - **硬防线**：始终拦截真实凭据/密钥赋值（`API_KEY=...`、`Bearer ...`、私钥块）、私密文件（`.env*`、`.pem`、`.key`、`credentials.json`）以及带 `.codex-bridge-local-only` 标记的本地专用目录。
-- **科研目录按需授权**：位于 `论文`、`专利`、`manuscripts`、`patents` 等目录时，普通聊天不会外发；只有用户主动输入 `/codex-bridge` 时，Gemini 才会附带 `sharing=research` 派工。
+- **科研目录按需授权**：位于 `论文`、`专利`、`manuscripts`、`patents` 等目录时，普通聊天不会外发；只有用户主动输入 `/antigravity-codex-bridge` 时，Gemini 才会附带 `sharing=research` 派工。
 - **自然语言零误伤**：日常讨论“保密规则”“禁止上传原图”“密码校验”或引号内举例均可正常协作；只有明确针对本次对话/AI 的发送禁令（例如独立写一句“本次仅限本地”或“这段不要发给 GPT”）才会被拦截，并在看板提示未派工原因（不泄露原话）。
 
 ### 3. 常用环境变量
@@ -159,15 +159,15 @@ python scripts/install_global.py --mode skill --force
 
 ## 底层 CLI 诊断与缓存管理
 
-日常协作直接使用 `/codex-bridge` 即可；如需单独排查环境或清理旧会话缓存，可使用底层脚本：
+日常协作直接使用 `/antigravity-codex-bridge` 即可；如需单独排查环境或清理旧会话缓存，可使用底层脚本：
 
 ```bash
 # 1. 环境、登录与模型目录自检
-python skills/codex-bridge/scripts/codex_bridge.py doctor
+python skills/antigravity-codex-bridge/scripts/codex_bridge.py doctor
 
 # 2. 预览并清理当前工作区追踪的旧 Codex 会话缓存
-python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "/path/to/project" --include-sessions
-python skills/codex-bridge/scripts/codex_bridge.py cleanup --workdir "/path/to/project" --include-sessions --apply
+python skills/antigravity-codex-bridge/scripts/codex_bridge.py cleanup --workdir "/path/to/project" --include-sessions
+python skills/antigravity-codex-bridge/scripts/codex_bridge.py cleanup --workdir "/path/to/project" --include-sessions --apply
 ```
 
 | 存储位置 | 存放内容 | 管理建议 |

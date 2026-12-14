@@ -414,7 +414,7 @@ class Collaboration:
         latest = max(turns)
         if private_workspace(self.root) and not self._research_allowed(turns, task) and not (
                 task.get("research") and task.get("turn") == digest([latest, turns[latest]])):
-            return {"stage": "local", "running": False, "next": "科研目录请用 /codex-bridge 主动发起。"}
+            return {"stage": "local", "running": False, "next": "科研目录请用 /antigravity-codex-bridge 主动发起。"}
         current = digest([latest, turns[latest]])
         basic = {"stage": "start", "next": NEXT["start"], "running": False, "dual_approved": False,
                  "user_steps": list(turns)[-32:]}
@@ -488,7 +488,7 @@ class Collaboration:
             else:
                 allowed = task.get("research") is True
             if not allowed:
-                raise PrivateMaterial("Local-only by default. 科研目录需用户主动发起 /codex-bridge，Gemini 标注 sharing=research。")
+                raise PrivateMaterial("Local-only by default. 科研目录需用户主动发起 /antigravity-codex-bridge，Gemini 标注 sharing=research。")
         if action == "start":
             self._start(data, task, turns, turn, signature)
             return

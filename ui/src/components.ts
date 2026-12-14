@@ -166,7 +166,7 @@ export function emptyBanner(lang: Lang, loading: boolean, offline: boolean): str
   return `<section class="flow-mast blank">${currents}
     <div class="mast-line">${icon("bridge")} Antigravity-codex-bridge</div>
     <h2>${offline ? (zh ? "暂时无法读取协作状态" : "Cannot read workflow status") : loading ? (zh ? "正在同步任务" : "Syncing tasks") : (zh ? "等待新任务" : "Ready for a task")}</h2>
-    <p>${offline ? (zh ? "请检查 MCP 服务后刷新" : "Check the MCP server and refresh") : (zh ? "使用 /codex-bridge 开始协作" : "Start with /codex-bridge")}</p></section>`;
+    <p>${offline ? (zh ? "请检查 MCP 服务后刷新" : "Check the MCP server and refresh") : (zh ? "使用 /antigravity-codex-bridge 开始协作" : "Start with /antigravity-codex-bridge")}</p></section>`;
 }
 
 export function renderQuotaRibbon(quota: QuotaPayload | null, lang: Lang): string {
@@ -325,7 +325,7 @@ export function projectOverview(task: WorkflowSummary | undefined, lang: Lang, p
   return `<div class="studio-stack"><section class="studio" data-state="ready">
     <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 5.0</span></div>
       <h2>${zh?"接下来想做什么？":"What are you making?"}</h2>
-      <div class="studio-meta">${zh?"在对话中输入 /codex-bridge，再说出想要的成果。":"Start with /codex-bridge and describe the result."}</div>
+      <div class="studio-meta">${zh?"在对话中输入 /antigravity-codex-bridge，再说出想要的成果。":"Start with /antigravity-codex-bridge and describe the result."}</div>
     </header>
     <div class="studio-body">
       <div class="studio-modes">

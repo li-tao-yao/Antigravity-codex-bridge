@@ -11,8 +11,8 @@
   "homepage": "https://github.com/li-tao-yao/Antigravity-codex-bridge",
   "repository": "https://github.com/li-tao-yao/Antigravity-codex-bridge",
   "suggestedPrompts": [
-    "/codex-bridge 先写一版初稿，再请 GPT 只读检查论证与数字。你自主决定采纳与否，直接给我定稿。",
-    "/codex-bridge 设计一个可交互的分析工作台，让最新 GPT 旗舰实现并自测，你亲自试用验看后交付。",
-    "/codex-bridge 把公开示例做成讲解动画：你定分镜与节奏，GPT 编写渲染脚本并自测，你核对成片再交付。"
+    "/antigravity-codex-bridge 先写一版初稿，再请 GPT 只读检查论证与数字。你自主决定采纳与否，直接给我定稿。",
+    "/antigravity-codex-bridge 设计一个可交互的分析工作台，让最新 GPT 旗舰实现并自测，你亲自试用验看后交付。",
+    "/antigravity-codex-bridge 把公开示例做成讲解动画：你定分镜与节奏，GPT 编写渲染脚本并自测，你核对成片再交付。"
   ]
 }

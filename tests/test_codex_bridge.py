@@ -11,9 +11,9 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 from temp_workspace import RetryingTemporaryDirectory  # noqa: E402
-SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
-SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_report.schema.json"
-REVIEW_SCHEMA_PATH = REPO_ROOT / "skills" / "codex-bridge" / "schemas" / "codex_review.schema.json"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "antigravity-codex-bridge" / "scripts"
+SCHEMA_PATH = REPO_ROOT / "skills" / "antigravity-codex-bridge" / "schemas" / "codex_report.schema.json"
+REVIEW_SCHEMA_PATH = REPO_ROOT / "skills" / "antigravity-codex-bridge" / "schemas" / "codex_review.schema.json"
 PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -1170,8 +1170,50 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertTrue((target / "rules" / "AGENTS.md").is_file())
             self.assertTrue((target / "hooks.json").is_file())
             self.assertTrue((target / "hooks" / "quality_gate.py").is_file())
-            self.assertTrue((target / "skills" / "codex-bridge" / "SKILL.md").is_file())
-            self.assertTrue((target / "skills" / "codex-bridge" / "scripts" / "context_sync.py").is_file())
+            self.assertTrue((target / "skills" / "antigravity-codex-bridge" / "SKILL.md").is_file())
+            self.assertTrue((target / "skills" / "antigravity-codex-bridge" / "scripts" / "context_sync.py").is_file())
+
+    def test_install_plugin_cleans_legacy_skill_dir_without_sweeping_user_files(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "install_global_upgrade_check",
+            REPO_ROOT / "scripts" / "install_global.py",
+        )
+        assert spec and spec.loader
+        ig = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ig)
+
+        with RetryingTemporaryDirectory() as td:
+            target = Path(td) / "codex-bridge"
+            legacy_scripts = target / "skills" / "codex-bridge" / "scripts"
+            (legacy_scripts / "__pycache__").mkdir(parents=True)
+            (target / "hooks").mkdir(parents=True)
+            (target / "plugin.json").write_text('{"name": "codex-bridge"}', encoding="utf-8")
+            (target / "skills" / "codex-bridge" / "SKILL.md").write_text("---\nname: codex-bridge\n---\n", encoding="utf-8")
+            (legacy_scripts / "codex_bridge.py").write_text("# legacy\n", encoding="utf-8")
+            (legacy_scripts / "__pycache__" / "codex_bridge.cpython-312.pyc").write_bytes(b"pyc")
+            user_hook_note = target / "hooks" / "keep.txt"
+            user_hook_note.write_text("keep", encoding="utf-8")
+
+            ig.install_plugin(target, force=True)
+            self.assertTrue((target / "skills" / "antigravity-codex-bridge" / "SKILL.md").is_file())
+            self.assertFalse((target / "skills" / "codex-bridge").exists())
+            self.assertEqual(user_hook_note.read_text(encoding="utf-8"), "keep")
+
+        with RetryingTemporaryDirectory() as td:
+            target = Path(td) / "codex-bridge"
+            legacy_root = target / "skills" / "codex-bridge"
+            legacy_root.mkdir(parents=True)
+            (target / "plugin.json").write_text('{"name": "codex-bridge"}', encoding="utf-8")
+            (legacy_root / "SKILL.md").write_text("---\nname: codex-bridge\n---\n", encoding="utf-8")
+            custom_file = legacy_root / "custom_note.txt"
+            custom_file.write_text("do not delete", encoding="utf-8")
+
+            ig.install_plugin(target, force=True)
+            self.assertTrue((target / "skills" / "antigravity-codex-bridge" / "SKILL.md").is_file())
+            self.assertFalse((legacy_root / "SKILL.md").exists())
+            self.assertEqual(custom_file.read_text(encoding="utf-8"), "do not delete")
 
 
 if __name__ == "__main__":

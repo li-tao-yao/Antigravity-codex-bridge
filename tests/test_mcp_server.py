@@ -11,7 +11,7 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MCP_DIR = REPO_ROOT / "mcp_server"
-SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "antigravity-codex-bridge" / "scripts"
 sys.path.insert(0, str(MCP_DIR))
 sys.path.insert(0, str(SCRIPTS_DIR))
 

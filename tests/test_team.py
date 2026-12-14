@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "skills/codex-bridge/scripts"), str(ROOT / "hooks"), str(ROOT / "mcp_server")]
+sys.path[:0] = [str(ROOT / "skills/antigravity-codex-bridge/scripts"), str(ROOT / "hooks"), str(ROOT / "mcp_server")]
 import bridge_core as bc
 import codex_bridge as cb
 import context_sync as cs
@@ -1823,7 +1823,7 @@ class TeamTests(unittest.TestCase):
             self.assertFalse(gate._separate_dispatch(query,self.payload),query)
             launch=f"rg x | codex {left}exec{right} demo"
             self.assertTrue(gate._separate_dispatch(launch,self.payload),launch)
-        for prefix,verb in (("codex","exec"),("python -B skills/codex-bridge/scripts/codex_bridge.py","run")):
+        for prefix,verb in (("codex","exec"),("python -B skills/antigravity-codex-bridge/scripts/codex_bridge.py","run")):
             for op in ("2>&1", "2>$null"):
                 line=f"rg x | {prefix} {op} {verb} demo"
                 self.assertTrue(gate._separate_dispatch(line,self.payload),line)
@@ -1906,7 +1906,7 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
         for command, expected in [
             ("rg 'codex exec|codex review' .","allow"),
             ('git grep "codex exec|codex fork" -- "*.py"',"allow"),
-            ("rg x . | python skills/codex-bridge/scripts/codex_bridge.py run --prompt demo","deny"),
+            ("rg x . | python skills/antigravity-codex-bridge/scripts/codex_bridge.py run --prompt demo","deny"),
             ("rg x . | python codex_bridge.py run --prompt demo; python codex_bridge.py status","deny"),
             ("rg 'codex exec|codex review' . | codex exec run","deny")]:
             result=gate.evaluate_pre_tool_use(dict(self.payload,toolCall={"name":"run_command","args":{"CommandLine":command}}))
@@ -2073,3 +2073,17 @@ print(gate.evaluate_pre_tool_use({'toolCall':{'name':'run_command','args':{'Comm
         self.assertEqual(len(self.calls), 1)
         wrong = mcp._dispatch_tool("codex_bridge_team_status", dict(identity, conversation="sibling"))
         self.assertTrue(wrong["isError"])
+
+    def test_new_and_legacy_slash_commands_match_hooks_and_research_opt_in(self):
+        prefixes = (
+            "/antigravity-codex-bridge",
+            "[antigravity-codex-bridge](slashCommand;antigravity-codex-bridge)",
+            r"[antigravity-codex-bridge]\(slashCommand;antigravity-codex-bridge\)",
+            "/codex-bridge",
+            "[codex-bridge](slashCommand;codex-bridge)",
+        )
+        for prefix in prefixes:
+            prompt = f"{prefix} 请核对论文中的波速和单位"
+            self.assertIsNotNone(gate.TEAM_REQUEST.search(prompt), prefix)
+            self.assertTrue(tc.explicit_research_request(prompt), prefix)
+            self.assertTrue(gate._short_edit(f"{prefix} 仅把“活动将于下周举行”改得自然些，只给一句成稿。"), prefix)

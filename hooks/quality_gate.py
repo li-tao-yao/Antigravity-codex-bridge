@@ -52,7 +52,7 @@ MAX_STOP_BLOCKS_PER_CODEX_CALL = 1
 PRE_TOOL_ALLOW: dict[str, str] = {"decision": "allow"}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "antigravity-codex-bridge" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -60,7 +60,12 @@ from team import NEXT
 from team_context import (atomic_json, bind_host, conversation_dir, digest, material_changed,
                           host_steps, explicit_research_request, preflight, private_workspace, read_json, requires_joint_review, transcript_context)
 
-TEAM_REQUEST = re.compile(r"/codex-bridge\b|双模型(?:协作|讨论|互审|审核)|(?:让|交给|请)\s*(?:GPT|Codex)\s*(?:审|实现|执行|检查)", re.I)
+TEAM_REQUEST = re.compile(
+    r"/(?:antigravity-)?codex-bridge\b|"
+    r"\[(?:antigravity-)?codex-bridge\]\\?\(slashCommand;(?:antigravity-)?codex-bridge\\?\)|"
+    r"双模型(?:协作|讨论|互审|审核)|(?:让|交给|请)\s*(?:GPT|Codex)\s*(?:审|实现|执行|检查)",
+    re.I,
+)
 
 HUMAN_FACING_EXTS = {
     ".docx",
@@ -581,7 +586,12 @@ def _sync_ledger_from_payload(
 
 def _short_edit(text: str) -> bool:
     """A self-contained copy edit needs no bridge bookkeeping. Gemini still checks the intent."""
-    text = re.sub(r"^/codex-bridge\b\s*", "", text.strip(), flags=re.I)
+    text = re.sub(
+        r"^(?:/(?:antigravity-)?codex-bridge\b|\[(?:antigravity-)?codex-bridge\]\\?\(slashCommand;(?:antigravity-)?codex-bridge\\?\))\s*",
+        "",
+        text.strip(),
+        flags=re.I,
+    )
     return bool(len(text) <= 240 and not requires_joint_review(text)
                 and not re.search(r"核[实查对]|验证|审|检查|双模型|双方|协作|讨论|GPT|Codex|代码|编程|"
                                   r"文件|运行|计算|测试|论文|专利|合同|回信|引用|数据|之前|上次|继续|"
@@ -674,7 +684,7 @@ def evaluate_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
        so Codex calls in this workspace automatically inherit live project context.
     2. On `invocationNum == 0` (debounced per turn/board state), injects a compact
        workspace orchestration digest whenever the workspace has active/pending Codex
-       Bridge state or the user invokes `/codex-bridge`, keeping Gemini anchored as Lead Orchestrator.
+       Bridge state or the user invokes `/antigravity-codex-bridge`, keeping Gemini anchored as Lead Orchestrator.
     """
     roots = [w for w in [*(payload.get("workspacePaths") or []), payload.get("cwd")]
              if isinstance(w, str) and w.strip()]
@@ -711,7 +721,7 @@ def evaluate_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     last_user = str(payload.get("lastUserInput") or "")
-    explicit_codex = bool(re.search(r"(?:/codex-bridge|codex[-_ ]?bridge|\bcodex\b)", last_user, re.IGNORECASE))
+    explicit_codex = bool(re.search(r"(?:/(?:antigravity-)?codex-bridge|codex[-_ ]?bridge|\bcodex\b)", last_user, re.IGNORECASE))
 
     board_info: dict[str, Any] | None = None
     for wp in ws_candidates:

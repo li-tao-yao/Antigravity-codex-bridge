@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/codex-bridge/scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/antigravity-codex-bridge/scripts"))
 import team_context as tc
 
 

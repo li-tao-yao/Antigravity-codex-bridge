@@ -14,10 +14,12 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SOURCE_SKILL_DIR = REPO_ROOT / "skills" / "codex-bridge"
+SKILL_NAME = "antigravity-codex-bridge"
+LEGACY_SKILL_NAME = "codex-bridge"
+SOURCE_SKILL_DIR = REPO_ROOT / "skills" / SKILL_NAME
 
 DEFAULT_PLUGIN_TARGET = Path.home() / ".gemini" / "config" / "plugins" / "codex-bridge"
-DEFAULT_SKILL_TARGET = Path.home() / ".gemini" / "config" / "skills" / "codex-bridge"
+DEFAULT_SKILL_TARGET = Path.home() / ".gemini" / "config" / "skills" / SKILL_NAME
 
 SKILL_FILES = (
     "SKILL.md", "references/prompt_contract.md",
@@ -29,7 +31,7 @@ PLUGIN_FILES = (
     "plugin.json", "README.md", "README_EN.md", "LICENSE", "hooks.json", "mcp_config.json",
     "rules/AGENTS.md", "hooks/quality_gate.py", "assets/logo.svg", "mcp_server/server.py",
     "ui/dist/dashboard.html", "ui/dist/sidebar.html", "docs/dashboard.png", "docs/sidebar.png",
-    *(f"skills/codex-bridge/{name}" for name in SKILL_FILES),
+    *(f"skills/{SKILL_NAME}/{name}" for name in SKILL_FILES),
 )
 
 
@@ -44,6 +46,46 @@ def _validate_entry(path: Path, *, directory: bool) -> None:
             or (directory and not stat.S_ISDIR(info.st_mode))
             or (not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1))):
         raise ValueError(f"Unsafe installation path: {path}")
+
+
+def _legacy_cleanup_plan(target: Path) -> tuple[list[Path], list[Path]]:
+    """Validate and collect only managed files/empty dirs from the pre-rename skills/codex-bridge layout."""
+    legacy_root = target / "skills" / LEGACY_SKILL_NAME
+    try:
+        legacy_root.lstat()
+    except FileNotFoundError:
+        return [], []
+    _validate_entry(target / "skills", directory=True)
+    _validate_entry(legacy_root, directory=True)
+    files: list[Path] = []
+    for name in SKILL_FILES:
+        rel = Path(name)
+        for parent in reversed(rel.parents):
+            if str(parent) != ".":
+                _validate_entry(legacy_root / parent, directory=True)
+        path = legacy_root / rel
+        _validate_entry(path, directory=False)
+        if path.exists():
+            files.append(path)
+    for pycache in (legacy_root / "scripts" / "__pycache__", legacy_root / "__pycache__"):
+        try:
+            pycache.lstat()
+        except FileNotFoundError:
+            continue
+        _validate_entry(pycache, directory=True)
+        for pyc in pycache.iterdir():
+            if pyc.suffix == ".pyc":
+                _validate_entry(pyc, directory=False)
+                files.append(pyc)
+    dirs = [
+        legacy_root / "scripts" / "__pycache__",
+        legacy_root / "__pycache__",
+        legacy_root / "scripts",
+        legacy_root / "schemas",
+        legacy_root / "references",
+        legacy_root,
+    ]
+    return files, dirs
 
 
 def _install(target_dir: Path, force: bool, *, plugin: bool) -> None:
@@ -64,19 +106,25 @@ def _install(target_dir: Path, force: bool, *, plugin: bool) -> None:
         for parent in Path(name).parents:
             _validate_entry(target / parent, directory=True)
         _validate_entry(dst, directory=False)
+    legacy_files, legacy_dirs = _legacy_cleanup_plan(target) if plugin else ([], [])
     if target.exists():
         if not force:
             raise FileExistsError(f"Target exists: {target}. Use --force to update.")
         if any(target.iterdir()):
             if plugin:
                 manifest = target / "plugin.json"
-                owned = (manifest.is_file()
-                         and json.loads(manifest.read_text(encoding="utf-8-sig")).get("name") == "codex-bridge"
-                         and (target / "skills/codex-bridge/SKILL.md").is_file())
+                try:
+                    manifest_name = json.loads(manifest.read_text(encoding="utf-8-sig")).get("name") if manifest.is_file() else None
+                except (OSError, ValueError):
+                    manifest_name = None
+                owned = (manifest_name == "codex-bridge"
+                         and any((target / "skills" / name / "SKILL.md").is_file()
+                                 for name in (SKILL_NAME, LEGACY_SKILL_NAME)))
             else:
                 skill = target / "SKILL.md"
+                header = skill.read_text(encoding="utf-8-sig").splitlines()[:8] if skill.is_file() else []
                 owned = (skill.is_file() and not (target / "plugin.json").exists()
-                         and "name: codex-bridge" in skill.read_text(encoding="utf-8-sig").splitlines()[:8]
+                         and any(f"name: {name}" in header for name in (SKILL_NAME, LEGACY_SKILL_NAME))
                          and (target / "scripts/codex_bridge.py").is_file())
             if not owned or (target / ".git").exists():
                 raise ValueError(f"Refusing to update an unrelated directory: {target}")
@@ -84,6 +132,16 @@ def _install(target_dir: Path, force: bool, *, plugin: bool) -> None:
         dst = target / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(base / name, dst)
+    for old_file in legacy_files:
+        try:
+            old_file.unlink()
+        except FileNotFoundError:
+            pass
+    for old_dir in legacy_dirs:
+        try:
+            old_dir.rmdir()
+        except OSError:
+            pass
     print(f"Installed codex-bridge {'plugin' if plugin else 'skill'} to: {target}")
 
 

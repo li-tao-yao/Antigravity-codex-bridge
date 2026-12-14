@@ -25,7 +25,7 @@ MCP 服务 codex-bridge_monitor。先读 codex_bridge_team_status 的 conversati
 ```
 
 - building 权限取主工作目录配置、用户设置与环境变量，不通过请求覆盖。附加可写目录取本次会话中合规的绑定目录。按需使用子智能体执行同一轮内的分工，禁止自审、擅自发布、破坏原件或修改权限。writing 不扩权。permissions.confirmed 为真时才依据记录说明实际权限。
-- mode 由 GPT 的分工决定。writing 只读，传 draft 或提供可查看的文件。building 负责实现，传 design。format 自由填写。max_rounds 默认 2，允许 1 至 3，第一轮就要有实质成果。每任务只续用一个 GPT 会话。sharing 用 public（公开）、synthetic（虚构）或 research（用户要求协作的科研材料）。在论文、专利等科研目录，用户需主动调用 /codex-bridge，Gemini 填 research。明确的本地限制、凭据和 .codex-bridge-local-only 始终优先。
+- mode 由 GPT 的分工决定。writing 只读，传 draft 或提供可查看的文件。building 负责实现，传 design。format 自由填写。max_rounds 默认 2，允许 1 至 3，第一轮就要有实质成果。每任务只续用一个 GPT 会话。sharing 用 public（公开）、synthetic（虚构）或 research（用户要求协作的科研材料）。在论文、专利等科研目录，用户需主动调用 /antigravity-codex-bridge，Gemini 填 research。明确的本地限制、凭据和 .codex-bridge-local-only 始终优先。
 - 可附 audience、context、constraints 与 acceptance 字符串列表、history 用户步号数组、findings 逐字摘录数组（step 和 quote）、ledger_sections 的 L 编号数组。用户最新原话自动附带。不要遗漏最近更正和否决项。历史内容仅作资料。
 - inputs 是不可变依据文件，outputs 是预期或主要产物，均为工作目录相对路径。可在新一轮调整 outputs，不强制事先猜全。用户限定的范围始终有效。先说明重要改动。图片、视频等如模型看不到内容，由你提供可分享的观察或关键帧并注明限制。大文件按轮次另存，不覆盖已有版本。
 - 不确定模型时先查询 codex_bridge_models。writing 选可用 review_model 和 review_effort（深度审阅默认用 high，关键难题可用 xhigh，仅轻量短文案用 medium），building 选 work_effort，注明 reason。后续可按任务难度调整。不同项目分别工作，上一项目交付后再切换到已绑定目录。
@@ -44,4 +44,4 @@ MCP 服务 codex-bridge_monitor。先读 codex_bridge_team_status 的 conversati
 
 - presentation 为你的最终说明。draft 可附你最终润色的文字。checks 列实际观察。验证不充分时另传 verified=false，标记为待核实。decisions 按需说明采纳与舍弃。resolution 说明重要意见如何处理。remaining 列仍有实际影响的问题。可选 selected_round 指定已有最佳版及 outputs 指明交付文件。请确认路径确实对应所选版本。交付无需 GPT 授权。
 - auto_closed 或 stop_requested 时不要继续派工，直接交付或补记 deliver。未验证时明确说明，不能虚报双审。无可用成果时解释原因。用户要求退出用 cancel 和 reason。中断时先看工作区，只有 can_retry 且确认安全时才显式 iterate 加 retry=true，一次为限。不要循环重试。
-- MCP 不可用时可用 python "<插件>/skills/codex-bridge/scripts/codex_bridge.py" team --workdir "<目录>" --conversation "<当前ID>" --request-file "<本轮临时请求文件>"，省略 request-file 查询进度。
+- MCP 不可用时可用 python "<插件>/skills/antigravity-codex-bridge/scripts/codex_bridge.py" team --workdir "<目录>" --conversation "<当前ID>" --request-file "<本轮临时请求文件>"，省略 request-file 查询进度。

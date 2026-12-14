@@ -13,7 +13,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 from temp_workspace import RetryingTemporaryDirectory  # noqa: E402
-SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-bridge" / "scripts"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "antigravity-codex-bridge" / "scripts"
 HOOKS_DIR = REPO_ROOT / "hooks"
 MCP_DIR = REPO_ROOT / "mcp_server"
 for d in (SCRIPTS_DIR, HOOKS_DIR, MCP_DIR):
