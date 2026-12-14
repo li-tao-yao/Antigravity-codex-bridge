@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "Antigravity-codex-bridge",
-  "description": "Gemini 主创与验收、GPT 只读审阅或最新旗舰实施的双模型协作插件，配可视化状态看板与权限控制，按需协作，最多 3 轮。Gemini-led dual-model collaboration plugin for Antigravity: read-only GPT review or latest-flagship implementation with a live status monitor and 1–3 round delivery.",
+  "description": "在 Google Antigravity 中由 Gemini 主导任务，调用 Codex 只读审阅文稿或实施技术方案，支持同会话复核（最多 3 轮）、交接记录与内置状态看板。Gemini-led collaboration with Codex in Google Antigravity: read-only review, implementation, resumable sessions, and a built-in activity monitor.",
   "version": "5.0.0",
   "logo": "assets/logo.svg",
   "author": {
