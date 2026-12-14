@@ -39,7 +39,7 @@ import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 import context_sync as cs  # noqa: E402
 from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, round_counts, pause_notice  # noqa: E402
-from team_context import PREFLIGHT_CODES, preflight, atomic_json, relative_file, check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
+from team_context import PREFLIGHT_CODES, preflight, atomic_json, artifact_path, bound_outputs, file_stamps, check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
 
 SERVER_INFO = {"name": "monitor", "version": "5.0.0"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
@@ -73,7 +73,8 @@ REQUEST_HINT = (
     '实施用 mode=building、design 和 models.work_effort。'
     '交付用 {"action":"deliver","revision":"最新值","presentation":"交付说明","draft":"写作最终成稿",'
     '"checks":["实际核对内容"],"resolution":"重要问题如何处理及依据","remaining":[]}，未解决的问题应列入 remaining。'
-    '需要改进时用 iterate 加 revision 及 feedback 或 draft。'
+    'context 简述背景、已做的事和依据。确有实质改进才 iterate，加 revision、feedback 或 draft，'
+    'checks 交代实测，decisions 说明采纳和不采纳的理由。无需为增加意见或达成一致用完轮次。'
 )
 
 
@@ -295,6 +296,10 @@ def _safe_task(path: Path) -> dict:
             research = task.get("budget_version") == 5 and task.get("research") is True
             if private_workspace(root, research=research) or private_workspace(root.resolve(), research=research):
                 return {}
+            if task.get("output_roots"):
+                binding = folder / "binding.json"
+                current = read_json(binding) if binding.resolve() == binding.absolute() else {}
+                task["output_roots"] = bound_outputs(task, current)
         return task
     except (OSError, ValueError, RuntimeError):
         return {}
@@ -397,6 +402,11 @@ def _studio_summary(task: dict) -> dict:
     stage = task["stage"]
     running = bool(task.get("inflight"))
     closed = task.get("auto_closed") or task.get("stop_requested")
+    stamps = task.get("file_stamps")
+    stale = bool(stage == "complete" and stamps and file_stamps(task, task.get("output_roots", [])) != stamps)
+    problem = task.get("problem") or ""
+    if stale:
+        problem = "交付后依据或成果文件已变更、缺失或无法访问，请核对当前版本。"
     return {
         "budget_version": 5, "task_id": task["task_id"], "route": task["route"], "stage": stage,
         "running": running, "running_phase": (task.get("inflight") or {}).get("phase"),
@@ -405,10 +415,10 @@ def _studio_summary(task: dict) -> dict:
         "format": _summary_text(task.get("format"), 70), "updated_at": task.get("updated_at", ""),
         "goal": _summary_text(task.get("goal"), 240), "round": task.get("round", 0) + int(running),
         "limit": task["limit"], "history": history, "selected_round": task.get("selected_round"),
-        "outcome": task.get("outcome"), "stop_requested": bool(task.get("stop_requested")),
+        "outcome": "attention" if stale else task.get("outcome"), "stop_requested": bool(task.get("stop_requested")),
         "can_stop": stage in {"working", "decide"} and not closed and task["round"] + int(running) < task["limit"],
         "summary": _summary_text(task.get("presentation") or last.get("summary"), 460),
-        "problem": _summary_text(task.get("problem"), 240), "remaining": strings(task.get("remaining")),
+        "problem": _summary_text(problem, 240), "remaining": strings(task.get("remaining")),
         "decisions": decisions(task), "checks": strings(task.get("checks")),
         "outputs": strings(task.get("outputs")), "outputs_count": len(task.get("outputs") or []),
         "important_files": strings(task.get("important_files")), "resolution": _summary_text(task.get("resolution"), 280),
@@ -436,7 +446,7 @@ def _artifact_preview(task_id: str) -> dict:
             files = []
             for rel in (task.get("outputs") or [])[:30]:
                 try:
-                    path = relative_file(Path(task["workdir"]), rel)
+                    path = artifact_path(Path(task["workdir"]), rel, task.get("output_roots", []))
                     check_shareable(str(path))
                     if path.is_file():
                         files.append(str(path))

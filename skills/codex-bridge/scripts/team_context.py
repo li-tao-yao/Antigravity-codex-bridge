@@ -564,10 +564,29 @@ def relative_file(root: Path, raw: str) -> Path:
     return path
 
 
-def file_digests(root: Path, names: list[str], *, allow_missing: bool = False) -> dict:
+def artifact_path(root: Path, name: str, extras=()) -> Path:
+    """@1/..., @2/... name frozen sibling roots, never paths chosen by a model."""
+    tag = re.match(r"^@([1-9]\d*)[\\/](.*)$", name)
+    if tag:
+        index = int(tag[1]) - 1
+        if index >= len(extras) or not extras[index]:
+            raise ValueError("该成果所在目录已不在当前任务范围。")
+        root, name = Path(extras[index]), tag[2]
+    return relative_file(root, name)
+
+
+def bound_outputs(task, binding):
+    """Do not renumber an archived path when a folder is unbound or becomes local-only."""
+    if not task.get("output_roots"):
+        return []
+    allowed = additional_roots(binding, Path(task["workdir"]), research=task.get("research") is True)
+    return [p if p in allowed else None for p in task["output_roots"]]
+
+
+def file_digests(root: Path, names: list[str], *, allow_missing: bool = False, extras=()) -> dict:
     result = {}
     for name in names:
-        path = relative_file(root, name)
+        path = artifact_path(root, name, extras)
         if allow_missing and not path.exists():
             result[name] = None
             continue
@@ -581,8 +600,21 @@ def file_digests(root: Path, names: list[str], *, allow_missing: bool = False) -
     return result
 
 
-def material_changed(root: Path, observed: dict) -> bool:
-    return file_digests(root, list(observed), allow_missing=True) != observed
+def material_changed(root: Path, observed: dict, *, extras=()) -> bool:
+    return file_digests(root, list(observed), allow_missing=True, extras=extras) != observed
+
+
+def file_stamps(task, extras):
+    """Cheap refresh between full verification points. Do not hash a video on every UI poll."""
+    root = Path(task["workdir"])
+    stamps = {}
+    for name in dict.fromkeys([*task["contract"]["inputs"], *task.get("snapshot", {})]):
+        try:
+            stat = artifact_path(root, name, extras).stat()
+            stamps[name] = [stat.st_size, stat.st_mtime_ns]
+        except (ValueError, OSError):
+            stamps[name] = None
+    return stamps
 
 
 def host_steps(binding: dict):

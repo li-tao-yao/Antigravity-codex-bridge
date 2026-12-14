@@ -276,6 +276,166 @@ class TeamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.team.handle(dict(action="deliver",revision=view["revision"],presentation="stale"))
 
+    def test_continue_collects_corrections_and_verified_gemini_findings(self):
+        self.team.handle(dict(self.brief("write"), history=[], context="为审稿人解释压力单位"))
+        self.append("USER_INPUT", "把压力改成 kPa，之前的 MPa 作废。")
+        self.append("PLANNER_RESPONSE", "已核对图表。图三仍是旧单位。无关的对话不需要发送。")
+        self.append("USER_INPUT", "接着修复这些问题")
+        view = self.send("iterate", history=[0,3], findings=[{"step":4, "quote":"图三仍是旧单位。"}],
+                         context="图表已复算，需核对回信里的单位", draft="修订稿", feedback="复查这处变化",
+                         checks=["已用原始数据复算"], decisions={"declined":["保留原摘要，符合篇幅要求"]})
+        packet = json.loads(self.calls[-1][1].prompt.splitlines()[-1])
+        brief = packet["brief"]
+        self.assertEqual(list(brief["user_words"]), ["U0","U2","U3","U5"])
+        self.assertIn("MPa 作废", brief["user_words"]["U3"])
+        self.assertEqual(brief["prior_findings"], [{"step":4, "quote":"图三仍是旧单位。"}])
+        self.assertNotIn("无关的对话",str(packet))
+        self.assertEqual(view["shared_brief"]["context"],brief["context"])
+        self.assertEqual(packet["handoff"]["latest_user_step"],"U5")
+        self.assertEqual(packet["handoff"]["gemini_checks"],["已用原始数据复算"])
+        self.assertEqual(packet["handoff"]["previous_gpt"]["checks"],["checked sum"])
+        self.assertEqual(packet["decisions"]["declined"],["保留原摘要，符合篇幅要求"])
+        self.assertEqual(view["stage"],"complete")
+        self.assertFalse(view["can_iterate"])
+        self.assertNotIn("才 iterate",view["next"])
+        self.assertEqual(len(self.calls),2)
+
+    def test_intermediate_user_turn_cannot_disappear_behind_continue(self):
+        self.team.handle(self.brief())
+        self.append("USER_INPUT","样本改成 144，旧表作废。")
+        self.append("USER_INPUT","继续。")
+        self.send("iterate",feedback="验证统计量")
+        self.assertIn("样本改成 144",self.calls[-1][1].prompt)
+        self.assertEqual(len(self.calls),2)
+
+    def test_intermediate_local_only_is_checked_before_dispatch(self):
+        self.team.handle(self.brief())
+        self.append("USER_INPUT","这段内容不要发给 GPT，仅限本地处理。")
+        self.append("USER_INPUT","继续。")
+        before = self.team.path.read_bytes()
+        with self.assertRaises(tc.PrivateMaterial):
+            self.send("iterate",feedback="复查")
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(before,self.team.path.read_bytes())
+        # The user has moved to a new turn. Status can offer a fresh task, but the
+        # previous one must close locally and must never make another call.
+        self.send("deliver",presentation="仅交付第一版")
+        self.assertEqual(tc.read_json(self.team.path)["stage"],"complete")
+        self.assertEqual(len(self.calls),1)
+
+    def test_same_turn_findings_and_ledger_refresh_and_declines_survive_third_round(self):
+        log = self.art / "memory_ledger.md"
+        log.write_text("## 决定\n原方案\n## 背景\n不转发其他章节", encoding="utf8")
+        self.team.handle(dict(self.brief(),max_rounds=3,ledger_sections=["L1"]))
+        log.write_text("## 决定\n方案更新\n## 背景\n不转发其他章节", encoding="utf8")
+        with self.assertRaises(ValueError):
+            self.send("iterate",feedback="再看",findings=[{"step":1,"quote":"并不存在的证据"}])
+        with self.assertRaises(ValueError):
+            self.send("iterate",feedback="再看",history=[999])
+        self.send("iterate",feedback="改标题",decisions={"declined":["图例符合规范，保留"]})
+        self.assertIn("方案更新", self.calls[1][1].prompt)
+        self.assertNotIn("原方案", self.calls[1][1].prompt)
+        self.assertNotIn("不转发其他章节", self.calls[1][1].prompt)
+        log.write_text("## 其他\n同编号不同资料", encoding="utf8")
+        self.send("iterate",feedback="验证导出")
+        packet = json.loads(self.calls[2][1].prompt.splitlines()[-1])
+        self.assertNotIn("同编号不同资料", str(packet))
+        self.assertIn("图例符合规范", str(packet["handoff"]["earlier_decisions"]))
+        self.assertEqual(len(self.calls),3)
+        with self.assertRaises(ValueError):
+            self.send("iterate",feedback="继续")
+        self.assertEqual(len(self.calls),3)
+
+    def test_decline_is_final_without_an_extra_review_and_preview_uses_selected_draft(self):
+        self.bad_report = {"ready":False, "summary":"建议调整", "important":["图例可能需要移动"]}
+        self.team.handle(dict(self.brief("write"),draft="第一版正文"))
+        self.send("iterate",draft="第二版正文",feedback="核对缩放后的效果")
+        done = self.send("deliver",presentation="沿用第一版",selected_round=1,
+                         decisions={"declined":["实测图例不遮挡，保留"]},checks=["实测投影尺寸"])
+        self.assertEqual(done["outcome"],"delivered")
+        self.assertEqual(server._artifact_preview(done["task_id"])["text"],"第一版正文")
+        self.assertEqual(len(self.calls),2)
+        self.assertEqual(done["history"][0]["important"],["图例可能需要移动"])
+
+    def test_public_board_tracks_changed_inputs_and_moved_outputs_without_reopening(self):
+        source,output=self.root/"input.txt",self.root/"report.txt"
+        source.write_text("sample","utf8")
+        output.write_text("v1","utf8")
+        self.team.handle(dict(self.brief(),inputs=[source.name],outputs=[output.name]))
+        done=self.send("deliver",presentation="第一版",checks=["计算通过"])
+        self.assertEqual(done["outcome"],"delivered")
+        self.assertEqual(server.recent_workflows(Path(self.state))[0]["outcome"],"delivered")
+        source.write_text("updated sample","utf8")
+        self.assertTrue(self.team.status()["files_changed"])
+        self.assertEqual(server.recent_workflows(Path(self.state))[0]["outcome"],"attention")
+        output.rename(self.root/"moved.txt")
+        self.assertIn("变更",server.recent_workflows(Path(self.state))[0]["problem"])
+        self.assertEqual(self.team.status()["stage"],"complete")
+        self.assertEqual(len(self.calls),1)
+
+    def test_polished_current_output_delivers_with_checks_and_warns_without(self):
+        output = self.root / "ui.html"
+        output.write_text("v1", "utf8")
+        self.team.handle(dict(self.brief(), outputs=[output.name]))
+        output.write_text("v1 polished by Gemini", "utf8")
+        done = self.send("deliver", presentation="已微调配色并复测", checks=["浏览器实测布局与交互正常"])
+        self.assertEqual(done["outcome"], "delivered")
+        self.assertEqual(done["remaining"], [])
+
+        output.write_text("v2", "utf8")
+        self.append("USER_INPUT", "再做一轮")
+        self.team.handle(dict(self.brief(), outputs=[output.name]))
+        output.write_text("v2 edited without check", "utf8")
+        warned = self.send("deliver", presentation="尚未复测", checks=[])
+        self.assertEqual(warned["outcome"], "attention")
+        self.assertTrue(any("实测记录后有变化" in item for item in warned["remaining"]))
+
+    def test_extra_outputs_have_stable_scope_version_and_preview(self):
+        sibling, new = self.base/"图表", self.base/"later"
+        sibling.mkdir()
+        new.mkdir()
+        def bind(paths):
+            tc.bind_host(dict(self.payload,workspacePaths=list(map(str,paths))))
+            self.team=team.Collaboration(self.args,cb)
+        def build(**kwargs):
+            result = self.fake_codex(**kwargs)
+            (sibling/"report.txt").write_text("附加目录"+str(len(self.calls)),"utf8")
+            return result
+        (self.root/"report.txt").write_text("主目录","utf8")
+        bind([self.root,sibling])
+        with patch.object(cb,"execute_codex_turn",side_effect=build):
+            initial=self.team.handle(dict(self.brief(),outputs=["report.txt"]))
+            bind([self.root,new,sibling])
+            revised=self.send("iterate",feedback="完善表格")
+        self.assertEqual(self.calls[-1][1].add_dir,[str(sibling)])
+        self.assertIn("@1/report.txt",initial["outputs"])
+        self.assertEqual(revised["history"][1]["snapshot"]["@1/report.txt"],
+                         tc.file_digests(sibling,["report.txt"])["report.txt"])
+        self.assertNotEqual(revised["history"][0]["snapshot"]["@1/report.txt"],
+                            revised["history"][1]["snapshot"]["@1/report.txt"])
+        self.assertEqual(Path(initial["history"][0]["copies"]["@1/report.txt"]).read_text("utf8"), "附加目录1")
+        done=self.send("deliver",presentation="第二版",checks=["已实测"])
+        self.assertEqual(set(server._artifact_preview(done["task_id"])["files"]),
+                         {str(self.root/"report.txt"), str(sibling/"report.txt")})
+        (sibling/".codex-bridge-local-only").touch()
+        self.assertEqual(server._artifact_preview(done["task_id"])["files"],[str(self.root/"report.txt")])
+        self.assertEqual(server.recent_workflows(Path(self.state))[0]["outcome"],"attention")
+
+    def test_unbound_secondary_output_warns_but_never_prevents_delivery(self):
+        other = self.base/"第二目录"
+        other.mkdir()
+        tc.bind_host(dict(self.payload,workspacePaths=[str(self.root),str(other)]))
+        self.team=team.Collaboration(self.args,cb)
+        (other/"value.csv").write_text("sample",encoding="utf8")
+        self.team.handle(dict(self.brief(),outputs=["@1/value.csv"]))
+        tc.bind_host(self.payload)
+        self.team=team.Collaboration(self.args,cb)
+        done = self.send("deliver", presentation="只交付可核对的结果", checks=["复算"])
+        self.assertEqual(done["stage"], "complete")
+        self.assertEqual(done["outcome"],"attention")
+        self.assertFalse(server._artifact_preview(done["task_id"])["files"])
+        self.assertEqual(len(self.calls),1)
+
     def test_dashboard_end_request_stops_dispatch_and_allows_delivery(self):
         view=self.team.handle(self.brief())
         item=server.recent_workflows(Path(self.state))[0]

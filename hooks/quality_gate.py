@@ -655,7 +655,7 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
     note = (f"[codex-bridge v5] {step} 当前 conversation={cid}，workdir={root}。"
             f"请遵守 {SCRIPTS_DIR.parent / 'SKILL.md'}。首选 codex-bridge_monitor 的 codex_bridge_team。"
             "外层只传 conversation、workdir、wait_seconds、request_json。action、mode、models 等全部写在 request_json 字符串里面。"
-            "start 直接提交初稿或设计，iterate 续做，deliver 交付。只用一个 GPT 会话。"
+            "start 直接给背景、初稿或设计及最需要核对的疑点。iterate 交代实测和取舍，deliver 交付。只用一个 GPT 会话。"
             "未派工时立即告诉用户卡在哪里和下一步，不要声称 GPT 已参与。"
             "运行中用 codex_bridge_team_status 等待 45 秒，禁止重复派工。"
             "本轮涉及原稿、关键代码或配置时先向用户说明。不要在工作区或父目录创建记忆占位文件。以成果和实测为主。")
