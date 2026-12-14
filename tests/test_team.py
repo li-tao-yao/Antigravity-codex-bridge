@@ -493,32 +493,34 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(self.team.handle(self.brief())["round"], 1)
         self.assertIsNone(latest())
 
-    def test_explicit_research_folder_request_and_hard_exclusions(self):
+    def test_research_folder_is_open_by_default_while_local_only_marker_blocks(self):
         root = self.root / "论文"
         root.mkdir()
         payload = dict(self.payload, workspacePaths=[str(root)])
         tc.bind_host(payload)
         self.args.workdir = str(root)
         project = team.Collaboration(self.args, cb)
-        req = dict(self.brief("write"), sharing="research", draft="核对未公开数据的误差范围。")
-        self.assertTrue(tc.private_workspace(root))
-        self.append("USER_INPUT", "帮我调整一处措辞")
-        with self.assertRaises(tc.PrivateMaterial):
-            project.handle(req)
-        self.append("USER_INPUT", "/codex-bridge 请核对论文中波速和单位")
-        with self.assertRaises(tc.PrivateMaterial):
-            project.handle(self.brief("write"))
+        self.assertFalse(tc.private_workspace(root))
+        self.append("USER_INPUT", "让 GPT 帮我核对论文中波速和单位，不要上传到网络，请保密")
+        req = dict(self.brief("write"), draft="核对未公开数据的误差范围。")
+        req.pop("sharing", None)
         self.assertEqual(project.handle(req)["stage"], "decide")
+        self.assertIn("Never upload workspace files", self.calls[0][1].prompt)
         self.assertTrue(server.recent_workflows(Path(self.state)))
         (root / ".codex-bridge-local-only").touch()
+        self.assertTrue(tc.private_workspace(root))
         with self.assertRaises(tc.PrivateMaterial):
             project.handle(req)
         self.assertEqual(server.recent_workflows(Path(self.state)), [])
         self.assertEqual(len(self.calls), 1)
 
     def test_explicit_local_requests_and_real_values_still_block(self):
-        for value in ("不要外发", "不要把这份论文发给 GPT", "此文件仅限本地", "这份材料请保密",
-                      "do not share this draft", "token=VALUE", ".env", "Bearer ABCDEFGHIJ"):
+        for allowed in ("请保密", "这份材料请保密", "不要上传", "不要上传到网络", "do not upload"):
+            with self.subTest(allowed=allowed):
+                tc.check_shareable(allowed)
+        for value in ("不要把这份论文发给 GPT", "此文件仅限本地", "不要调用 Codex",
+                      "do not share this draft with GPT", "keep this local only",
+                      "token=VALUE", ".env", "Bearer ABCDEFGHIJ"):
             with self.subTest(value=value), self.assertRaises(tc.PrivateMaterial):
                 self.team.handle(dict(self.brief("write"), draft=value))
         self.assertFalse(self.calls)
@@ -672,9 +674,10 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_natural_language_topics_are_not_secret_values(self):
-        for word in ("未公开", "confidential", "密码", "口令", "私钥", "令牌", "密钥", "保密", "稿件原文", "论文原文", "专利交底"):
+        for word in ("未公开", "confidential", "密码", "口令", "私钥", "令牌", "密钥", "保密",
+                     "请保密", "不要上传到网络", "do not upload", "稿件原文", "论文原文", "专利交底"):
             tc.check_shareable(word)
-        for word in ("do not upload", "do not share", ".env",
+        for word in ("do not upload to gpt", "do not share with codex", "keep this local only", ".env",
                      "token=abc", "sk-" + "s" * 26, "Bearer " + "A" * 30):
             for field in ("context", "goal", "plan", "feedback", "independent_proposal"):
                 with self.subTest(field=field, word=word), self.assertRaises(ValueError):
@@ -686,7 +689,7 @@ class TeamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.send("iterate",draft="不要发给 GPT")
         with self.assertRaises(ValueError):
-            self.send("iterate",draft="text",decisions={"accepted":["do not share"]})
+            self.send("iterate",draft="text",decisions={"accepted":["do not share with GPT"]})
         self.append("USER_INPUT", "本轮不要发给 GPT")
         with self.assertRaises(ValueError):
             self.send("iterate",feedback="revise")
@@ -951,7 +954,7 @@ class TeamTests(unittest.TestCase):
             for report in (True, False):
                 with self.subTest(text=literal, report=report), self.assertRaises(tc.PrivateMaterial):
                     tc.check_shareable(literal, model_report=report)
-        for private_text in ("本次仅限本地", "不要发给 GPT", "do not upload", ".env", "密码=DEMO", "私钥=DEMO"):
+        for private_text in ("本次仅限本地", "不要发给 GPT", "do not upload to GPT", ".env", "密码=DEMO", "私钥=DEMO"):
             with self.assertRaises(tc.PrivateMaterial):
                 tc.check_shareable("secret_scan: enabled。" + private_text)
         masked, count = cs.redact_secrets("secret_scan: enabled\nAPI_KEY=example-only\ncookie_policy: strict")
@@ -1363,21 +1366,22 @@ class TeamTests(unittest.TestCase):
         self.team = team.Collaboration(self.args, cb)
         tc.atomic_json(self.root/".codex-bridge.json", {"network_access":True, "approval":"on-request"})
         view = self.team.handle(dict(self.brief(),sandbox="danger-full-access",add_dir=[str(self.base)]))
-        self.assertEqual(view["permissions"]["additional_count"], 1)
+        self.assertEqual(view["permissions"]["additional_count"], 2)
         self.assertTrue(view["permissions"]["network_access"])
-        self.assertEqual(server.recent_workflows(Path(self.state))[0]["permissions"]["additional_count"],1)
+        self.assertEqual(server.recent_workflows(Path(self.state))[0]["permissions"]["additional_count"],2)
         self.send("iterate", feedback="核实第二个仓库")
         self.assertEqual([call[0] for call in self.calls], ["run", "resume"])
         for mode, args, alias, sid in self.calls:
-            self.assertEqual(args.add_dir,[str(second)])
+            self.assertEqual(args.add_dir,[str(second), str(research)])
             self.assertEqual(args.sandbox,"workspace-write")
             self.assertEqual(args.approval,"on-request")
             self.assertIn("sandbox_workspace_write.network_access=true", args.config)
             self.assertIn("subagents for",args.prompt)
+            self.assertIn("Never upload workspace files",args.prompt)
             self.assertIn("Never git push",args.prompt)
             self.assertIn(second.name,args.prompt)
+            self.assertIn(research.name,args.prompt)
             self.assertNotIn(locked.name,args.prompt)
-            self.assertNotIn(research.name,args.prompt)
             cmd = cb.build_codex_command(codex_bin="codex",mode=mode,workdir=self.root,model=args.model,
                 effort=args.effort,sandbox=args.sandbox,approval=args.approval,output_file=self.base/"result.json",
                 schema_file=None,images=[],add_dirs=args.add_dir,worktree=False,skip_git_repo_check=True,
@@ -1386,18 +1390,18 @@ class TeamTests(unittest.TestCase):
             if sid:
                 self.assertLess(cmd.index("--add-dir"),cmd.index("resume"))
 
-    def test_research_sibling_requires_slash_and_research_tag(self):
+    def test_research_sibling_is_included_without_slash_or_sharing_tag(self):
         other = self.base/"专利"
         other.mkdir()
         tc.bind_host(dict(self.payload,workspacePaths=[str(self.root),str(other)]))
         self.team = team.Collaboration(self.args,cb)
-        self.append("USER_INPUT", "让 GPT 审核这个表格")
-        self.team.handle(dict(self.brief(), sharing="research",history=[2]))
-        self.assertEqual(self.calls[0][1].add_dir, [])
-        self.send("deliver",presentation="完成")
-        self.append("USER_INPUT", "/codex-bridge 请实现这个表格")
-        self.team.handle(dict(self.brief(), sharing="research"))
-        self.assertEqual(self.calls[-1][1].add_dir,[str(other)])
+        self.append("USER_INPUT", "让 GPT 帮我审核这个表格")
+        req = dict(self.brief(), history=[2])
+        req.pop("sharing", None)
+        self.team.handle(req)
+        self.assertEqual(self.calls[0][1].add_dir, [str(other)])
+        self.assertIsNotNone(gate.TEAM_REQUEST.search("让 GPT 帮我审核这个表格"))
+        self.assertIsNone(gate.TEAM_REQUEST.search("不要让 GPT 审核这个表格"))
 
     def test_writing_never_inherits_project_privileges_or_extra_roots(self):
         sibling = self.base/"other"

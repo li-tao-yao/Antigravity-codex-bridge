@@ -118,7 +118,10 @@ class McpServerUnitTests(unittest.TestCase):
             add("c" * 24, 9, route="build", stage="audit", inflight={"phase": "audit"})
             add("d" * 24, 10, stage="paused", problem="p" * 280, last_result={
                 "blocking_issues": [{"issue": "overflow"}], "advisory_notes": ["one", "two"]})
-            add("e" * 24, 11, workdir=str(root / "论文"), problem="private-content")
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / ".codex-bridge-local-only").touch()
+            add("e" * 24, 11, workdir=str(locked), problem="private-content")
             add("invalid", 12)
             add("g" * 24, 13)
             broken = base / ("0" * 24)
@@ -224,14 +227,22 @@ class McpServerUnitTests(unittest.TestCase):
             (folder / f"{key}.json").write_text(json.dumps(task), encoding="utf8")
             row = {"call_id": "c2", "alias": f"team-{key}-planner",
                    "workdir": str(root), "workflow": {"owner_key": owner}}
-            restricted = dict(row, workdir=str(root / "论文"), prompt_preview="never show this")
-            snapshot = {"active_calls": [], "recent_calls": [row, restricted]}
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / ".codex-bridge-local-only").touch()
+            research = root / "论文"
+            research.mkdir()
+            restricted = dict(row, workdir=str(locked), prompt_preview="never show this")
+            research_row = dict(row, call_id="c3", workdir=str(research), prompt_preview="visible research")
+            snapshot = {"active_calls": [], "recent_calls": [row, research_row, restricted]}
             with mock.patch.object(srv, "read_json", wraps=srv.read_json) as reads:
                 srv.annotate_calls(snapshot, root)
             self.assertEqual({item.args[0].parent for item in reads.call_args_list}, {folder})
             self.assertEqual(row["workflow"]["round"], 2)
             self.assertEqual(row["workflow"]["selection_reason"], "Arithmetic")
             self.assertEqual(row["workflow"]["recorded_stage"], "complete")
+            self.assertEqual(research_row["workdir"], str(research))
+            self.assertEqual(research_row["prompt_preview"], "visible research")
             self.assertNotIn("workflow", restricted)
             self.assertNotIn("prompt_preview", restricted)
             self.assertNotIn("workdir", restricted)

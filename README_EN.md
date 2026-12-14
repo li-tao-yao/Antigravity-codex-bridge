@@ -21,7 +21,7 @@ Multi-agent setups often burn time on pre-flight committees, plan voting, and mo
 - **One session, crisp finish**: Each task reuses a single resumable Codex session, typically finishing in **1–2 rounds** (hard cap: **3 rounds**), and can deliver early whenever the result is ready.
 - **Automatic latest flagship & dynamic effort**: `building` dynamically resolves the newest GPT flagship from your local Codex model catalog (minimum `high`, scaling up to `xhigh` / `max` / `ultra` / `persistent` for complex tasks). Gemini selects the reviewer model and effort per task.
 - **High-clarity visual monitor**: Ships zero-dependency single-file MCP Apps views — **Codex Status** (right sidebar) and **Codex Monitor** (full dashboard) — putting model/effort, verified permissions, delivery summary, attention alerts, and accepted/declined decisions right at the top.
-- **Practical privacy guardrails**: Supports explicit `/antigravity-codex-bridge` opt-in for research folders (`sharing=research`), per-directory permission overrides, and multi-folder `--add-dir` context. Hard blocks target real credentials, private files, `.codex-bridge-local-only` markers, and explicit AI-targeted local-only instructions without false-blocking policy discussions.
+- **Open workflow with practical guardrails**: All bound folders (including research, manuscript, and patent folders) work out of the box via natural language or `/antigravity-codex-bridge`, with per-directory permission overrides and multi-folder `--add-dir` context. Prompts strictly prohibit uploading workspace content to external services or publishing, while hard blocks target real credentials, private files, manual `.codex-bridge-local-only` markers, and explicit AI-targeted opt-outs.
 
 ---
 
@@ -124,11 +124,11 @@ python scripts/install_global.py --mode skill --force
 - Sets `prune_generated_images` to `false` so generated image caches in `$CODEX_HOME/generated_images/` are preserved;
 - For a specific trusted engineering folder that requires local browser automation or external system tools, place `{"sandbox": "danger-full-access"}` in that folder's `.codex-bridge.json`; to disable network in a sensitive folder, set `{"network_access": false}`.
 
-### Privacy Safeguards
+### Safety Guardrails
 
-- Hard-blocks real credential assignments (`API_KEY=...`, `Bearer ...`, private keys), private filenames (`.env*`, `.pem`, `.key`, `credentials.json`), and directories containing `.codex-bridge-local-only`.
-- Protected research directories (`论文`, `专利`, `manuscripts`, `patents`) require explicit `/antigravity-codex-bridge` invocation (`sharing=research`).
-- Normal discussions about security policies, password validation, or quoted examples pass freely; only explicit local-only directives targeting the current dispatch or AI are blocked.
+- Hard-blocks real credential assignments (`API_KEY=...`, `Bearer ...`, private keys), private filenames (`.env*`, `.pem`, `.key`, `credentials.json`), and directories manually marked with `.codex-bridge-local-only`.
+- All bound workspaces (including research/manuscript/patent directories) are open by default for both natural-language requests and `/antigravity-codex-bridge`; place an empty `.codex-bridge-local-only` file in any folder you want to lock strictly local.
+- Prompts strictly forbid uploading workspace files/data to the internet or third-party services, `git push`, or publishing; general notes like "keep confidential" or "do not upload to the web" do not false-block Codex, and only explicit local-only or AI-targeted opt-outs (e.g. "do not send to GPT", "keep this local only") are blocked.
 
 ---
 

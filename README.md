@@ -21,7 +21,7 @@
 - **单会话、快收口**：每个任务只续用 1 个 Codex 会话，通常 **1–2 轮**、硬上限 **3 轮**，达标即可提前交付，绝不死循环消耗额度。
 - **自动跟进最新 GPT 旗舰 + 按难度动态选档**：技术实施自动从本机 Codex 模型目录解析当前最新旗舰（最低 `high`，可随复杂度动态升档至 `xhigh` / `max` / `ultra` / `persistent`）；审阅模型与思考强度由 Gemini 按任务难度自主选择。
 - **高区分度可视化状态看板**：配套零依赖单文件 MCP Apps 面板——右侧边栏 **Codex Status** 与全屏 **Codex Monitor**，半秒看清状态、模型/档位、实际权限、核心结论、待关注风险与双方取舍。
-- **安全可控且不误拦日常工作**：支持科研目录 `/antigravity-codex-bridge` 主动授权、按目录分级配置联网或完全本地访问、同会话多绑定目录自动协作；硬拦截聚焦真实凭据、私密文件与明确本地禁令，不再误伤正常规则讨论。
+- **高效开放且守住底线**：默认开放所有已绑定目录（含论文、专利等科研目录），自然语言或 `/antigravity-codex-bridge` 均可直接调用，并支持按目录分级配置权限与同会话多目录协作；同时严格约束禁止上传文件至网络/第三方或擅自发布，硬拦截聚焦真实凭据、私密文件与手动 `.codex-bridge-local-only` 标记，不再误伤日常科研工作。
 
 ---
 
@@ -134,11 +134,11 @@ python scripts/install_global.py --mode skill --force
 - 将 `prune_generated_images` 设为 `false` 可保留 `$CODEX_HOME/generated_images/` 中生成的图片缓存（若只需省磁盘空间，可按需改为 `true`）；
 - 若某个可信研发项目确需本机浏览器或跨盘工具链，可在该项目目录单独放置 `.codex-bridge.json` 写入 `{"sandbox": "danger-full-access"}`；若某个敏感目录不想联网，放 `{"network_access": false}` 即可单独关闭。
 
-### 2. 隐私与防误拦机制
+### 2. 安全边界与防误拦机制
 
-- **硬防线**：始终拦截真实凭据/密钥赋值（`API_KEY=...`、`Bearer ...`、私钥块）、私密文件（`.env*`、`.pem`、`.key`、`credentials.json`）以及带 `.codex-bridge-local-only` 标记的本地专用目录。
-- **科研目录按需授权**：位于 `论文`、`专利`、`manuscripts`、`patents` 等目录时，普通聊天不会外发；只有用户主动输入 `/antigravity-codex-bridge` 时，Gemini 才会附带 `sharing=research` 派工。
-- **自然语言零误伤**：日常讨论“保密规则”“禁止上传原图”“密码校验”或引号内举例均可正常协作；只有明确针对本次对话/AI 的发送禁令（例如独立写一句“本次仅限本地”或“这段不要发给 GPT”）才会被拦截，并在看板提示未派工原因（不泄露原话）。
+- **硬防线**：始终拦截真实凭据/密钥赋值（`API_KEY=...`、`Bearer ...`、私钥块）、私密文件（`.env*`、`.pem`、`.key`、`credentials.json`）以及手动放置了 `.codex-bridge-local-only` 标记的本地专用目录。
+- **科研与日常目录默认开放**：不再按 `论文`、`专利`、`manuscripts`、`patents` 等目录名设卡；无论使用 `/antigravity-codex-bridge` 还是自然语言（如“让 GPT 帮我审一下”），均可直接协作并自动带入同会话多目录。若某个特定目录确实不想调用 Codex，放一个空的 `.codex-bridge-local-only` 文件即可锁定。
+- **严禁网络上传与零误伤**：系统提示词明确禁止 GPT 将工作区文件、稿件或数据上传至网络/第三方或执行 `git push`/公开发布；日常提到的“请保密”“不要上传到网络”“密码校验”均不会误拦 Codex，仅拦截明确针对 AI 的禁令（如独立写明“本次仅限本地”或“不要发给 GPT”）。
 
 ### 3. 常用环境变量
 

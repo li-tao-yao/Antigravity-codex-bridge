@@ -63,7 +63,8 @@ from team_context import (atomic_json, bind_host, conversation_dir, digest, mate
 TEAM_REQUEST = re.compile(
     r"/(?:antigravity-)?codex-bridge\b|"
     r"\[(?:antigravity-)?codex-bridge\]\\?\(slashCommand;(?:antigravity-)?codex-bridge\\?\)|"
-    r"双模型(?:协作|讨论|互审|审核)|(?:让|交给|请)\s*(?:GPT|Codex)\s*(?:审|实现|执行|检查)",
+    r"双模型(?:协作|讨论|互审|审核)|"
+    r"(?<!不要)(?<!别)(?<!无需)(?<!不用)(?:让|交给|请|叫|用|调用)\s*(?:GPT|Codex)(?:\s*帮(?:我|忙))?\s*(?:来|去|再)?(?:审|实现|执行|检查|核对|核查|看|改|写|做|画|跑|处理|分析|优化|协作)",
     re.I,
 )
 
@@ -616,9 +617,8 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
     active = task.get("stage") in {"working", "decide", "interrupted"}
     if not active and not explicit and not task:
         return {} if Path(binding["transcript"]).is_file() else None
-    research = explicit_research_request(message) or (active and task.get("research") is True)
-    shareable = [root for root in binding["roots"] if not private_workspace(Path(root), research=research)]
-    if not shareable or (active and task.get("workdir") and private_workspace(Path(task["workdir"]), research=research)):
+    shareable = [root for root in binding["roots"] if not private_workspace(Path(root))]
+    if not shareable or (active and task.get("workdir") and private_workspace(Path(task["workdir"]))):
         if stopping or not explicit or payload.get("invocationNum"):
             return {}
         preflight(folder, "workspace")
@@ -669,12 +669,10 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
             "未派工时立即告诉用户卡在哪里和下一步，不要声称 GPT 已参与。"
             "运行中用 codex_bridge_team_status 等待 45 秒，禁止重复派工。"
             "本轮涉及原稿、关键代码或配置时先向用户说明。不要在工作区或父目录创建记忆占位文件。以成果和实测为主。")
-    if research and any(private_workspace(Path(root)) for root in shareable):
-        note += " 用户主动发起科研协作，start 时用 sharing=research，仅传本任务相关材料。"
     if len(shareable) > 1:
         note += " 可用绑定目录：" + "、".join(shareable) + "。按实际项目选择 workdir，实施时自动带入同会话的可用目录。"
     if len(shareable) != len(binding["roots"]):
-        note += " 已排除受保护目录，勿将其中内容转交 GPT。"
+        note += " 已排除本地专用目录（.codex-bridge-local-only），勿将其中内容转交 GPT。"
     return {"injectSteps": [{"systemMessage": {"systemMessage": note}}]}
 
 

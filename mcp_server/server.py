@@ -68,9 +68,9 @@ RESOURCES: list[dict[str, Any]] = [
 # the model list as well as in the tool schema, without sending any task data.
 REQUEST_HINT = (
     'action 放在 request_json 字符串内部。写作示例 '
-    '{"action":"start","mode":"writing","sharing":"research","goal":"核对数字",'
-    '"draft":"实际初稿","models":{"review_model":"具体型号","review_effort":"medium"}}。'
-    '实施用 mode=building、design 和 models.work_effort。'
+    '{"action":"start","mode":"writing","goal":"核对数字",'
+    '"draft":"实际初稿","models":{"review_model":"具体型号","review_effort":"high"}}。'
+    '实施用 mode=building、design 和 models.work_effort（sharing 可选）。'
     '交付用 {"action":"deliver","revision":"最新值","presentation":"交付说明","draft":"写作最终成稿",'
     '"checks":["实际核对内容"],"resolution":"重要问题如何处理及依据","remaining":[]}，未解决的问题应列入 remaining。'
     'context 简述背景、已做的事和依据。确有实质改进才 iterate，加 revision、feedback 或 draft，'

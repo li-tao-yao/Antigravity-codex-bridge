@@ -16,7 +16,6 @@ from bridge_core import resolve_telemetry_dir
 from context_sync import (CREDENTIAL_ASSIGNMENT, QUOTE_PAIRS, closed_example, public_setting_view,
                           redact_secrets, setting_view)
 
-PROTECTED_DIRS = {"论文", "专利", "manuscripts", "patents"}
 # Credentials and protected file names are inspected on the original, even in quotations.
 _PRIVATE_FILE = re.compile(r"(?<![\w.-])(?:\.env(?:\.[\w.-]+)?|(?:auth|credentials)\.json)(?![a-z0-9_.-])"
                            r"|(?<![a-z0-9_.-])(?:[\w-]+\.)*(?:[\w-]+)?\.(?:pem|pfx|key|p12)(?![a-z0-9_.-])", re.I)
@@ -25,28 +24,25 @@ _TOPIC = r"(?:(?:本次|本轮|本条|本段|本项目|本文件|这次|这轮|�
 _NEG = r"(?:不要|别|禁止|不得|不能|不可|不允许|请勿|勿)"
 _DEST = r"(?:GPT(?:[-\d.]+)?|ChatGPT|Codex|云端(?:AI)?|外部AI|其他AI|大模型)"
 _SEND = r"(?:外发|外传|上传|发给|发送给?|分享给?|转发给?|提交给?|发)"
-# Match a complete instruction or an AI-specific destination. Policy descriptions
-# and incidental security language are not decisions about this dispatch.
+# Match explicit local-only directives or AI-specific opt-outs. General confidentiality
+# or no-internet-upload instructions (e.g. "请保密", "不要上传到网络") do not block Codex.
 _LOCAL_CLAUSE = re.compile(
     rf"(?:请|务必)?(?:{_TOPIC})?(?:请|务必)?(?:"
     rf"(?:只|仅)(?:限|能|可|允许)?(?:在|于)?本地(?:处理|使用|查看|保存|运行|完成|分析)?"
-    rf"|{_NEG}(?:再|向外)?(?:外发|外传|上传|转发|分享)"
-    rf"|{_NEG}(?:把|将)?{_TOPIC}(?:外发|外传|上传|转发|分享)"
-    rf"|{_NEG}(?:把|将)?(?:[^，。！？；,\n]{{1,52}}?)?{_SEND}(?:到|至|给)?{_DEST}"
+    rf"|{_NEG}(?:把|将)?(?:[^，。！？；,\n]{{0,52}}?)?{_SEND}(?:到|至|给)?{_DEST}"
     rf"|{_NEG}(?:向|给){_DEST}(?:发送|提供|上传|转发|分享)(?:{_TOPIC})?"
-    rf"|{_NEG}(?:调用|使用|交给){_DEST}(?:处理|审核|审阅|协作)?"
-    rf"|(?:请|必须|需要)保密)(?:了|吧)?", re.I)
+    rf"|{_NEG}(?:调用|使用|交给){_DEST}(?:处理|审核|审阅|协作)?)(?:了|吧)?", re.I)
 _EN_LOCAL = re.compile(
     r"(?:please\s+)?(?:(?:do not|don't|never)\s+(?:share|send|upload|forward)"
     r"(?:\s+(?:it|(?:this|the|these|my|our)\s+(?:draft|files?|data|material|message|request|text)))?"
-    r"(?:\s+(?:to|with)\s+(?:the\s+)?(?:chatgpt|gpt|codex|cloud|ai))?"
-    r"|(?:keep (?:this|it|this task) )?local(?: only)?)", re.I)
+    r"\s+(?:to|with)\s+(?:the\s+)?(?:chatgpt|gpt|codex|cloud|ai)"
+    r"|(?:keep (?:this|it|this task) )?local(?:\s+only)?)", re.I)
 
 
 def local_instruction(text: str) -> bool:
     # Check string leaves only. Parsing their enclosing JSON as natural language
     # would both re-interpret examples and hide direct instructions inside quotes.
-    if not re.search(r"本地|保密|不要|别|禁止|不得|不能|不可|不允许|勿|share|send|upload|forward|local", text, re.I):
+    if not re.search(r"本地|不要|别|禁止|不得|不能|不可|不允许|勿|share|send|upload|forward|local", text, re.I):
         return False
     plain = BRIDGE_COMMAND.sub("", _EXAMPLE_SPANS.sub("示例", text))
     for clause in re.split(r"[，。！？；：,;:!?\r\n]+|[.](?=\s|$)", plain):
@@ -101,11 +97,10 @@ def preflight(folder: Path, code: str) -> None:
 
 
 def private_workspace(root: Path, *, research=False) -> bool:
+    del research  # Kept for signature compatibility; research folders are open by default.
     for p in (root, *root.parents):
         name = p.name.casefold()
         if (p / ".codex-bridge-local-only").exists() or name in {".ssh", ".aws", ".codex", ".gemini"}:
-            return True
-        if not research and (name in PROTECTED_DIRS or re.search(r"(?:^|[_ -])patents?(?:$|[_ -])", name)):
             return True
     return False
 
@@ -560,9 +555,7 @@ def relative_file(root: Path, raw: str) -> Path:
     if any(p.casefold() in {".git", ".aws", ".ssh", ".codex-bridge", ".gemini", ".codex", ".engramory-memory"}
            or p.casefold().startswith(".env") for p in Path(raw).parts):
         raise ValueError("This path is reserved for private state.")
-    # A permitted research root may contain work files, never a nested local-only folder.
-    named_root = private_workspace(root) and not private_workspace(root, research=True)
-    if private_workspace(path.parent, research=named_root) or re.search(r"\.(?:pem|pfx|key|p12)$|(?:auth|credentials)\.json$", raw, re.I):
+    if private_workspace(path.parent) or re.search(r"\.(?:pem|pfx|key|p12)$|(?:auth|credentials)\.json$", raw, re.I):
         raise ValueError("Private inputs cannot be delegated.")
     return path
 
