@@ -14,7 +14,7 @@ from bridge_core import (CatalogUnavailable, FLAGSHIP_POLICIES, diff_workspace_s
                          read_codex_models_catalog, select_model, snapshot_workspace)
 from context_sync import acknowledge_board_actions
 from team_context import (PrivateMaterial, additional_roots, artifact_path, atomic_json, available_notes,
-                          bound_outputs, check_shareable, file_stamps, mask_report_text,
+                          bound_outputs, check_shareable, delivery_outputs, file_stamps, mask_report_text, temporary_files, tracked_files,
                           context_candidates, conversation_dir, digest, file_digests, material_changed,
                           private_workspace, explicit_research_request, preflight, standalone_brief, read_json, relative_file, requires_joint_review,
                           selected_findings, selected_requests, user_turns, verified_binding, visible_answers)
@@ -281,6 +281,34 @@ def clean_report(report: dict) -> dict:
     return checked_report(result, "collaboration")
 
 
+def issue_groups(task):
+    """Separate Gemini's list from carried GPT risks without changing older records."""
+    items = list(dict.fromkeys(task.get("remaining") or []))
+    if task.get("stage") != "complete" or task.get("auto_closed"):
+        return items, []
+    carried = task.get("carried_review")
+    if carried is None:
+        # 5.0.0 appended the review verbatim after Gemini's items.
+        history = task.get("history") or []
+        selected = task.get("selected_round") or len(history)
+        if not 1 <= selected <= len(history):
+            return items, []
+        previous = history[selected-1].get("important") or []
+        if (not previous or task.get("resolution") or (task.get("decisions") or {}).get("declined")
+                or items[-len(previous):] != previous):
+            return items, []
+        carried = previous
+    primary = [s for s in items if s not in carried]
+    if not primary:
+        return items, []
+    # Match only explicit issue IDs across the two lists. Similar prose is not proof of identity.
+    def identifier(text):
+        match = re.match(r"^\s*(P\d+[-－]\d+)(?![\w-])", text, re.I)
+        return match[1].upper().replace("－", "-") if match else None
+    known = {identifier(s) for s in primary} - {None}
+    return primary, [s for s in carried if s in items and identifier(s) not in known]
+
+
 def task_view(task: dict) -> dict:
     """Return work and choices, never raw user history or the underlying CLI session."""
     view = {k: task[k] for k in (
@@ -290,6 +318,10 @@ def task_view(task: dict) -> dict:
         "can_retry", "final_draft", "budget_version", "permissions", "handoffs", "handoff_warning",
         "monitor_warning", "next_exchange", "decision_reason") if k in task}
     stage = task["stage"]
+    if stage == "complete":
+        view["outputs"] = delivery_outputs(task)
+        main, carried = issue_groups(task)
+        view["remaining"] = main + carried
     view.update(next=NEXT[stage], running=bool(task.get("inflight")), dual_approved=False,
                 can_iterate=stage == "decide" and task["round"] < task["limit"] and not task.get("stop_requested"))
     if task.get("auto_closed"):
@@ -577,8 +609,9 @@ class Collaboration:
             view["user_steps"] = basic["user_steps"]
             view["prior_answer_steps"] = sorted(visible_answers(self.binding, latest))[-8:]
         try:
-            sources_changed = material_changed(self.root, task.get("contract", {}).get("inputs", {}))
-            files_changed = material_changed(self.root, task.get("snapshot", {}), extras=bound_outputs(task, self.binding))
+            sources, results = tracked_files(task)
+            sources_changed = material_changed(self.root, sources)
+            files_changed = material_changed(self.root, results, extras=bound_outputs(task, self.binding))
         except (OSError, ValueError):
             sources_changed, files_changed = True, False
         if files_changed or sources_changed:
@@ -793,11 +826,21 @@ class Collaboration:
         checks = handoff_texts(data, "checks")
         # Explicitly declined advice remains in history. Gemini owns the final decision.
         explained = isinstance(data.get("resolution"), str) and data["resolution"].strip()
+        carried = []
         if chosen.get("important") and not (explained or decisions_now.get("declined")):
-            issues = list(dict.fromkeys(issues + chosen["important"]))
+            carried = [item for item in chosen["important"] if item not in issues]
+            issues.extend(carried)
         if task.get("problem") and task["problem"] not in issues:
             issues.append(task["problem"])
         outputs = texts(data, "outputs") if "outputs" in data else chosen.get("outputs", task["outputs"])
+        sources = task["contract"]["inputs"]
+        if "temporary_files" in data:
+            ignored = set(texts(data, "temporary_files", optional=True)) & set([*sources, *outputs])
+        else:
+            ignored = temporary_files({**task, "stage": "complete", "outputs": outputs})
+        if "outputs" in data:
+            ignored.difference_update(outputs)  # Explicit final paths always win.
+        outputs = [n for n in outputs if n not in ignored]
         extras = bound_outputs(task, self.binding)
         if None in extras:
             # Never reopen a detached folder just to finish an existing task.
@@ -816,7 +859,7 @@ class Collaboration:
             elif data.get("verified") is False or not checks:
                 issues.append("本轮产物在实测记录后有变化，请核对当前文件。")
         try:
-            changed = material_changed(self.root, task["contract"]["inputs"])
+            changed = material_changed(self.root, {n: v for n, v in sources.items() if n not in ignored})
         except (OSError, ValueError):
             changed = True
         if changed:
@@ -829,6 +872,7 @@ class Collaboration:
         task.update(stage="complete", outcome=outcome, presentation=final, decisions=decisions_now,
                     decision_reason=data.get("reason") or "",
                     selected_round=selection, remaining=issues, resolution=data.get("resolution", ""),
+                    carried_review=carried, temporary_files=sorted(ignored),
                     checks=checks, outputs=outputs, snapshot=snapshots, inflight=None, last_request=signature,
                     final_draft=final_draft, auto_closed=False)
         task["file_stamps"] = file_stamps(task, extras)

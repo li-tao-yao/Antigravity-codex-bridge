@@ -1,5 +1,7 @@
 """Use only isolated destinations, even when checking the old --force behavior."""
+import json
 import os
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +18,29 @@ class InstallerSafety(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-I", "-B", str(INSTALLER), "--mode", mode,
                                "--target", str(dest), "--force"], capture_output=True)
         self.assertEqual(proc.returncode == 0, ok, proc.stderr.decode(errors="replace"))
+
+    def test_python3_launchers_preserve_hook_arguments_and_mcp_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            target=Path(td).resolve()/"plugin 含空格"
+            for portable in (True,False):
+                cmd=[sys.executable,"-I","-B",str(INSTALLER),"--target",str(target),"--force"]
+                subprocess.run(cmd+(["--portable-python3"] if portable else []),check=True,capture_output=True)
+                expected="python3" if portable else os.path.abspath(sys.executable) if os.name=="posix" else "python"
+                mcp=json.loads((target/"mcp_config.json").read_text("utf8"))["mcpServers"]["monitor"]
+                self.assertEqual(mcp["command"],expected)
+                self.assertEqual(mcp["args"][-1],"${PLUGIN_ROOT}/mcp_server/server.py")
+                events=json.loads((target/"hooks.json").read_text("utf8"))["codex-bridge-quality-gate"]
+                handlers=[h for entries in events.values() for entry in entries for h in entry.get("hooks",[entry])]
+                self.assertEqual(len(handlers),3)
+                self.assertEqual({shlex.split(h["command"])[-1] for h in handlers},
+                                 {"pre-tool-use","pre-invocation","stop"})
+                for h in handlers:
+                    self.assertEqual(shlex.split(h["command"])[:3],[expected,"./hooks/quality_gate.py","--event"])
+
+    def test_portable_export_requires_explicit_destination(self):
+        proc=subprocess.run([sys.executable,"-I","-B",str(INSTALLER),"--portable-python3"],capture_output=True)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertIn(b"--target",proc.stderr)
 
     def test_unknown_directory_is_never_cleared(self):
         for mode in ("plugin", "skill"):

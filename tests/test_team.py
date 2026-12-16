@@ -163,14 +163,22 @@ class TeamTests(unittest.TestCase):
         tc.bind_host(dict(self.payload,workspacePaths=[str(self.root),str(other)]))
         self.team = team.Collaboration(self.args,cb)
         another = team.Collaboration(SimpleNamespace(conversation=self.cid,workdir=str(other),state_dir=self.state),cb)
-        self.team.handle(self.brief("write"))
+        self.team.handle(dict(self.brief("write"),draft="FIRST_DRAFT_ONLY",context="PREVIOUS_SOURCE_ONLY"))
         with self.assertRaises(ValueError):
             another.handle(self.brief())
         self.send("deliver", presentation="first")
         another.handle(self.brief())
         self.assertEqual(self.calls[-1][0],"run")
         self.assertIsNone(self.calls[-1][-1])
-        self.assertNotIn(str(self.root),self.calls[-1][1].prompt)
+        # The host explicitly bound both folders. The shared root is permitted in
+        # --add-dir and the path legend, never as state carried over from the first task.
+        args=self.calls[-1][1]
+        self.assertEqual(args.add_dir,[str(self.root)])
+        self.assertNotIn("FIRST_DRAFT_ONLY",args.prompt)
+        self.assertNotIn("PREVIOUS_SOURCE_ONLY",args.prompt)
+        packet=json.loads(args.prompt.splitlines()[-1])
+        self.assertNotIn(str(self.root),json.dumps(packet,ensure_ascii=False).replace("\\\\","\\"))
+        self.assertFalse(packet["handoff"]["previous_gpt"])
 
     def test_malformed_report_cannot_be_presented_as_verified(self):
         self.bad_report={"summary":"invalid"}
@@ -676,6 +684,68 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(server._artifact_preview(done["task_id"])["text"],"第一版正文")
         self.assertEqual(len(self.calls),2)
         self.assertEqual(done["history"][0]["important"],["图例可能需要移动"])
+
+    def test_archived_audit_text_cleanup_does_not_mask_changes_to_results_or_evidence(self):
+        audit=self.root/"_r12_audit"
+        audit.mkdir()
+        notes=["_r12_audit/list.txt","_r12_audit/extract.txt"]
+        for n in notes+["data.csv","report.docx","raw.txt"]:
+            (self.root/n).write_text("base","utf8")
+        self.team.handle(dict(self.brief("write"),inputs=[notes[0],"data.csv","raw.txt"],
+                              outputs=[notes[1],"report.docx"]))
+        result=self.send("deliver",presentation="done",outputs=[notes[1],"report.docx"],checks="opened")
+        # Emulate a 5.0.0 receipt containing the obsolete text extracts.
+        record=tc.read_json(self.team.path)
+        record.pop("temporary_files",None)
+        record["file_stamps"].update({n:[4,(self.root/n).stat().st_mtime_ns] for n in notes})
+        tc.atomic_json(self.team.path,record)
+        audit.rename(self.root/"recycled")
+        view=server.recent_workflows(Path(self.state))[0]
+        self.assertEqual(view["outcome"],"delivered")
+        self.assertEqual(view["problem"],"")
+        self.assertEqual(view["outputs"],["report.docx"])
+        self.assertNotIn("files_changed",self.team.status())
+        self.assertEqual(server._artifact_preview(result["task_id"])["files"],[str(self.root/"report.docx")])
+        self.assertEqual(tc.read_json(self.team.path),record)
+        for name in ("raw.txt","data.csv","report.docx"):
+            (self.root/name).rename(self.root/(name+".bak"))
+        alert=server.recent_workflows(Path(self.state))[0]
+        self.assertEqual(alert["outcome"],"attention")
+        self.assertEqual(len(alert["additional_problems"]),2)
+        for name in ("raw.txt","data.csv","report.docx"):
+            self.assertIn(name,alert["problem"]+str(alert["additional_problems"]))
+
+    def test_explicit_intermediate_files_only_expire_after_delivery(self):
+        for n in ("evidence.txt","draft.txt","final.txt"):
+            (self.root/n).write_text("v1","utf8")
+        self.team.handle(dict(self.brief("write"),inputs=["evidence.txt"],outputs=["draft.txt","final.txt"]))
+        self.assertEqual(len(self.team.status()["outputs"]),2)
+        result=self.send("deliver",presentation="done",outputs=["final.txt"],checks="checked",
+                         temporary_files=["draft.txt","evidence.txt","final.txt"])
+        self.assertEqual(result["outputs"],["final.txt"])
+        for n in ("evidence.txt","draft.txt"):
+            (self.root/n).rename(self.root/(n+".bak"))
+        self.assertFalse(self.team.status().get("files_changed"))
+        current=self.root/"final.txt"
+        os.utime(current,(time.time(),time.time()+1))
+        self.assertEqual(server._studio_summary(tc.read_json(self.team.path))["problem"],"")
+        current.write_text("v2","utf8")
+        os.utime(current,(time.time(),time.time()+4))
+        self.assertIn("内容已变更",server._studio_summary(tc.read_json(self.team.path))["problem"])
+
+    def test_repeated_risk_numbers_are_grouped_and_other_review_findings_stay_visible(self):
+        self.bad_report=dict(summary="check",ready=False,important=["P0-1｜旧稿问题","P0-2｜其他问题"])
+        self.team.handle(self.brief("write"))
+        self.send("deliver",presentation="处理过",remaining=["P0-1（补证据）","待补材料"])
+        t=tc.read_json(self.team.path)
+        for legacy in (False,True):
+            if legacy:
+                t.pop("carried_review")
+            view=server._studio_summary(t)
+            self.assertEqual(view["remaining"],["P0-1（补证据）","待补材料"])
+            self.assertEqual(view["review_pending"],["P0-2｜其他问题"])
+            self.assertEqual(view["history"][-1]["important"],self.bad_report["important"])
+            self.assertEqual(view["outcome"],"attention")
 
     def test_public_board_tracks_changed_inputs_and_moved_outputs_without_reopening(self):
         source,output=self.root/"input.txt",self.root/"report.txt"
@@ -1982,11 +2052,56 @@ class TeamTests(unittest.TestCase):
             self.assertEqual(last["reason_code"],"timeout")
 
 
+    @unittest.skipUnless(os.name=="nt","Windows native parser")
+    def test_windows_native_hosts_parse_literal_here_string_without_launching_its_contents(self):
+        commands=["@'\nprint('codex exec')\n'@ | python -","codex exec sample","Write-Output '回信'"]
+        hosts=list(gate._powershell_candidates())
+        if not hosts:
+            self.skipTest("No installed PowerShell")
+        for exe in hosts:
+            with self.subTest(exe=exe),patch.object(gate,"_powershell_candidates",return_value=[exe]):
+                parsed=gate._parse_ps_layer(commands,4)
+                self.assertEqual(parsed[0][0]["words"],["python","-"])
+                self.assertEqual(parsed[2][0]["words"][-1],"回信")
+                self.assertEqual(gate._parse_ps_layer(commands[:1],4),parsed[:1])
+                with patch.object(gate,"_powershell_commands",side_effect=lambda cmd:parsed[commands.index(cmd)]):
+                    for line,expected in zip(commands,["allow","deny","allow"]):
+                        tool={"name":"run_command","args":{"CommandLine":line}}
+                        self.assertEqual(gate.evaluate_pre_tool_use(dict(self.payload,toolCall=tool))["decision"],expected)
+
+    def test_powershell_lookup_standard_path_runtime_legacy_and_no_project_search(self):
+        root=self.base
+        hosts=[root/"program/PowerShell/7/pwsh.exe",root/"bin/pwsh.exe",
+               root/".cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe",
+               root/"windows/System32/WindowsPowerShell/v1.0/powershell.exe"]
+        for f in hosts:
+            f.parent.mkdir(parents=True,exist_ok=True)
+            f.touch()
+        (root/"pwsh.exe").touch()
+        with patch.object(Path,"home",return_value=root),patch.object(Path,"cwd",return_value=root),patch.dict(
+                os.environ,ProgramFiles=str(root/"program"),SystemRoot=str(root/"windows")),patch.object(
+                os,"get_exec_path",return_value=["",".",str(root),str(root/"bin"),str(root/"bin")]):
+            for i in range(5):
+                self.assertEqual(list(gate._powershell_candidates()),hosts[i:])
+                if i<len(hosts):
+                    hosts[i].rename(hosts[i].with_suffix(".off"))
+
+    @unittest.skipUnless(os.name=="nt","Windows native parser")
+    def test_powershell_start_failure_can_use_next_host_within_budget(self):
+        with patch.object(gate,"_powershell_candidates",return_value=["one","two"]),patch.object(
+                gate.subprocess,"run",side_effect=[OSError("unavailable"),
+                SimpleNamespace(returncode=0,stdout=b'[{"items":[]}]')]) as run:
+            self.assertEqual(gate._parse_ps_layer(["# note"],4),[[]])
+            self.assertEqual(run.call_count,2)
+            self.assertLessEqual(run.call_args.kwargs["timeout"],run.call_args_list[0].kwargs["timeout"])
+        with patch.object(gate,"_powershell_candidates",return_value=[]):
+            self.assertEqual(gate._parse_ps_layer(["test"],4),[None])
+
     def assert_shell_decisions(self, cases, *, portable=True):
         """Feed actual Parser.ParseInput output in a batch to avoid one shell launch per fixture."""
         commands = [cmd for cmd,_ in cases]
         native = gate._parse_powershell(commands)
-        if os.name == "nt" and (Path(os.environ["ProgramFiles"]) / "PowerShell/7/pwsh.exe").exists():
+        if os.name == "nt" and next(gate._powershell_candidates(),None) is not None:
             self.assertTrue(all(row is not None for row in native), "Native parser failed for a fixture")
         for mode,parsed in (("PowerShell",native),("fallback",[None]*len(native))):
             if mode=="fallback" and not portable:

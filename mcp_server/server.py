@@ -38,10 +38,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 import context_sync as cs  # noqa: E402
-from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, round_counts, pause_notice  # noqa: E402
-from team_context import PREFLIGHT_CODES, preflight, atomic_json, artifact_path, bound_outputs, file_stamps, check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
+from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, issue_groups, round_counts, pause_notice  # noqa: E402
+from team_context import PREFLIGHT_CODES, preflight, atomic_json, artifact_path, bound_outputs, delivery_outputs, file_digests, file_stamps, tracked_files, check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
 
-SERVER_INFO = {"name": "monitor", "version": "5.0.0"}
+SERVER_INFO = {"name": "monitor", "version": "5.0.1"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"
@@ -73,7 +73,7 @@ REQUEST_HINT = (
     'models.work_model / work_effort 或 review_model / review_effort，models.reason 可说明依据。'
     '实施默认最新旗舰，至少 high。档位从可用清单中选，额外推理值得时可用 xhigh 或更高档。'
     '收到结果后亲自核实。实质改稿或实测发现缺口时建议 iterate，带 revision 和反馈或修订稿。第三轮仅处理重大遗留、回归或关键更正。'
-    '交付用 deliver 加 revision、presentation，可附成稿 draft、实测 checks 和重要未决事项 remaining。'
+    '交付用 deliver 加 revision、presentation，可附成稿 draft、实测 checks、重要未决事项 remaining。outputs 仅列成品，临时审查文件用 temporary_files 单列。'
     'reason 可说明继续或收尾的依据。无需预设轮数，最多三轮。'
 )
 
@@ -378,6 +378,44 @@ def _permission_summary(record: dict) -> dict | None:
             "confirmed": access.get("confirmed") is True}
 
 
+@lru_cache(maxsize=64)
+def _stamp_digest(root, name, extras, size, modified_ns):
+    """Hash only on a changed timestamp. Cache the digest, never the file contents."""
+    return file_digests(root, [name], extras=extras)[name]
+
+
+def _delivery_changes(task):
+    saved = task.get("file_stamps")
+    if task.get("stage") != "complete" or not saved:
+        return []
+    extras = tuple(task.get("output_roots") or [])
+    current = file_stamps(task, extras)
+    sources, results = tracked_files(task)
+    notices = []
+    for name, stamp in current.items():
+        if name in saved and stamp == saved[name]:
+            continue
+        original = results.get(name) or sources.get(name)
+        kind = "成果" if name in results else "依据"
+        if not stamp:
+            detail = "缺失或无法访问"
+        elif name not in saved:
+            detail = "缺少交付时的记录"
+        elif not saved[name] or saved[name][0] != stamp[0]:
+            detail = "大小已变更"
+        elif original and stamp[0] <= 64 * 1024 * 1024:
+            try:
+                if _stamp_digest(Path(task["workdir"]), name, extras, *stamp) == original:
+                    continue
+                detail = "内容已变更"
+            except (OSError, ValueError):
+                detail = "无法读取"
+        else:
+            detail = "修改时间已变更，内容待核对"
+        notices.append(f"{kind}文件《{_summary_text(name, 130)}》{detail}")
+    return notices
+
+
 def _studio_summary(task: dict) -> dict:
     """Expose a bounded, redacted project view, never prompts or session identifiers."""
     def strings(values, width=180):
@@ -407,11 +445,13 @@ def _studio_summary(task: dict) -> dict:
     stage = task["stage"]
     running = bool(task.get("inflight"))
     closed = task.get("auto_closed") or task.get("stop_requested")
-    stamps = task.get("file_stamps")
-    stale = bool(stage == "complete" and stamps and file_stamps(task, task.get("output_roots", [])) != stamps)
+    changes = _delivery_changes(task)
+    outputs = delivery_outputs(task)
+    primary, carried = issue_groups(task)
     problem = task.get("problem") or ""
-    if stale:
-        problem = "交付后依据或成果文件已变更、缺失或无法访问，请核对当前版本。"
+    changed = bool(changes)
+    if changed and not problem:
+        problem = changes.pop(0)
     return {
         "budget_version": 5, "task_id": task["task_id"], "route": task["route"], "stage": stage,
         "running": running, "running_phase": (task.get("inflight") or {}).get("phase"),
@@ -420,15 +460,16 @@ def _studio_summary(task: dict) -> dict:
         "format": _summary_text(task.get("format"), 70), "updated_at": task.get("updated_at", ""),
         "goal": _summary_text(task.get("goal"), 240), "round": task.get("round", 0) + int(running),
         "limit": task["limit"], "history": history, "selected_round": task.get("selected_round"),
-        "outcome": "attention" if stale else task.get("outcome"), "stop_requested": bool(task.get("stop_requested")),
+        "outcome": "attention" if changed else task.get("outcome"), "stop_requested": bool(task.get("stop_requested")),
         "can_stop": stage in {"working", "decide"} and not closed and task["round"] + int(running) < task["limit"],
         "summary": _summary_text(task.get("presentation") or last.get("summary"), 460),
         "problem": _summary_text(problem, 240),
-        "remaining": strings([item for item in task.get("remaining", []) if item != problem]),
+        "remaining": strings([item for item in primary if item != task.get("problem")]),
+        "review_pending": strings(carried), "additional_problems": strings(changes),
         "monitor_warning": _summary_text(task.get("monitor_warning"), 180),
         "next_exchange": _summary_text(task.get("next_exchange"), 320) if stage == "decide" and not closed else "",
         "decisions": decisions(task), "checks": strings(task.get("checks")),
-        "outputs": strings(task.get("outputs")), "outputs_count": len(task.get("outputs") or []),
+        "outputs": strings(outputs), "outputs_count": len(outputs),
         "important_files": strings(task.get("important_files")), "resolution": _summary_text(task.get("resolution"), 280),
         "models": selection(task), "decision_reason": _summary_text(task.get("decision_reason"), 220),
         "next": NEXT.get(stage, ""), "dual_approved": False,
@@ -451,7 +492,7 @@ def _artifact_preview(task_id: str) -> dict:
             draft = task.get("final_draft") or selected.get("draft") or ""
             preview = _summary_text(draft, 12000) if draft else ""
             files = []
-            for rel in (task.get("outputs") or [])[:30]:
+            for rel in delivery_outputs(task)[:30]:
                 try:
                     path = artifact_path(Path(task["workdir"]), rel, task.get("output_roots", []))
                     check_shareable(str(path))

@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · **English** · [Modes](#two-collaboration-modes) · [Monitor](#built-in-activity-monitor) · [Quick Start](#quick-start) · [Walkthrough](#synthetic-walkthrough) · [Permissions & Data](#permissions-multi-folder-scope--data-handling)
 
-`v5.0.0` · `Google Antigravity Plugin` · `MCP Apps` · `Python 3.10+ (Stdlib Only)` · `MIT License`
+`v5.0.1` · `Google Antigravity Plugin` · `MCP Apps` · `Python 3.10+ (Stdlib Only)` · `MIT License`
 
 </div>
 
@@ -94,10 +94,24 @@ git clone https://github.com/li-tao-yao/Antigravity-codex-bridge.git
 cd Antigravity-codex-bridge
 
 # Installs to ~/.gemini/config/plugins/codex-bridge (displayName: Antigravity-codex-bridge)
+# Windows
 python scripts/install_global.py --mode plugin --force
+
+# macOS / Linux
+python3 scripts/install_global.py --mode plugin --force
 ```
 
-Or validate and install via `agy`:
+On macOS and Linux, run the installer with a stable Python 3.10+ interpreter. It writes the absolute interpreter path into all three hooks and the MCP server configuration. Reinstall if you move the interpreter. Use `python3` for the Python examples below.
+
+On Windows the hook checks the standard PowerShell 7 location, executable search path, Codex runtime and Windows PowerShell 5.1. To install via agy on a system with only `python3`, export a portable directory first. The desktop application must be able to find `python3` on PATH.
+
+```bash
+python3 scripts/install_global.py --portable-python3 --target ../codex-bridge-python3
+agy plugin validate --strict ../codex-bridge-python3
+agy plugin install ../codex-bridge-python3
+```
+
+If the desktop environment provides `python`, you can also validate and install directly from the repository with `agy`.
 
 ```bash
 agy plugin validate --strict .

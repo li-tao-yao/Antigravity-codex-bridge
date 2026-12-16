@@ -603,11 +603,42 @@ def material_changed(root: Path, observed: dict, *, extras=()) -> bool:
     return file_digests(root, list(observed), allow_missing=True, extras=extras) != observed
 
 
+def temporary_files(task):
+    """Ignore only known intermediates after handoff. Never change the underlying record."""
+    if task.get("stage") != "complete":
+        return set()
+    if "temporary_files" in task:
+        return set(task["temporary_files"])
+    # Older writing clients exported text for review, then recycled their audit directory.
+    # Require a separate final document. Ordinary .txt results and raw data stay monitored.
+    outputs = task.get("outputs") or []
+    if task.get("route") != "write" or not any(
+            Path(name).suffix.lower() in {".docx", ".pptx", ".odt", ".pdf"} for name in outputs):
+        return set()
+    reviewed = {n for row in task.get("history", []) for n in row.get("reviewed_files", {})}
+    audit_dirs = {Path(n).parent for n in reviewed if Path(n).suffix.lower() == ".txt"
+                  and re.fullmatch(r"_r\d+_audit", Path(n).parent.name, re.I)}
+    names = [*task.get("contract", {}).get("inputs", {}), *outputs]
+    return {n for n in names if Path(n).parent in audit_dirs and Path(n).suffix.lower() == ".txt"}
+
+
+def tracked_files(task):
+    ignored = temporary_files(task)
+    return tuple({n: value for n, value in group.items() if n not in ignored}
+                 for group in (task.get("contract", {}).get("inputs", {}), task.get("snapshot", {})))
+
+
+def delivery_outputs(task):
+    ignored = temporary_files(task)
+    return [n for n in task.get("outputs", []) if n not in ignored]
+
+
 def file_stamps(task, extras):
     """Cheap refresh between full verification points. Do not hash a video on every UI poll."""
     root = Path(task["workdir"])
     stamps = {}
-    for name in dict.fromkeys([*task["contract"]["inputs"], *task.get("snapshot", {})]):
+    sources, results = tracked_files(task)
+    for name in dict.fromkeys([*sources, *results]):
         try:
             stat = artifact_path(root, name, extras).stat()
             stamps[name] = [stat.st_size, stat.st_mtime_ns]

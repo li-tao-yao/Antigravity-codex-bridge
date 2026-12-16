@@ -415,6 +415,13 @@ test("choice, fallback and a cap are different from a planned number of rounds",
   }
   assert.doesNotMatch(ui.renderWorkflowOverview(project,"zh"),/Gemini 自选|插件兜底/);
 });
+test("the studio keeps additional file changes and unmatched review risks visible",()=>{
+  const html=ui.renderWorkflowOverview({...project,stage:"complete",outcome:"attention",problem:"正式稿缺失",
+    additional_problems:["证据变化 <csv>"],remaining:["P0-1 已合并"],review_pending:["P0-2 独立问题"]},"zh");
+  for(const label of ["正式稿缺失","证据变化 &lt;csv&gt;","P0-1 已合并","GPT 另提","P0-2 独立问题"])
+    assert.ok(html.includes(label),label);
+  assert.equal(html.split("P0-1 已合并").length,2);
+});
 test("studio never presents an unverified or unresolved result as approved",()=>{
   for (const [outcome,title] of [["attention","有待确认项"],["unchecked","待核实"],["delivered","已交付"]]) {
     const html=ui.renderWorkflowOverview({...project,stage:"complete",outcome,can_stop:false,route:"write",remaining:["复核单位"]},"zh");

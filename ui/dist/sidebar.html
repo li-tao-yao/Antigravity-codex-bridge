@@ -739,8 +739,9 @@ container holding the app. Specify either width or maxWidth, and either height o
       ${!r&&e.decision_reason?A(a?o("\u6536\u5C3E\u4F9D\u636E","Why finish"):o("\u672C\u6B21\u53D6\u820D","Why this exchange"),[e.decision_reason]):""}
       ${e.next_exchange&&!a&&!s?A(o("\u4EA4\u7ED9 Gemini","Next for Gemini"),[e.next_exchange]):""}
       ${e.monitor_warning?A(o("\u8FDB\u5EA6\u8BB0\u5F55","Monitor"),[e.monitor_warning]):""}
-      ${e.problem?A(o("\u5F02\u5E38\u63D0\u793A","Issue"),[e.problem],"alert"):""}
+      ${e.problem?A(o("\u5F02\u5E38\u63D0\u793A","Issue"),[e.problem,...e.additional_problems||[]],"alert"):""}
       ${A(o("\u9700\u8981\u5173\u6CE8","Needs attention"),(e.remaining||l?.important||[]).filter(E=>E!==e.problem),"attention")}
+      ${A(o("GPT \u53E6\u63D0 \xB7 \u5F85\u6838\u5BF9","Additional GPT concerns"),e.review_pending,"attention")}
       ${A(o("\u91CD\u8981\u6587\u4EF6\u53D8\u52A8","Important changes"),e.important_files,"attention")}
       ${Z(e.decisions)}
       ${e.goal.length>28?oe("brief",o("\u4EFB\u52A1\u8981\u6C42","Brief"),1,`<p>${y(e.goal)}</p>`):""}
@@ -966,7 +967,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       </div>
       ${Pf(e,n,o,t,r)}
     </div>
-  `}var vt=new Qs({name:"Codex Status",version:"5.0.0"},{}),ue="zh",we=null,Le="",Nf=Date.now(),Et=null,sc=!1,cc=!1,jf=null,Df=null,bn=new Set,pr=new Set,NS={zh:{title:"Codex \u72B6\u6001",refresh:"\u5237\u65B0",idleHint:"\u5F53\u524D\u7A7A\u95F2 \xB7 \u6D3E\u53D1 Codex \u4EFB\u52A1\u540E\u5C06\u5728\u6B64\u5B9E\u65F6\u663E\u793A\u8FDB\u5C55",latest:"\u6700\u8FD1\u8C03\u7528",earlier:"\u66F4\u65E9\u7684\u8C03\u7528"},en:{title:"Codex Status",refresh:"Refresh",idleHint:"Idle \xB7 Live progress will appear here once a Codex task runs",latest:"Latest Run",earlier:"History"}};function Ab(e){let n=Math.max(0,(Date.now()-Nf)/1e3);return Math.round(((e||0)+n)*10)/10}function tt(){let e=document.getElementById("root");if(!e)return;let n=NS[ue],i=we?.workflows||[];Le&&!i.some(c=>c.task_id===Le)&&(Le="");let o=(we?.active_calls||[]).filter(c=>!Le||c.workflow?.id===Le),t=(we?.recent_calls||[]).filter(c=>!Le||c.workflow?.id===Le),r=i.find(c=>c.task_id===Le)||_f(we),a=!Le&&(we?.preflight||r?.budget_version===5&&ac(r)),s=a?null:t[0]||null,u=a?t:t.slice(1);cb(e,`
+  `}var vt=new Qs({name:"Codex Status",version:"5.0.1"},{}),ue="zh",we=null,Le="",Nf=Date.now(),Et=null,sc=!1,cc=!1,jf=null,Df=null,bn=new Set,pr=new Set,NS={zh:{title:"Codex \u72B6\u6001",refresh:"\u5237\u65B0",idleHint:"\u5F53\u524D\u7A7A\u95F2 \xB7 \u6D3E\u53D1 Codex \u4EFB\u52A1\u540E\u5C06\u5728\u6B64\u5B9E\u65F6\u663E\u793A\u8FDB\u5C55",latest:"\u6700\u8FD1\u8C03\u7528",earlier:"\u66F4\u65E9\u7684\u8C03\u7528"},en:{title:"Codex Status",refresh:"Refresh",idleHint:"Idle \xB7 Live progress will appear here once a Codex task runs",latest:"Latest Run",earlier:"History"}};function Ab(e){let n=Math.max(0,(Date.now()-Nf)/1e3);return Math.round(((e||0)+n)*10)/10}function tt(){let e=document.getElementById("root");if(!e)return;let n=NS[ue],i=we?.workflows||[];Le&&!i.some(c=>c.task_id===Le)&&(Le="");let o=(we?.active_calls||[]).filter(c=>!Le||c.workflow?.id===Le),t=(we?.recent_calls||[]).filter(c=>!Le||c.workflow?.id===Le),r=i.find(c=>c.task_id===Le)||_f(we),a=!Le&&(we?.preflight||r?.budget_version===5&&ac(r)),s=a?null:t[0]||null,u=a?t:t.slice(1);cb(e,`
     <div class="wrap narrow">
       ${wb(ue,!1,sc)}
       ${Db(i,Le,ue)}

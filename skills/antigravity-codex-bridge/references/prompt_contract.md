@@ -53,6 +53,7 @@ MCP 服务 codex-bridge_monitor。先读 codex_bridge_team_status 的 conversati
 {"action":"deliver","revision":"当前值","presentation":"展板解说已定稿。","draft":"演示中，列车平均用时从 12 分钟降到 9 分钟，缩短了四分之一。","checks":["用原用时作分母独立复算为 25%"],"resolution":"核算后纠正了比例","remaining":[]}
 ```
 
+- 交付时 outputs 只填正式成品。为审阅生成的临时文本、草稿副本等用 temporary_files 列出相对路径，限本任务已登记的文件。完成后清理这些中间文件不会触发成品警告，原始数据和正式交付物不要标为临时。remaining 保留原有问题编号，已处理的重要意见用 resolution 说明。
 - presentation 为你的最终说明。draft 可附你最终润色的文字。checks 列实际观察。验证不充分时另传 verified=false，标记为待核实。decisions 可给一句话、几条文字，或用 accepted、declined 分栏。原话照录，不从自然语言推断争议已解决。focus、checks、constraints、acceptance、remaining 也接受单句。文件路径和历史步号仍用列表。resolution 说明重要意见如何处理。remaining 列仍有实际影响的问题。可选 selected_round 指定已有最佳版及 outputs 指明交付文件。请确认路径确实对应所选版本。交付无需 GPT 授权。
 - auto_closed 或 stop_requested 时不要继续派工，直接交付或补记 deliver。未验证时明确说明，不能虚报双审。无可用成果时解释原因。用户要求退出用 cancel 和 reason。中断时先看工作区，只有 can_retry 且确认安全时才显式 iterate 加 retry=true，一次为限。不要循环重试。
 - MCP 不可用时可用 python "<插件>/skills/antigravity-codex-bridge/scripts/codex_bridge.py" team --workdir "<目录>" --conversation "<当前ID>" --request-file "<本轮临时请求文件>"，省略 request-file 查询进度。

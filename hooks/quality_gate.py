@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import ast
 import json
+import ntpath
 import os
 import re
 import shlex
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -220,14 +222,15 @@ def _strip_quotes(tok: str) -> str:
 
 
 def _is_python_exe(tok: str) -> bool:
-    base = Path(_strip_quotes(tok)).name.lower()
+    # Logs may contain Windows or POSIX paths regardless of the reviewing host.
+    base = ntpath.basename(_strip_quotes(tok)).lower()
     return base in {"python", "python3", "py", "python.exe", "python3.exe", "py.exe"} or bool(
         re.fullmatch(r"python3\.\d+(?:\.exe)?", base)
     )
 
 
 def _is_codex_bridge_script(tok: str) -> bool:
-    base = Path(_strip_quotes(tok)).name.lower()
+    base = ntpath.basename(_strip_quotes(tok)).lower()
     return base == "codex_bridge.py"
 
 
@@ -848,12 +851,13 @@ def _turn_request(payload, task):
     return text, fingerprint
 
 
-# The only executable program is fixed. Proposed commands go to ParseInput
+# The parser program is fixed. Proposed commands go to ParseInput
 # as UTF-8 data. There is no script block evaluation, dot sourcing or expansion.
 _PS_COMMANDS = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$texts = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()) -NoEnumerate
+# 5.1 has no -NoEnumerate. foreach accepts either a single string or an array.
+$texts = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
 function Read-BridgeLiteral($item) {
     if ($null -eq $item) { return }
     if ($item -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
@@ -907,38 +911,69 @@ $result = @(foreach ($text in $texts) {
 """
 
 
+def _powershell_candidates():
+    """Use installed hosts only. Never implicitly search the project for an executable."""
+    system = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    program_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    runtime = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell"
+    paths = [program_files / "PowerShell/7/pwsh.exe"]
+    for item in os.get_exec_path():
+        directory = item.strip().strip('"')
+        if directory:
+            paths.append(Path(directory) / "pwsh.exe")
+    paths.extend((runtime / "pwsh.exe", system / "System32/WindowsPowerShell/v1.0/powershell.exe"))
+    seen = set()
+    cwd = Path.cwd().resolve()
+    for candidate in paths:
+        if not candidate.is_absolute() or str(candidate).startswith("\\\\"):
+            continue
+        try:
+            if not candidate.is_file():
+                continue
+            target = candidate.resolve()
+            if target in seen or target.parent == cwd or candidate.parent.resolve() == cwd:
+                continue
+            seen.add(target)
+            yield candidate
+        except (OSError, RuntimeError, ValueError):
+            continue
+
+
 def _parse_ps_layer(commands: list[str], timeout: float) -> list[list[dict] | None]:
     """Native command elements exclude redirections and include nested expressions."""
     unavailable = [None] * len(commands)
     if os.name != "nt":
         return unavailable
-    exe = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PowerShell/7/pwsh.exe"
-    if not exe.is_file():
-        return unavailable
-    try:
-        result = subprocess.run([str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _PS_COMMANDS],
-                                input=json.dumps(commands).encode("utf-8"), capture_output=True, timeout=timeout,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode:
+    deadline = time.monotonic() + timeout
+    payload = json.dumps(commands).encode("utf-8")
+    for exe in _powershell_candidates():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = subprocess.run([str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _PS_COMMANDS],
+                                    input=payload, capture_output=True, timeout=remaining,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode:
+                continue
+            entries = json.loads(result.stdout)
+            if not isinstance(entries, list) or len(entries) != len(commands):
+                continue
+            for i, entry in enumerate(entries):
+                items = entry.get("items") if isinstance(entry, dict) else None
+                if isinstance(items, list) and all(
+                    isinstance(r, dict) and isinstance(r.get("raw"), str) and isinstance(r.get("words"), list)
+                    and all(isinstance(v, str) for v in r["words"]) for r in items
+                ):
+                    unavailable[i] = items
             return unavailable
-        entries = json.loads(result.stdout)
-        if not isinstance(entries, list) or len(entries) != len(commands):
-            return unavailable
-        for i, entry in enumerate(entries):
-            items = entry.get("items") if isinstance(entry, dict) else None
-            if isinstance(items, list) and all(
-                isinstance(r, dict) and isinstance(r.get("raw"), str) and isinstance(r.get("words"), list)
-                and all(isinstance(v, str) for v in r["words"]) for r in items
-            ):
-                unavailable[i] = items
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
-        pass
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+            continue
     return unavailable
 
 
 def _parse_powershell(commands: list[str]) -> list[list[dict] | None]:
     """Resolve each interpreter boundary in its real order, within the hook timeout."""
-    import time
     deadline = time.monotonic() + 5.0
     result = _parse_ps_layer(commands, 4)
     frontier = [(i, node) for i, nodes in enumerate(result) for node in nodes or []]

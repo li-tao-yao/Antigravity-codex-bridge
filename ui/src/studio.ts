@@ -12,7 +12,7 @@ export interface StudioFields {
   next_exchange?: string; monitor_warning?: string; decision_reason?: string;
   permissions?: Access;
   history?: Edition[]; format?: string; summary?: string; round?: number; limit?: number;
-  resolution?: string; remaining?: string[]; important_files?: string[]; checks?: string[]; decisions?: Choices;
+  additional_problems?: string[]; resolution?: string; remaining?: string[]; review_pending?: string[]; important_files?: string[]; checks?: string[]; decisions?: Choices;
   selected_round?: number; outcome?: string; can_stop?: boolean; stop_requested?: boolean;
 }
 
@@ -173,8 +173,9 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
       ${!direct && task.decision_reason ? points(done ? pick("收尾依据","Why finish") : pick("本次取舍","Why this exchange"),[task.decision_reason]) : ""}
       ${task.next_exchange && !done && !waiting ? points(pick("交给 Gemini","Next for Gemini"),[task.next_exchange]) : ""}
       ${task.monitor_warning ? points(pick("进度记录","Monitor"),[task.monitor_warning]) : ""}
-      ${task.problem ? points(pick("异常提示","Issue"),[task.problem],"alert") : ""}
+      ${task.problem ? points(pick("异常提示","Issue"),[task.problem,...(task.additional_problems || [])],"alert") : ""}
       ${points(pick("需要关注","Needs attention"),(task.remaining || latest?.important || []).filter(v=>v!==task.problem),"attention")}
+      ${points(pick("GPT 另提 · 待核对","Additional GPT concerns"),task.review_pending,"attention")}
       ${points(pick("重要文件变动","Important changes"),task.important_files,"attention")}
       ${choices(task.decisions)}
       ${task.goal.length > 28 ? fold("brief",pick("任务要求","Brief"),1,`<p>${esc(task.goal)}</p>`) : ""}

@@ -10,7 +10,7 @@
 
 **简体中文** · [English](README_EN.md) · [工作模式](#两种协作模式) · [看板预览](#内置状态看板) · [快速安装](#快速安装) · [可复算示例](#虚构数据协作示例) · [权限与数据边界](#权限多目录与数据边界)
 
-`v5.0.0` · `Google Antigravity Plugin` · `MCP Apps` · `Python 3.10+（无第三方 Python 依赖）` · `MIT License`
+`v5.0.1` · `Google Antigravity Plugin` · `MCP Apps` · `Python 3.10+（无第三方 Python 依赖）` · `MIT License`
 
 </div>
 
@@ -94,10 +94,24 @@ git clone https://github.com/li-tao-yao/Antigravity-codex-bridge.git
 cd Antigravity-codex-bridge
 
 # 安装至 ~/.gemini/config/plugins/codex-bridge（展示名：Antigravity-codex-bridge）
+# Windows
 python scripts/install_global.py --mode plugin --force
+
+# macOS / Linux
+python3 scripts/install_global.py --mode plugin --force
 ```
 
-或使用 `agy` CLI 校验并安装：
+macOS / Linux 建议用稳定的 Python 3.10+ 环境执行上方安装脚本。安装器为三个钩子及 MCP 写入本次解释器的绝对路径，桌面端无需配置 `python` 别名。若移动或删除了该解释器，重新执行安装即可。下文的 Python 命令在这些系统上也请使用 `python3`。
+
+Windows 会查找标准 PowerShell 7、PATH 中的独立可执行文件、Codex 自带的 PowerShell 及系统 Windows PowerShell 5.1。若只使用 `python3` 的电脑通过 agy 安装，先按下方方式生成可移植目录。桌面端的 PATH 需能找到 `python3`。
+
+```bash
+python3 scripts/install_global.py --portable-python3 --target ../codex-bridge-python3
+agy plugin validate --strict ../codex-bridge-python3
+agy plugin install ../codex-bridge-python3
+```
+
+若桌面环境已提供 `python` 命令，也可从仓库根目录用 `agy` 校验并安装。
 
 ```bash
 agy plugin validate --strict .

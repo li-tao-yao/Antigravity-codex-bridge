@@ -17,7 +17,7 @@ import {
   fmtDuration,
 } from "./shared";
 
-const app = new App({ name: "Codex Status", version: "5.0.0" }, {});
+const app = new App({ name: "Codex Status", version: "5.0.1" }, {});
 let lang: Lang = "zh";
 let snapshot: Snapshot | null = null;
 let picked = "";

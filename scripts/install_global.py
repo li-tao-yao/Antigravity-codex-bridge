@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import shutil
 import stat
 import sys
@@ -33,6 +35,23 @@ PLUGIN_FILES = (
     "ui/dist/dashboard.html", "ui/dist/sidebar.html", "docs/dashboard.png", "docs/sidebar.png",
     *(f"skills/{SKILL_NAME}/{name}" for name in SKILL_FILES),
 )
+
+
+def render_launchers(python: str) -> dict[str, bytes]:
+    """Hooks take a shell command. MCP takes an executable and separate arguments."""
+    hooks = json.loads((REPO_ROOT / "hooks.json").read_text("utf-8"))
+    mcp = json.loads((REPO_ROOT / "mcp_config.json").read_text("utf-8"))
+    for events in hooks.values():
+        for entries in events.values():
+            for entry in entries:
+                for handler in entry.get("hooks", [entry]):
+                    command = handler.get("command", "")
+                    if not command.startswith("python ./hooks/"):
+                        raise ValueError("Unexpected hook launcher in hooks.json")
+                    handler["command"] = shlex.quote(python) + command[len("python"):]
+    mcp["mcpServers"]["monitor"]["command"] = python
+    return {name: (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            for name, data in (("hooks.json", hooks), ("mcp_config.json", mcp))}
 
 
 def _validate_entry(path: Path, *, directory: bool) -> None:
@@ -88,7 +107,7 @@ def _legacy_cleanup_plan(target: Path) -> tuple[list[Path], list[Path]]:
     return files, dirs
 
 
-def _install(target_dir: Path, force: bool, *, plugin: bool) -> None:
+def _install(target_dir: Path, force: bool, *, plugin: bool, portable_python3: bool = False) -> None:
     target = target_dir.expanduser().absolute()
     for directory in (*reversed(target.parents), target):
         _validate_entry(directory, directory=True)
@@ -128,10 +147,17 @@ def _install(target_dir: Path, force: bool, *, plugin: bool) -> None:
                          and (target / "scripts/codex_bridge.py").is_file())
             if not owned or (target / ".git").exists():
                 raise ValueError(f"Refusing to update an unrelated directory: {target}")
+    generated = {}
+    if plugin and (os.name == "posix" or portable_python3):
+        # GUI apps may not inherit a terminal PATH. Portable exports must not carry a local path.
+        generated = render_launchers("python3" if portable_python3 else os.path.abspath(sys.executable))
     for name in names:
         dst = target / name
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(base / name, dst)
+        if name in generated:
+            dst.write_bytes(generated[name])
+        else:
+            shutil.copy2(base / name, dst)
     for old_file in legacy_files:
         try:
             old_file.unlink()
@@ -163,9 +189,14 @@ def main() -> int:
     )
     parser.add_argument("--target", default=None, help="Custom destination directory")
     parser.add_argument("--force", action="store_true", help="Overwrite existing installation")
+    parser.add_argument("--portable-python3", action="store_true",
+                        help="Export a macOS/Linux plugin with python3 launchers to an explicit --target")
     args = parser.parse_args()
-
-    if args.mode == "plugin":
+    if args.portable_python3:
+        if args.mode != "plugin" or not args.target:
+            parser.error("--portable-python3 requires --mode plugin and --target")
+        _install(Path(args.target), args.force, plugin=True, portable_python3=True)
+    elif args.mode == "plugin":
         target = Path(args.target) if args.target is not None else DEFAULT_PLUGIN_TARGET
         install_plugin(target, force=args.force)
     else:
