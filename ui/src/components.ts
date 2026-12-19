@@ -350,14 +350,14 @@ export function projectOverview(task: WorkflowSummary | undefined, lang: Lang, p
   }
   if (version !== 5 || pinned || task?.budget_version === 5 || task?.running) return detail;
   return `<div class="studio-stack"><section class="studio" data-state="ready">
-    <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 5.0</span></div>
+    <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 6.0.0</span></div>
       <h2>${zh?"接下来想做什么？":"What are you making?"}</h2>
       <div class="studio-meta">${zh?"在对话中输入 /antigravity-codex-bridge，再说出想要的成果。":"Start with /antigravity-codex-bridge and describe the result."}</div>
     </header>
     <div class="studio-body">
       <div class="studio-modes">
         <section class="kept"><h3>${icon("pen")}${zh?"让 GPT 帮你把关":"Feedback"}<span>${zh?"严谨写作":"Writing"}</span></h3><p>${zh?"Gemini 先创作，GPT 提意见，Gemini 取舍定稿。":"Gemini drafts, GPT advises, Gemini decides."}</p></section>
-        <section class="chosen"><h3>${icon("layers")}${zh?"让 GPT 动手实现":"Implementation"}<span>${zh?"技术实施":"Build"}</span></h3><p>${zh?"Gemini 定设计，GPT 制作并自测，Gemini 体验后交付。":"Gemini designs, GPT builds and tests, Gemini checks."}</p></section>
+        <section class="chosen"><h3>${icon("layers")}${zh?"让 GPT 动手实现":"Implementation"}<span>${zh?"技术实施":"Build"}</span></h3><p>${zh?"Gemini 定目标，GPT 设计、实现并自测，Gemini 验收交付。":"Gemini sets the goal. GPT designs, builds and tests. Gemini verifies the result."}</p></section>
       </div>
       <footer>${zh?"每次验看后决定是否继续，最多三轮。":"Decide after each result. Up to three exchanges."}</footer>
     </div></section>

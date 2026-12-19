@@ -422,6 +422,22 @@ test("the studio keeps additional file changes and unmatched review risks visibl
     assert.ok(html.includes(label),label);
   assert.equal(html.split("P0-1 已合并").length,2);
 });
+test("studio separates deliverables, attachments, historical changes and issue decisions",()=>{
+  const data={...project,outputs:["A/final.md"],outputs_count:1,attachments:["A/helper.py"],
+    remaining:["R1-2 units"],issue_resolutions:[{id:"P0-1",status:"declined",reason:"kept <format>"}],
+    history:[{...project.history[0],important:["R1-2 units"],important_changes:["validated route"],
+      unclaimed_changes:{"B/other.txt":"added"},candidate_snapshot:{"A/tmp.txt":"hash"}}]};
+  const html=ui.renderWorkflowOverview(data,"zh");
+  const deliverables=html.split('data-key="studio-abc-files"')[1].split("</details>")[0];
+  assert.match(deliverables,/成果文件[\s\S]+final.md/);
+  assert.doesNotMatch(deliverables,/helper.py/);
+  assert.match(html,/辅助附件[\s\S]+helper.py/);
+  assert.match(html,/R1-2 units[\s\S]+P0-1 · 不采纳 · kept &lt;format&gt;/);
+  assert.match(html,/主要修改与取舍[\s\S]+validated route/);
+  assert.doesNotMatch(html,/other.txt|tmp.txt|<format>/);
+  const legacy=ui.renderWorkflowOverview({...project,history:[{...project.history[0],ready:true,important:["old risk"]}]},"en");
+  assert.match(legacy,/Needs attention[\s\S]+old risk/);
+});
 test("studio never presents an unverified or unresolved result as approved",()=>{
   for (const [outcome,title] of [["attention","有待确认项"],["unchecked","待核实"],["delivered","已交付"]]) {
     const html=ui.renderWorkflowOverview({...project,stage:"complete",outcome,can_stop:false,route:"write",remaining:["复核单位"]},"zh");
@@ -464,9 +480,11 @@ test("v5 displays the actual per-task access in both views, without inventing le
   assert.doesNotMatch(ui.renderWorkflowOverview(project,"zh"),/实际权限|派工权限/);
 });
 
-test("5.0 opens ready with old paused work in a disclosure, preserving historical details",()=>{
+test("current release opens ready and keeps old paused work in a disclosure",()=>{
   const html=ui.projectOverview(task,"zh",false,5);
   assert.match(html,/协作已就绪/);
+  const manifest = JSON.parse(readFileSync(new URL("../../plugin.json", import.meta.url), "utf8"));
+  assert.ok(html.includes("Bridge " + manifest.version));
   assert.ok(html.indexOf("查看旧版任务记录")<html.indexOf("已暂停"));
   assert.doesNotMatch(ui.projectOverview(task,"zh",true,5),/协作已就绪/);
 });

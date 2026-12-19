@@ -600,11 +600,12 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
             preflight(folder, "not_sent")
         return {}
     step = NEXT.get(task.get("stage"), NEXT["start"]) if active else NEXT["start"]
-    if task and (folder / ("stop-" + task["task_id"] + ".json")).is_file() and (current or active):
-        step = "用户已要求结束迭代，检查已有版本并交付。"
     if task.get("auto_closed") and current:
         step = "已经到最后一轮。直接交付最佳版本，可用 deliver 补记人工判断，不再派工。"
-    if active and not current:
+    elif task and (current or active) and (
+            task.get("stop_requested") or (folder / ("stop-" + task["task_id"] + ".json")).is_file()):
+        step = "用户已要求结束迭代，检查已有版本并交付。"
+    elif active and not current:
         step = "用户有新指令。延续原目标用 iterate，确实换任务才 cancel。"
     marker = folder / ("stop.json" if stopping else "guide.json")
     signature = digest([turn, "finish"] if stopping else [turn, task.get("revision"), step, checkpoint])
@@ -617,11 +618,13 @@ def _team_guide(payload: dict[str, Any], *, stopping: bool = False) -> dict | No
         return {"decision": "continue", "reason": f"{GATE_MARKER} 收尾提醒仅一次。验看后自主决定交付或带具体目标续做，"
                 "未验证部分讲清影响。仅当调用仍运行时等结果。遵守用户停止指令和上限，不重复开工或补审批。"}
     root = task["workdir"] if active else shareable[0]
-    note = (f"[codex-bridge v5] {step} 当前 conversation={cid}，workdir={root}。"
+    note = (f"[codex-bridge v6] {step} 当前 conversation={cid}，workdir={root}。"
             f"请遵守 {SCRIPTS_DIR.parent / 'SKILL.md'}。首选 codex-bridge_monitor 的 codex_bridge_team。"
             "外层只传 conversation、workdir、wait_seconds、request_json。action、mode、models 等全部写在 request_json 字符串里面。"
-            "start 交背景和目标或初稿。按当前难点和验证成本自主选模型、档位和分工。"
-            "实际验看后独立选择 iterate 或 deliver，可用 reason 简述取舍。"
+            "用户定目标、硬约束和授权，Gemini 是唯一入口，自主选模型与档位。共享目录优先选子项目 workdir。"
+            "start 区分 constraints 和可调整的 design。building 可让 GPT 优化架构、用难例验证后同轮实施自测，不扩权。writing 只读。"
+            "亲自对照授权原件或成品抽查一两个关键样例，缺原件说明边界。拒绝低价值建议，按编号处置风险。"
+            "首轮达标即可 deliver。iterate 写清失败现象、影响和停止标准。"
             "未派工时立即告诉用户卡在哪里和下一步，不要声称 GPT 已参与。"
             "运行中用 codex_bridge_team_status 等待 45 秒，禁止重复派工。"
             "本轮涉及原稿、关键代码或配置时先向用户说明。不要在工作区或父目录创建记忆占位文件。以成果和实测为主。")

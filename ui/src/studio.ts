@@ -1,7 +1,9 @@
 import { Access, esc, fmtDateTime, fmtDuration, Lang, permissionLabel, WorkflowSummary } from "./shared";
 
 type Choices = {accepted?: string[], declined?: string[], notes?: string[]};
+type IssueDecision = {id: string; status: "resolved" | "declined" | "remaining"; reason?: string};
 export interface Edition {
+  attachments?: string[]; important_changes?: string[]; issue_resolutions?: IssueDecision[];
   models?: WorkflowSummary["models"]; decision_reason?: string;
   permissions?: Access;
   round: number; summary: string; duration?: number; ready?: boolean;
@@ -9,6 +11,7 @@ export interface Edition {
   changes?: { path: string; status: string }[]; decisions?: Choices;
 }
 export interface StudioFields {
+  attachments?: string[]; issue_resolutions?: IssueDecision[];
   next_exchange?: string; monitor_warning?: string; decision_reason?: string;
   permissions?: Access;
   history?: Edition[]; format?: string; summary?: string; round?: number; limit?: number;
@@ -104,7 +107,12 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
       + points(pick("取舍说明","Decision notes"), row?.notes);
     return cards ? `<div class="studio-decisions">${cards}</div>` : "";
   }
-  const marks = {brief:"file", checks:"inspect", feedback:"pen", files:"folder", versions:"layers"} as const;
+  function resolutions(rows: IssueDecision[] = []) {
+    const status = {resolved:pick("已解决","Resolved"),declined:pick("不采纳","Declined"),remaining:pick("留项","Open")};
+    return points(pick("逐项处置","Issue decisions"),rows.map(row =>
+      [row.id,status[row.status],row.reason].filter(Boolean).join(" · ")));
+  }
+  const marks = {brief:"file", checks:"inspect", feedback:"pen", files:"folder", attachments:"folder", versions:"layers"} as const;
   function fold(id: keyof typeof marks, label: string, total: number, content: string) {
     return content ? `<details data-key="studio-${key}-${id}">
       <summary>${icon(marks[id])}${label}${count(total)}${icon("chevron")}</summary>
@@ -132,11 +140,17 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
     ${row.decision_reason ? `<p>${esc(row.decision_reason)}</p>` : ""}
     <p>${esc(row.summary)}</p>
     ${choices(row.decisions)}
+    ${resolutions(row.issue_resolutions)}
+    ${points(pick("主要修改与取舍","Changes and trade-offs"),row.important_changes)}
+    ${points(pick("本轮附件","Round attachments"),row.attachments)}
     ${points(pick("当时的重要问题","Important at this point"),row.important,"attention")}
     ${points(pick("GPT 的检查","GPT checks"),row.checks)}
     ${changes(row.changes)}
   </article>`).join("");
   const files = task.outputs || [];
+  const attachments = task.attachments || [];
+  const fileList = (names: string[]) => names.length ?
+    `<div class="studio-files">${names.map(f => `<div>${icon("file")}${filePath(f)}</div>`).join("")}</div>` : "";
   const feedback = points(pick("改进建议","Improvements"), latest?.improvements)
     + points(pick("可选优化","Optional"),latest?.optional);
   const checks = points(pick("Gemini 实测","Gemini checks"),task.checks,"chosen")
@@ -144,7 +158,7 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
   const summary = task.summary || latest?.summary;
   const fallback = direct ? pick("Gemini 直接处理。","Handled by Gemini.")
     : write ? pick("Gemini 主创，GPT 检查关键问题。","Gemini creates, GPT checks.")
-    : pick("Gemini 设计，GPT 实现并自测。","Gemini designs, GPT builds and tests.");
+    : pick("GPT 设计、实现并自测，Gemini 独立验收。","GPT designs, builds and tests. Gemini verifies.");
   const preview = history.length || files.length ? `<button data-preview="${key}">${icon("preview")}${pick("查看当前成果","Preview")}</button>` : "";
   return `<section class="studio" data-state="${state}">
     <header>
@@ -178,11 +192,12 @@ export function renderStudio(task: WorkflowSummary, lang: Lang, icon: Icon) {
       ${points(pick("GPT 另提 · 待核对","Additional GPT concerns"),task.review_pending,"attention")}
       ${points(pick("重要文件变动","Important changes"),task.important_files,"attention")}
       ${choices(task.decisions)}
+      ${resolutions(task.issue_resolutions)}
       ${task.goal.length > 28 ? fold("brief",pick("任务要求","Brief"),1,`<p>${esc(task.goal)}</p>`) : ""}
       ${fold("checks",pick("验证与依据","Checks & reasoning"),(task.checks?.length || 0) + Number(!!task.resolution),checks)}
       ${fold("feedback",pick("GPT 的建议","GPT suggestions"),(latest?.improvements?.length || 0)+(latest?.optional?.length || 0),feedback)}
-      ${fold("files",pick("成果文件","Deliverables"),task.outputs_count ?? files.length,files.length ?
-        `<div class="studio-files">${files.map(f => `<div>${icon("file")}${filePath(f)}</div>`).join("")}</div>` : "")}
+      ${fold("files",pick("成果文件","Deliverables"),task.outputs_count ?? files.length,fileList(files))}
+      ${fold("attachments",pick("辅助附件","Supporting files"),attachments.length,fileList(attachments))}
       ${fold("versions",pick("版本与取舍记录","Versions & choices"),history.length,versions)}
       ${!direct && task.can_stop && !task.archived ? `<footer><button data-end-task="${key}">${icon("stop")}${pick("本轮后结束","End after round")}</button></footer>` : ""}
     </div></section>`;

@@ -1,8 +1,8 @@
 {
   "name": "codex-bridge",
   "displayName": "Antigravity-codex-bridge",
-  "description": "在 Google Antigravity 中由 Gemini 主导任务，调用 Codex 只读审阅文稿或实施技术方案，支持同会话复核（最多 3 轮）、交接记录与内置状态看板。Gemini-led collaboration with Codex in Google Antigravity: read-only review, implementation, resumable sessions, and a built-in activity monitor.",
-  "version": "5.0.1",
+  "description": "在 Antigravity 里由 Gemini 分派任务、验收成果。Codex 可只读审阅，也可设计、实现并自测。每轮保留双向交接记录。 Gemini delegates and verifies. Codex reviews or builds, with a record of each handoff.",
+  "version": "6.0.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "li-tao-yao",

@@ -77,6 +77,8 @@ class TeamTests(unittest.TestCase):
         self.patch(patch.dict(os.environ, {"CODEX_BRIDGE_STATE_DIR": self.state}))
         self.patch(patch.object(team, "read_codex_models_catalog", return_value=catalog(
             "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-sol")))
+        self.real_defaults = cb.resolve_defaults
+        self.real_execute = cb.execute_codex_turn
         self.patch(patch.object(cb, "resolve_defaults", return_value={"state_dir": self.state, "codex_bin": None}))
         self.calls = []
         self.fail_review = False
@@ -392,7 +394,9 @@ class TeamTests(unittest.TestCase):
         self.assertNotIn(description,first["outputs"])
         self.assertIn("未定位到文件",str(first["remaining"]))
         view=self.send("iterate",feedback="补充结果",outputs=[description,"实际结果.json"])
-        self.assertEqual(view["outputs"],["实际结果.json"])
+        # The target is sent to the worker but a missing file cannot be delivered.
+        self.assertEqual(json.loads(self.calls[-1][1].prompt.splitlines()[-1])["outputs"],["实际结果.json"])
+        self.assertEqual(view["outputs"],[])
         self.assertIn("尚未生成",str(view["remaining"]))
         self.assertEqual(view["shared_brief"]["acceptance"].count(description),1)
 
@@ -584,9 +588,316 @@ class TeamTests(unittest.TestCase):
             return meta
         with patch.object(cb,"execute_codex_turn",side_effect=build):
             view=self.team.handle(self.brief())
-        self.assertEqual(view["outputs"],["demo.py","settings.json"])
+        # Undeclared changes stay discoverable, without becoming implicit deliverables.
+        self.assertEqual(view["outputs"],[])
+        self.assertEqual(view["candidates"],["demo.py","settings.json"])
+        self.assertEqual(view["history"][0]["changed"],{})
         self.assertEqual(view["important_files"],["settings.json"])
-        self.assertEqual(self.send("deliver",presentation="inspect before using")["outcome"],"unchecked")
+        done=self.send("deliver",presentation="inspect before using",outputs=["demo.py"])
+        self.assertEqual(done["outcome"],"unchecked")
+        self.assertEqual(done["outputs"],["demo.py"])
+
+    def test_two_round_parallel_writes_through_cli_audit_and_both_handoffs(self):
+        # Keep the real packet, filesystem audit, session, receipts and board.
+        # Only the worker process and its local settings are simulated.
+        for name in ("projectA", "projectB"):
+            (self.root/name).mkdir()
+        packets = []
+        def stream(cmd, **kwargs):
+            packet = json.loads(kwargs["prompt_text"].splitlines()[-1])
+            packets.append(packet)
+            number = packet["round"]
+            def unrelated():
+                for i in range(15-number):
+                    (self.root/f"projectB/other-{number}-{i}.xlsx").write_text("independent", "utf8")
+            writer = threading.Thread(target=unrelated)
+            files = packet["outputs"] + ["projectA/verify.py"]
+            writer.start()
+            try:
+                for name in [*files, "projectA/spare.md"]:
+                    (self.root/name).write_text("edition " * number + name, "utf8")
+            finally:
+                writer.join()
+            report = dict(summary="done", ready=True, important=[], checks=["tested"], artifacts=files)
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps(report), "utf8")
+            return 0, '{"type":"thread.started","thread_id":"sample-thread"}\n{"type":"turn.completed"}\n', "", None
+        outputs = [f"projectA/report{i}.md" for i in range(6)]
+        with (patch.object(cb, "load_user_config", return_value={}),
+              patch.object(cb, "find_codex_binary", return_value="offline"),
+              patch.object(cb, "_run_codex_streaming", side_effect=stream),
+              patch.object(cb, "execute_codex_turn", self.real_execute),
+              patch.object(cb, "resolve_defaults", self.real_defaults)):
+            first = self.team.handle(dict(self.brief(), outputs=outputs[:3]))
+            second = self.send("iterate", feedback="extend", outputs=outputs)
+            done = self.send("deliver", outputs=outputs+["projectA/verify.py"], presentation="done", checks="opened")
+        self.assertEqual(len(packets), 2)
+        for i, row in enumerate(tc.read_json(self.team.path)["history"], 1):
+            self.assertEqual(sum(p.startswith("projectB/") for p in row["unclaimed_changes"]), 15-i)
+            self.assertEqual(set(row["candidate_snapshot"]), {"projectA/spare.md"})
+            self.assertEqual(len(row["copies"]), i*3+1)
+            self.assertEqual(set(row["copies"]), set(row["changed"]))
+            self.assertEqual(row["packet_sha256"], tc.digest(packets[i-1]))
+        mirrors = [p for p in Path(self.state).rglob("*.md") if "handoff" in str(p).lower() or p.name=="prompt.md"]
+        self.assertGreaterEqual(len(mirrors), 8)
+        for path in mirrors:
+            self.assertNotIn("projectB/", path.read_text("utf8"))
+        self.assertNotIn("projectB/", str([first, second, done, packets, server.recent_workflows(Path(self.state))]))
+        self.assertEqual(done["outcome"], "delivered")
+        self.assertEqual(len(server._artifact_preview(done["task_id"])["files"]), 7)
+
+    def test_concurrent_workspace_discovery_is_local_until_promoted(self):
+        for folder in ("A", "B", ".temp", "A/.tmp"):
+            (self.root/folder).mkdir()
+        (self.root/"A/source.txt").write_text("original", "utf8")
+        files = ["A/out.md", "A/validate.py", "A/extra.docx", "B/settings.json", ".temp/run.md", "A/.tmp/log"]
+        def build(**kwargs):
+            result = self.fake_codex(**kwargs)
+            for name in files:
+                (self.root/name).write_text(f"{name} v{len(self.calls)}", "utf8")
+            result["workspace_audit"]["changed_files"] = [{"path": name} for name in files] + [
+                {"path": "B/old.docx", "status": "deleted"}, {"path": "A/removed.md", "status": "D"}]
+            result["report"]["artifacts"] = ["./A/out.md", "A/validate.py", "A/source.txt", "A/removed.md", "../out"]
+            return result
+        with patch.object(cb, "execute_codex_turn", side_effect=build):
+            first = self.team.handle(dict(self.brief(), inputs=["A/source.txt"], outputs=files[:1]))
+            local = tc.read_json(self.team.path)["history"][0]
+            self.assertEqual(first["outputs"], files[:1])
+            self.assertEqual(first["attachments"], files[1:2])
+            self.assertEqual(first["candidates"], files[2:3])
+            self.assertEqual(set(local["snapshot"]), set(files[:2]))
+            self.assertEqual(set(local["copies"]), set(files[:2]))
+            self.assertEqual(set(local["changed"]), set(files[:2]))
+            self.assertEqual(set(local["unclaimed_changes"]), set(files[2:] + ["B/old.docx", "A/removed.md"]))
+            self.assertEqual(set(first["important_files"]), {"A/extra.docx", "A/removed.md"})
+            self.assertNotIn("unclaimed_changes", first["history"][0])
+            summary = server.recent_workflows(Path(self.state))[0]
+            self.assertEqual(summary["outputs"], files[:1])
+            self.assertEqual(summary["history"][0]["attachments"], files[1:2])
+            self.assertEqual([c["path"] for c in summary["history"][0]["changes"]], files[:2])
+            self.assertNotIn("B/", str((summary, first)))
+            # Fixed evidence can be included at delivery only, never in a work order.
+            with self.assertRaises(ValueError):
+                self.send("iterate", feedback="wrong", outputs=["./A/source.txt"])
+            second = self.send("iterate", feedback="revise", outputs=files[:2])
+        packet = json.loads(self.calls[-1][1].prompt.splitlines()[-1])
+        prev = packet["handoff"]["previous_gpt"]
+        self.assertEqual(prev["outputs"], files[:1])
+        self.assertEqual(prev["attachments"], files[1:2])
+        self.assertEqual(set(prev["changed"]), set(files[:2]))
+        self.assertEqual(second["attachments"], [])
+        self.assertEqual(second["outputs"], files[:2])
+        for path in second["handoffs"].values():
+            for mirror in path.values():
+                text = Path(mirror).read_text("utf8")
+                for name in files[2:]:
+                    self.assertNotIn(name, text)
+                    self.assertNotIn(name, str(packet))
+        self.assertIn("A/validate.py", Path(first["handoffs"]["1"]["from_gpt"]).read_text("utf8"))
+        done = self.send("deliver", selected_round=1, outputs=files[:3], presentation="use v1", checks="checked")
+        self.assertEqual(done["outputs"], files[:3])
+        self.assertEqual(done["attachments"], [])
+        self.assertEqual(done["outcome"], "attention")
+        self.assertIn("所选历史版本不同", str(done["remaining"]))
+        self.assertTrue(Path(local["candidate_copies"][files[2]]).read_text("utf8").endswith("v1"))
+        self.assertTrue((self.root/files[2]).read_text("utf8").endswith("v2"))
+
+    def test_hidden_attachment_cannot_expand_discovery_or_alerts(self):
+        for folder in ("A", "B", ".tools", "A/.temp"):
+            (self.root/folder).mkdir()
+        source, output, helper = "A/index.md", "A/out.md", ".tools/verify.py"
+        (self.root/source).write_text("original", "utf8")
+        unrelated = ["B/other.md", "B/other.xlsx", ".tools/cache.xlsx", "A/.temp/note.docx"]
+        def build(**kwargs):
+            result = self.fake_codex(**kwargs)
+            names = [output, helper, *unrelated]
+            if len(self.calls) > 1:
+                names.append("A/extra.md")
+            for n in names:
+                (self.root/n).write_text(n, "utf8")
+            result["workspace_audit"]["changed_files"] = [{"path":n} for n in names]
+            result["report"]["artifacts"] = [output, helper]
+            return result
+        with patch.object(cb, "execute_codex_turn", side_effect=build):
+            first = self.team.handle(dict(self.brief(), inputs=[source], outputs=[output]))
+            second = self.send("iterate", feedback="add notes")
+        self.assertEqual(first["candidates"], [])
+        self.assertEqual(second["candidates"], ["A/extra.md"])
+        for i, view in enumerate((first, second)):
+            self.assertEqual(view["attachments"], [helper])
+            self.assertEqual(view["important_files"], [])
+            row = view["history"][i]
+            self.assertEqual(set(row["snapshot"]), {output, helper})
+            self.assertEqual(list(row["candidate_copies"]), view["candidates"])
+            audit = tc.read_json(self.team.path)["history"][i]["unclaimed_changes"]
+            for name in unrelated:
+                self.assertIn(name, audit)
+                self.assertNotIn(name, str(view))
+        self.assertNotIn("B/", str(server.recent_workflows(Path(self.state))))
+        self.assertEqual(self.send("deliver", presentation="default")["outputs"], [output])
+
+    def test_visible_root_files_broaden_only_their_own_root(self):
+        for narrow, wide in (("", "@1/"), ("@1/", "")):
+            with self.subTest(narrow=narrow):
+                scope = tc.ArtifactScope([narrow+"A/out.md", narrow+".tools/check.py",
+                                          narrow+"B/.temp/verify.py", wide+"B/detail.txt", wide+"root.txt"])
+                self.assertTrue(scope.includes(narrow+"A/notes.md"))
+                self.assertFalse(scope.includes(narrow+"B/notes.md"))
+                self.assertTrue(scope.unrelated_sibling(narrow+"B/notes.md"))
+                self.assertFalse(scope.includes(narrow+"root.txt"))
+                self.assertTrue(scope.includes(wide+"C/notes.md"))
+                self.assertFalse(scope.unrelated_sibling(wide+"C/notes.md"))
+                self.assertFalse(scope.includes(wide+".tools/note.xlsx"))
+                self.assertFalse(scope.includes("@2/A/notes.md"))
+
+    def test_build_inherits_outputs_without_relisting_and_can_reset_them(self):
+        for name in ("result.md", "second.md", "support.py", "replacement.md"):
+            (self.root/name).write_text(name, "utf8")
+        names = ["result.md", "second.md"]
+        self.bad_report = dict(summary="initial", ready=True, artifacts=[*names, "support.py"])
+        self.team.handle(dict(self.brief(), outputs=names))
+        self.bad_report = dict(summary="polish", ready=True, artifacts=["support.py"])
+        second = self.send("iterate", feedback="polish first file")
+        self.assertEqual(json.loads(self.calls[-1][1].prompt.splitlines()[-1])["outputs"], names)
+        self.assertEqual(second["outputs"], names)
+        self.assertEqual(second["attachments"], ["support.py"])
+        self.assertEqual(set(second["history"][1]["snapshot"]), {*names, "support.py"})
+        self.bad_report = dict(summary="replace", ready=True, artifacts=["replacement.md"])
+        third = self.send("iterate", feedback="replace both", outputs=[])
+        self.assertEqual(json.loads(self.calls[-1][1].prompt.splitlines()[-1])["outputs"], [])
+        self.assertEqual(third["outputs"], ["replacement.md"])
+        self.assertEqual(third["attachments"], [])
+
+    def test_frozen_input_can_be_explicitly_delivered_and_previewed_from_any_edition(self):
+        source = "index.md"
+        results = [f"result-{i}.md" for i in range(6)]
+        for name in [source, *results]:
+            (self.root/name).write_text(name, "utf8")
+        for selection in (1, 2):
+            self.append("USER_INPUT", f"check edition {selection}")
+            self.bad_report = dict(summary="first", ready=True, artifacts=[source, *results])
+            first = self.team.handle(dict(self.brief(), inputs=[source], outputs=results))
+            self.assertEqual(first["outputs"], results)
+            self.assertNotIn(source, first["history"][0]["snapshot"])
+            self.assertFalse(first["attachments"])
+            self.bad_report = dict(summary="second", ready=True, artifacts=[])
+            second = self.send("iterate", feedback="recheck")
+            self.assertEqual(second["outputs"], results)
+            done = self.send("deliver", presentation="all seven", selected_round=selection,
+                             outputs=["./"+source, *results], checks="opened all files")
+            self.assertEqual(done["remaining"], [])
+            self.assertEqual(done["outcome"], "delivered")
+            self.assertEqual(done["outputs"], [source, *results])
+            self.assertEqual(server._artifact_preview(done["task_id"])["files"],
+                             [str(self.root/n) for n in [source, *results]])
+            self.assertEqual(server._studio_summary(tc.read_json(self.team.path))["outputs_count"], 7)
+
+    def test_changed_input_cannot_be_promoted_or_hidden_as_temporary(self):
+        source = self.root/"index.md"
+        source.write_text("before", "utf8")
+        self.team.handle(dict(self.brief(), inputs=[source.name]))
+        source.write_text("different", "utf8")
+        done = self.send("deliver", presentation="recheck", outputs=[source.name], temporary_files=[source.name],
+                         checks="checked", resolution="done")
+        self.assertEqual(done["outcome"], "attention")
+        self.assertIn("原始依据", str(done["remaining"]))
+        self.assertEqual(done["outputs"], [])
+        self.assertFalse(server._artifact_preview(done["task_id"])["files"])
+
+    def test_report_fallback_bound_root_scope_and_deleted_artifacts(self):
+        sibling = self.base/"external"
+        for root in (self.root, sibling):
+            for project in ("A", "B"):
+                (root/project).mkdir(parents=True)
+        tc.bind_host(dict(self.payload, workspacePaths=[str(self.root), str(sibling)]))
+        self.team = team.Collaboration(self.args, cb)
+        def build(**kwargs):
+            result = self.fake_codex(**kwargs)
+            for name in ("A/deliver.txt", "A/candidate.txt", "B/other.txt"):
+                (sibling/name).write_text("version" * len(self.calls), "utf8")
+            (self.root/"A/unrelated.txt").write_text("different root", "utf8")
+            result["report"]["artifacts"] = ["@1/A/deliver.txt", "@2/unknown", "@1/A/missing", "A/gone.txt"]
+            result["workspace_audit"]["changed_files"] = [
+                {"path": "A/unrelated.txt"}, {"path": "A/gone.txt", "status": "deleted"}]
+            return result
+        with patch.object(cb, "execute_codex_turn", side_effect=build):
+            view = self.team.handle(self.brief())
+            self.assertEqual(view["outputs"], ["@1/A/deliver.txt"])
+            self.assertEqual(view["attachments"], [])
+            self.assertEqual(view["candidates"], ["@1/A/candidate.txt"])
+            self.assertEqual(view["last_result"]["artifacts"], view["outputs"])
+            second = self.send("iterate", feedback="new version")
+        self.assertEqual(second["outputs"], view["outputs"])
+        name = "@1/A/candidate.txt"
+        self.assertNotEqual(*(row["candidate_snapshot"][name] for row in second["history"]))
+        (self.root/"A/gone.txt").write_text("recreated after R1", "utf8")
+        done = self.send("deliver", selected_round=1, outputs=[name, "A/gone.txt", "@1/A/missing"],
+                         presentation="select first", checks="opened")
+        self.assertEqual(done["outputs"], [name])
+        self.assertIn("所选历史版本不同", str(done["remaining"]))
+        self.assertIn("已删除", str(done["remaining"]))
+        self.assertEqual((sibling/"A/candidate.txt").read_text("utf8"), "versionversion")
+        saved = second["history"][0]["candidate_copies"][name]
+        self.assertEqual(server._artifact_preview(done["task_id"])["files"], [saved])
+        Path(saved).write_text("tampered", "utf8")
+        self.assertFalse(server._artifact_preview(done["task_id"])["files"])
+
+    def test_no_implicit_delivery_or_copies_for_deleted_files(self):
+        def build(**kwargs):
+            result = self.fake_codex(**kwargs)
+            (self.root/"other.txt").write_text("possible", "utf8")
+            result["report"]["artifacts"] = ["gone.txt"]
+            result["workspace_audit"]["changed_files"] = [
+                {"path": "gone.txt", "status": "deleted"}, {"path": "other.txt", "status": "added"}]
+            return result
+        with patch.object(cb, "execute_codex_turn", side_effect=build):
+            view = self.team.handle(dict(self.brief(), outputs=["gone.txt"]))
+        self.assertEqual(view["outputs"], [])
+        self.assertEqual(view["important_files"], ["gone.txt"])
+        self.assertEqual(view["candidates"], ["other.txt"])
+        self.assertEqual(view["history"][0]["snapshot"], {})
+        self.assertEqual(self.send("deliver", presentation="no file")["outputs"], [])
+
+    def test_writing_only_ignores_proven_sibling_activity(self):
+        (self.root/"A").mkdir()
+        for n in ("A/data.txt", "A/draft.md"):
+            (self.root/n).write_text("pinned", "utf8")
+        for path, touches, sandbox, expected in (
+            ("B/report.docx", 0, "read-only", "decide"),
+            ("B/report.docx", None, "read-only", "interrupted"),
+            ("B/report.docx", 1, "read-only", "interrupted"),
+            ("B/report.docx", 0, "workspace-write", "interrupted"),
+            ("A/data.txt", 0, "read-only", "interrupted"),
+            ("A/draft.md", 0, "read-only", "interrupted"),
+            ("A/new.txt", 0, "read-only", "interrupted"),
+            ("top.txt", 0, "read-only", "interrupted"),
+            (".tmp/new.txt", 0, "read-only", "interrupted"),
+            (None, 1, "read-only", "interrupted"),
+        ):
+            def review(**kwargs):
+                result = self.fake_codex(**kwargs)
+                result.update(sandbox=sandbox, files_touched=touches)
+                if path:
+                    result["workspace_audit"]["changed_files"] = [{"path":path}]
+                return result
+            receipt = dict(model="gpt-6.2-sol", effort="medium", sandbox="read-only")
+            with self.subTest(path=path, touches=touches, sandbox=sandbox), patch.object(
+                    cb, "execute_codex_turn", side_effect=review), patch.object(team, "runtime_metadata", return_value=receipt):
+                self.append("USER_INPUT", f"review number {len(self.calls)}")
+                view = self.team.handle(dict(self.brief("write"), inputs=["A/data.txt"], outputs=["A/draft.md"]))
+                self.assertEqual(view["stage"], expected)
+                self.assertEqual(self.calls[-1][1].sandbox, "read-only")
+                if expected == "decide":
+                    self.assertNotIn("B/report", str(view))
+                    row = tc.read_json(self.team.path)["history"][0]
+                    self.assertIn(path, row["unclaimed_changes"])
+                    self.assertFalse(row["candidate_copies"] or row["changed"] or row["important_files"])
+                self.send("cancel")
+        # The requested sandbox alone is insufficient evidence for the exception.
+        path, touches, sandbox = "B/report.docx", 0, "read-only"
+        self.append("USER_INPUT", "review without confirmation")
+        with patch.object(cb, "execute_codex_turn", side_effect=review):
+            view = self.team.handle(dict(self.brief("write"), outputs=["A/draft.md"]))
+        self.assertEqual(view["stage"], "interrupted")
 
     def test_scope_must_not_escape_or_mutate_inputs(self):
         (self.root/"ref.txt").write_text("immutable","utf8")
@@ -733,6 +1044,220 @@ class TeamTests(unittest.TestCase):
         os.utime(current,(time.time(),time.time()+4))
         self.assertIn("内容已变更",server._studio_summary(tc.read_json(self.team.path))["problem"])
 
+    def test_report_semantics_first_round_design_and_clean_two_rounds(self):
+        self.bad_report = dict(summary="completed", ready=True, important=[], checks=["tested boundary"],
+                               important_changes=["design", "build", "implementation", "test"])
+        view = self.team.handle(self.brief())
+        args = self.calls[0][1]
+        schema = json.loads(Path(args.schema).read_text("utf8"))
+        for name, prop in schema["properties"].items():
+            self.assertIn(name + ": " + prop["description"], args.prompt)
+        for phrase in ("technical lead", "representative case", "in this turn", "no extra file"):
+            self.assertIn(phrase, args.prompt)
+        self.assertFalse(view["remaining"] or view["open_issues"])
+        self.assertEqual(len(self.calls), 1)
+        view = self.send("iterate", feedback="user changes test case")
+        self.assertNotIn("仍有重要风险", view["next_exchange"])
+        self.assertIn("建议直接交付", view["next_exchange"])
+        self.assertEqual(self.send("deliver", presentation="done", checks="tested")["outcome"], "delivered")
+
+    def test_legacy_and_explicit_issue_decisions_do_not_clear_neighbors(self):
+        both = ["units", "P0-2｜axis"]
+        decline = {"decisions":{"declined":["keep blue"]}}
+        for risks, advice, disposition, remaining in (
+            (["units"], {"optional":["blue"]}, decline, ["units"]),
+            (["units"], {"improvements":["blue"]}, decline, ["units"]),
+            (["units"], {}, decline, []),
+            (["units"], {"optional":["blue"]}, {"resolution":"recalculated"}, []),
+            (["units"], {}, {"resolution":"R9-9 unrelated"}, ["units"]),
+            (both, {"optional":["blue"]}, decline, both),
+            (both, {}, {"resolution":"done"}, both),
+            (both, {}, {"resolution":"已改R1-1", **decline}, both[1:]),
+            (both, {}, {"decisions":{"declined":["P0-2 not applicable"]}}, both[:1]),
+            (both, {}, {"issue_resolutions":{"R1-1":"fixed", "P0-2":{"status":"open"}}}, both[1:]),
+            (both, {}, {"issue_resolutions":[{"id":"P0-2", "status":"rejected", "reason":"measured"}]}, both[:1]),
+            (both, {}, {"resolution":"fixed R1-1 and P0-2", "remaining":"R1-1 still open"}, ["R1-1 still open"]),
+        ):
+            with self.subTest(disposition=disposition, advice=advice):
+                self.append("USER_INPUT", f"check {len(self.calls)}")
+                self.bad_report = dict(summary="legacy", ready=True, important=risks, **advice)
+                view = self.team.handle(self.brief())
+                self.assertEqual(view["history"][0]["important"], risks)
+                self.assertEqual(view["history"][0]["issue_items"][0]["id"], "R1-1")
+                self.assertIn("R1-1 units", Path(view["handoffs"]["1"]["from_gpt"]).read_text("utf8"))
+                done = self.send("deliver", presentation="result", checks="verified", **disposition)
+                self.assertEqual(done["remaining"], remaining)
+                self.assertEqual(done["outcome"], "attention" if remaining else "delivered")
+                self.assertEqual(done["history"][0]["important"], risks)
+        old = {"stage":"complete", "history":[{"important":["R2-1 old", "P0-2 second"]}],
+               "remaining":["R2-1 still open", "R2-1 old", "P0-2 second"]}
+        self.assertEqual(team.issue_groups(old), (["R2-1 still open"], ["P0-2 second"]))
+
+    def test_clean_recheck_advises_verification_without_forcing_a_third_round(self):
+        for route, selection, checks, expected in (
+            ("write", 2, ["verified 15.38%"], "delivered"),
+            ("build", 2, ["verified 15.38%"], "delivered"),
+            ("write", 2, [], "unchecked"),
+            ("write", 1, ["opened old draft"], "attention"),
+        ):
+            with self.subTest(route=route, edition=selection, expected=expected):
+                count = len(self.calls)
+                self.append("USER_INPUT", f"calculate ratio {count}")
+                self.bad_report = dict(summary="error", ready=False, important=["denominator wrong"])
+                first = self.team.handle(self.brief(route))
+                self.bad_report = dict(summary="corrected", ready=True, important=[], checks=["recalculated 15.38% ok"])
+                revised = self.send("iterate", draft="v2", feedback="fixed denominator, please recheck")
+                self.assertEqual(json.loads(self.calls[-1][1].prompt.splitlines()[-1])["previous_issues"],
+                                 ["R1-1 denominator wrong"])
+                self.assertEqual(revised["open_issues"], [])
+                self.assertEqual(revised["remaining"], [])
+                self.assertEqual(revised["recheck_issues"], first["open_issues"])
+                self.assertNotIn("仍有重要风险", revised["next_exchange"])
+                self.assertIn("核实上轮问题", revised["next_exchange"])
+                self.assertIn("建议直接交付", revised["next_exchange"])
+                self.assertEqual(server._studio_summary(tc.read_json(self.team.path))["remaining"], [])
+                mirror = Path(revised["handoffs"]["2"]["from_gpt"]).read_text("utf8")
+                self.assertIn("R1-1 denominator wrong", mirror)
+                self.assertNotIn("## 实质问题", mirror)
+                done = self.send("deliver", presentation="selected", selected_round=selection, checks=checks)
+                self.assertEqual(done["outcome"], expected)
+                self.assertEqual(done["remaining"], ["denominator wrong"] if selection == 1 else [])
+                self.assertEqual(done["history"][0]["issue_items"], first["open_issues"])
+                self.assertEqual(len(self.calls), count+2)
+
+    def test_recheck_preserves_manager_holds_and_nonempty_or_unready_feedback(self):
+        for ready, reported, disposition, expected in (
+            (True, [], {"issue_resolutions":{"R1-1":"remaining"}}, ["units"]),
+            (True, [], {"remaining":"R1-1 still unverified"}, ["units"]),
+            (False, [], {}, ["units", "scale"]),
+            (True, ["scale"], {}, ["units", "scale"]),
+            (True, ["new defect"], {}, ["units", "scale", "new defect"]),
+        ):
+            with self.subTest(ready=ready, reported=reported, disposition=disposition):
+                self.append("USER_INPUT", f"check values {len(self.calls)}")
+                self.bad_report = dict(summary="first", ready=False, important=["units", "scale"])
+                self.team.handle(self.brief())
+                self.bad_report = dict(summary="follow-up", ready=ready, important=reported, checks=["tested"])
+                revised = self.send("iterate", feedback="verify", **disposition)
+                self.assertEqual(revised["remaining"], expected)
+                self.assertIn("仍有重要风险", revised["next_exchange"])
+                if disposition:
+                    # Manager holds survive another clean report until explicitly addressed.
+                    third = self.send("iterate", feedback="check again")
+                    self.assertEqual(third["remaining"], expected)
+                    self.assertEqual(json.loads(self.calls[-1][1].prompt.splitlines()[-1])["previous_issues"],
+                                     ["R1-1 units"])
+                done = self.send("deliver", presentation="restricted", checks="verified")
+                self.assertEqual(done["outcome"], "attention")
+                self.assertEqual(done["remaining"], expected)
+
+    def test_manager_can_reopen_a_clean_recheck_by_id_at_the_limit(self):
+        self.bad_report = dict(summary="first", ready=False, important=["ratio"])
+        self.team.handle(dict(self.brief(), max_rounds=2))
+        self.bad_report = dict(summary="corrected", ready=True, important=[], checks=["recalculated"])
+        revised = self.send("iterate", feedback="please fix")
+        self.assertTrue(revised["auto_closed"])
+        self.assertEqual(revised["outcome"], "unchecked")
+        self.assertIn("核实上轮问题", revised["next"])
+        done = self.send("deliver", presentation="pending", checks="cannot reproduce",
+                         issue_resolutions={"R1-1":{"status":"open","reason":"wrong denominator"}})
+        self.assertEqual(done["outcome"], "attention")
+        self.assertEqual(done["remaining"], ["ratio"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_declined_issue_not_requeued_and_unanswered_issue_survives_resume(self):
+        self.bad_report = dict(summary="findings", ready=True, important=["P1-3 legend", "units"], optional=["blue"])
+        self.team.handle(self.brief())
+        for invalid in ({"unknown":"fixed"}, {"R1-2":"ignore"}, "done", [{"id":"R1-2","status":"open","reason":1}]):
+            with self.assertRaises(ValueError):
+                self.send("iterate", feedback="again", issue_resolutions=invalid)
+        # An unanswered review must not be mistaken for a clean recheck.
+        self.bad_report = dict(summary="new result", ready=False, important=[])
+        self.send("iterate", feedback="check scale", decisions={"declined":"keep blue"},
+                  issue_resolutions=[{"id":"P1-3","status":"declined","reason":"legend visible"}])
+        self.send("iterate", feedback="retest scale")
+        for _, args, _, _ in self.calls[1:]:
+            packet = json.loads(args.prompt.splitlines()[-1])
+            self.assertEqual(packet["previous_issues"], ["R1-2 units"])
+            self.assertIn("P1-3 legend", str(packet["handoff"]["declined_issues"]))
+            self.assertIn("legend visible", str(packet["handoff"]["declined_issues"]))
+            self.assertIn("without new objective evidence", args.prompt)
+        self.assertTrue(self.team.status()["auto_closed"])
+        self.assertEqual(self.team.status()["remaining"], ["units"])
+        self.assertEqual(self.send("deliver", presentation="use", checks="verified")["remaining"], ["units"])
+        self.assertEqual(len(self.calls), 3)
+
+    def test_decline_on_previous_version_cannot_dispose_of_new_issue(self):
+        self.team.handle(self.brief())
+        self.bad_report = dict(summary="new", ready=False, important=["units"])
+        view = self.send("iterate", feedback="check axis", decisions={"declined":"keep blue"})
+        self.assertEqual(view["open_issues"], [{"text":"units", "id":"R2-1"}])
+        self.assertEqual(self.send("deliver", presentation="ok", checks="tested")["remaining"], ["units"])
+
+    def test_unchanged_issue_keeps_its_id_and_can_be_closed_on_new_edition(self):
+        self.bad_report = dict(summary="risk", ready=True, important=["missing source"])
+        self.team.handle(self.brief())
+        second = self.send("iterate", feedback="check both columns")
+        self.assertEqual(second["history"][1]["issue_items"], second["open_issues"])
+        self.assertEqual(second["open_issues"], [{"id":"R1-1", "text":"missing source"}])
+        final = self.send("deliver", issue_resolutions={"R1-1":"fixed"}, presentation="done", checks="verified")
+        self.assertEqual(final["outcome"], "delivered")
+
+    def test_mcp_combines_instructions_and_revokes_baseline_without_resurrection(self):
+        mcp = server.StdioMcpServer()
+        self.addCleanup(mcp._pool.shutdown)
+        def call(data):
+            result = mcp._dispatch_tool("codex_bridge_team", dict(
+                conversation=self.cid, workdir=str(self.root), wait_seconds=5, request_json=json.dumps(data)))
+            self.assertFalse(result.get("isError"), result.get("content"))
+            return result["structuredContent"]
+        self.bad_report = dict(summary="first", ready=False, important=["units", "scale"])
+        first = call(dict(self.brief(), design="baseline", plan="approach", feedback="first goal",
+                          handoff="extra check", constraints=["fixed"]))
+        self.append("USER_INPUT", "use seconds instead")
+        # A legacy report missing important entirely cannot certify a clean recheck.
+        self.bad_report = dict(summary="done", ready=True)
+        second = call(dict(action="iterate", revision=first["revision"], plan="", feedback="repair",
+                           handoff="repair", issue_resolutions={"R1-1":"fixed"}))
+        final = call(dict(action="iterate", revision=second["revision"], feedback="final test"))
+        for i, (_, args, _, target) in enumerate(self.calls):
+            packet = json.loads(args.prompt.splitlines()[-1])
+            row = final["history"][i]
+            self.assertEqual(args.workflow["packet_sha256"], tc.digest(packet))
+            self.assertEqual(row["packet_sha256"], tc.digest(packet))
+            self.assertEqual(packet["brief"]["constraints"], ["fixed"])
+            self.assertEqual(packet["directions"], ["first goal\n\nextra check","repair","final test"][i])
+            self.assertEqual(row["instructions"], packet["directions"])
+            mirror = Path(final["handoffs"][str(i+1)]["to_gpt"]).read_text("utf8")
+            self.assertIn(packet["directions"], mirror)
+            if i == 0:
+                self.assertEqual(packet["brief"]["design"], "baseline\n\napproach")
+                self.assertIn("当前有效设计\n\nbaseline\n\napproach", mirror)
+            else:
+                self.assertEqual(target, "sample-thread")
+                self.assertIn("use seconds instead", str(packet["brief"]["user_words"]))
+                self.assertEqual(packet["brief"]["design"], "")
+                self.assertNotIn("baseline", str(packet) + mirror)
+                self.assertEqual(packet["previous_issues"], ["R1-2 scale"])
+        result = call(dict(action="deliver",revision=final["revision"],presentation="final",checks="checked",
+                           issue_resolutions=[{"id":"R1-2","status":"resolved","reason":"recalculated"}]))
+        self.assertEqual(result["outcome"], "delivered")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_design_update_only_and_invalid_secondary_fields(self):
+        for key in ("plan", "design", "feedback", "handoff"):
+            with self.assertRaisesRegex(ValueError, key):
+                self.team.handle({**self.brief(), "feedback":"ok", key:[]})
+        self.assertFalse(self.calls)
+        self.team.handle(dict(self.brief(), design="old", plan="old"))
+        second = self.send("iterate", plan="updated", design="updated")
+        third = self.send("iterate", handoff="apply")
+        self.assertEqual(second["shared_brief"]["design"], "updated")
+        self.assertEqual(Path(second["handoffs"]["2"]["to_gpt"]).read_text("utf8").count("updated"), 1)
+        self.assertEqual(third["history"][2]["design"], "updated")
+        self.assertEqual(third["history"][2]["instructions"], "apply")
+        self.assertNotIn("old", str(json.loads(self.calls[-1][1].prompt.splitlines()[-1])))
+
     def test_repeated_risk_numbers_are_grouped_and_other_review_findings_stay_visible(self):
         self.bad_report=dict(summary="check",ready=False,important=["P0-1｜旧稿问题","P0-2｜其他问题"])
         self.team.handle(self.brief("write"))
@@ -798,13 +1323,16 @@ class TeamTests(unittest.TestCase):
             bind([self.root,new,sibling])
             revised=self.send("iterate",feedback="完善表格")
         self.assertEqual(self.calls[-1][1].add_dir,[str(sibling)])
-        self.assertIn("@1/report.txt",initial["outputs"])
-        self.assertEqual(revised["history"][1]["snapshot"]["@1/report.txt"],
+        # Bound roots follow the same opt-in and versioning rules as the main root.
+        self.assertEqual(initial["outputs"],["report.txt"])
+        self.assertEqual(revised["outputs"],["report.txt"])
+        self.assertEqual(initial["candidates"],["@1/report.txt"])
+        self.assertEqual(revised["history"][1]["candidate_snapshot"]["@1/report.txt"],
                          tc.file_digests(sibling,["report.txt"])["report.txt"])
-        self.assertNotEqual(revised["history"][0]["snapshot"]["@1/report.txt"],
-                            revised["history"][1]["snapshot"]["@1/report.txt"])
-        self.assertEqual(Path(initial["history"][0]["copies"]["@1/report.txt"]).read_text("utf8"), "附加目录1")
-        done=self.send("deliver",presentation="第二版",checks=["已实测"])
+        self.assertNotEqual(revised["history"][0]["candidate_snapshot"]["@1/report.txt"],
+                            revised["history"][1]["candidate_snapshot"]["@1/report.txt"])
+        self.assertEqual(Path(initial["history"][0]["candidate_copies"]["@1/report.txt"]).read_text("utf8"), "附加目录1")
+        done=self.send("deliver",presentation="第二版",checks=["已实测"],outputs=["report.txt","@1/report.txt"])
         self.assertEqual(set(server._artifact_preview(done["task_id"])["files"]),
                          {str(self.root/"report.txt"), str(sibling/"report.txt")})
         (sibling/".codex-bridge-local-only").touch()
@@ -951,10 +1479,13 @@ class TeamTests(unittest.TestCase):
         with patch.object(cb, "execute_codex_turn", side_effect=build):
             self.team.handle(self.brief())
             self.send("iterate", feedback="再算一次", outputs=[])
-        done = self.send("deliver", presentation="选择第一版", selected_round=1)
+        # Choosing a round does not implicitly claim its audit. Select the candidate by name.
+        done = self.send("deliver", presentation="选择第一版", selected_round=1, outputs=["auto.py"])
         first = done["history"][0]
-        self.assertIn("auto.py", first["snapshot"])
-        self.assertEqual(Path(first["copies"]["auto.py"]).read_text("utf8"), "1")
+        self.assertNotIn("auto.py", first["snapshot"])
+        self.assertIn("auto.py", first["candidate_snapshot"])
+        self.assertEqual(Path(first["candidate_copies"]["auto.py"]).read_text("utf8"), "1")
+        self.assertEqual(done["outputs"],["auto.py"])
         self.assertEqual(path.read_text("utf8"), "2")
         self.assertTrue(any("所选历史版本不同" in i for i in done["remaining"]))
 

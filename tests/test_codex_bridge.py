@@ -55,12 +55,137 @@ class FakePopen:
         self.returncode = 124
 
 
+@unittest.skipUnless(os.name == "nt", "Windows Store lookup")
+class WindowsStoreFallbackTests(unittest.TestCase):
+    def setUp(self):
+        full = "OpenAI.Codex_26.1215.4371.0_x64__2p2nqsd0c76g0"
+        self.package = {"Name": "OpenAI.Codex", "PublisherId": "2p2nqsd0c76g0", "PackageFullName": full,
+                        "InstallLocation": "C:\\Program Files\\WindowsApps\\" + full}
+        self.binary = Path(self.package["InstallLocation"]) / "app/resources/codex.exe"
+        run = mock.patch.object(bc.subprocess, "run")
+        self.run = run.start()
+        self.addCleanup(run.stop)
+        self.run.return_value.stdout = json.dumps(self.package).encode()
+
+    def test_system_host_and_registered_binary(self):
+        with mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(
+                Path, "resolve", return_value=self.binary):
+            self.assertEqual(bc._registered_windows_codex(), str(self.binary))
+        args, kwargs = self.run.call_args
+        host, *flags, command = args[0]
+        self.assertEqual(Path(host), Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        self.assertEqual(flags, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        self.assertIn("Get-AppxPackage -Name OpenAI.Codex", command)
+        self.assertNotIn("-AllUsers", command)
+        self.assertEqual(kwargs["creationflags"], bc.subprocess.CREATE_NO_WINDOW)
+        self.assertTrue(0 < kwargs["timeout"] <= 5)
+        self.assertTrue(kwargs["check"])
+        self.assertFalse(kwargs.get("shell"))
+        self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+
+    def test_failed_query_and_missing_binary(self):
+        for error in (OSError(), bc.subprocess.TimeoutExpired("powershell", 5),
+                      bc.subprocess.CalledProcessError(1, "powershell")):
+            self.run.side_effect = error
+            self.assertIsNone(bc._registered_windows_codex())
+        self.run.side_effect = None
+        with mock.patch.object(Path, "is_file", return_value=False):
+            self.assertIsNone(bc._registered_windows_codex())
+        with mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(
+                Path, "resolve", return_value=Path(r"C:\elsewhere\codex.exe")):
+            self.assertIsNone(bc._registered_windows_codex())
+
+    def test_bad_identity_and_noncanonical_location(self):
+        root = self.package["InstallLocation"]
+        for data in (b"", b"not JSON", b"[]", b"null", b"\xff"):
+            self.run.return_value.stdout = data
+            self.assertIsNone(bc._registered_windows_codex())
+        for key, value in [("Name", "Other.Codex"), ("PublisherId", "untrusted"),
+                           ("PackageFullName", "OpenAI.Codex_1.2.3.4_x64__untrusted"),
+                           ("InstallLocation", None), ("InstallLocation", root[3:]),
+                           ("InstallLocation", root.replace("C:", r"\\server\share")),
+                           ("InstallLocation", root.replace("WindowsApps", r"temp\..\WindowsApps")),
+                           ("InstallLocation", root.replace("26.", "27."))]:
+            with self.subTest(field=key, value=value), mock.patch.object(Path, "is_file") as probe:
+                self.run.return_value.stdout = json.dumps(dict(self.package, **{key: value})).encode()
+                self.assertIsNone(bc._registered_windows_codex())
+                probe.assert_not_called()
+
+    def test_only_after_existing_candidates(self):
+        with mock.patch.dict(os.environ, {"CODEX_BRIDGE_CODEX_BIN": "", "CODEX_BIN": ""}), \
+                mock.patch.object(bc.shutil, "which", return_value=None), \
+                mock.patch.object(bc, "_extract_windowsapps_root", return_value=None), \
+                mock.patch.object(bc.glob, "glob", return_value=[]), \
+                mock.patch.object(bc.os.path, "isfile", side_effect=lambda p: ".sandbox-bin" in str(p)) as exists, \
+                mock.patch.object(bc, "_registered_windows_codex", return_value=str(self.binary)) as lookup:
+            self.assertIn(".sandbox-bin", bc.find_codex_binary())
+            lookup.assert_not_called()
+            exists.side_effect = None
+            exists.return_value = False
+            self.assertEqual(bc.find_codex_binary(), str(self.binary))
+            lookup.assert_called_once_with()
+            lookup.return_value = None
+            with self.assertRaises(FileNotFoundError):
+                bc.find_codex_binary()
+
+
+class TeamUsageTests(unittest.TestCase):
+    @staticmethod
+    def row(n, tokens, sid="session"):
+        return {"mode": "review" if n == 1 else "resume", "ok": True, "session_id": sid,
+                "workflow": {"budget_version": 5, "id": "test", "owner_key": "owner", "round": n, "limit": 3},
+                "usage": dict(zip(("input_tokens", "cached_input_tokens", "output_tokens",
+                                   "reasoning_output_tokens"), tokens))}
+
+    def test_observed_resume_deltas_without_modifying_evidence(self):
+        first = self.row(1, (57846, 37026, 2730, 1140))
+        second = self.row(2, (133572, 107189, 4498, 1566))
+        original = json.dumps([first, second])
+        tail, stats = bc.BridgeTelemetryStore._summarize([first, second], 1)
+        self.assertEqual(stats["total_input_tokens"], 133572)
+        self.assertEqual(stats["total_cached_input_tokens"], 107189)
+        self.assertEqual(stats["total_output_tokens"], 4498)
+        self.assertEqual(stats["total_calls"], 2)
+        self.assertEqual(tail[0]["usage"], self.row(2, (75726, 70163, 1768, 426))["usage"])
+        self.assertEqual(json.dumps([first, second]), original)
+
+    def test_interleaved_three_rounds_do_not_mix_sessions(self):
+        rows = [self.row(1, (120, 30, 40)), self.row(1, (31, 20, 10), "other"),
+                self.row(2, (220, 64, 52)), self.row(3, (350, 156, 76))]
+        tail, stats = bc.BridgeTelemetryStore._summarize(iter(rows), 4)
+        self.assertEqual([r["usage"]["input_tokens"] for r in tail], [130, 100, 31, 120])
+        self.assertEqual(stats["total_input_tokens"], 381)
+        self.assertEqual(stats["total_cached_input_tokens"], 176)
+
+    def test_unknown_resets_standalone_and_different_owners_are_left_alone(self):
+        first = self.row(1, (100, 40, 20))
+        for second in [self.row(2, (20, 10, 5)), self.row(2, (180, 140, 40)),
+                       self.row(3, (180, 80, 50)), self.row(2, (150, 80, 23), "different"),
+                       self.row(2, (199,)), dict(self.row(2, (200, 50, 40)), mode="run"),
+                       dict(self.row(2, (210, 60, 30)), workflow=None),
+                       dict(self.row(2, (195, 70, 60)), ok=False)]:
+            self.assertEqual(bc.BridgeTelemetryStore._summarize([first, second], 1)[0], [second])
+        for k in ("id", "owner_key", "budget_version"):
+            other = self.row(2, (180, 80, 45))
+            other["workflow"][k] = "different"
+            self.assertEqual(bc.BridgeTelemetryStore._summarize([first, other], 1)[0], [other])
+
+
 class CodexBridgeUnitTests(unittest.TestCase):
     def test_bundled_schema_is_strict_mode_compliant(self) -> None:
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         assert_strict_schema(self, schema)
         review_schema = json.loads(REVIEW_SCHEMA_PATH.read_text(encoding="utf-8"))
         assert_strict_schema(self, review_schema)
+        collaboration = json.loads(SCHEMA_PATH.with_name("collaboration.schema.json").read_text(encoding="utf-8"))
+        assert_strict_schema(self, collaboration)
+        self.assertEqual(set(collaboration["properties"]), {
+            "summary", "ready", "important", "improvements", "optional", "checks", "artifacts", "important_changes"})
+        for name, spec in collaboration["properties"].items():
+            self.assertTrue(spec["description"].strip(), name)
+            self.assertEqual(spec["type"], {"summary": "string", "ready": "boolean"}.get(name, "array"))
+            if spec["type"] == "array":
+                self.assertEqual(spec["items"], {"type": "string"})
 
     def test_plugin_manifest_has_expected_fields(self) -> None:
         manifest = json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))
@@ -112,9 +237,60 @@ class CodexBridgeUnitTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["session_id"],"thread-safe")
             self.assertEqual(result["report"]["summary"],"work completed")
+            self.assertTrue(result["missing_important"])
+            self.assertEqual(result["report"]["important"], [])
             self.assertEqual(set(result["monitor_warnings"]),{"start_call","update_call","finish_call","legacy_board"})
             self.assertEqual(launched.call_count,1)
             self.assertTrue(json.loads((Path(result["run_dir"])/"result.json").read_text("utf8"))["ok"])
+
+    def test_team_cli_audit_is_not_a_handoff_or_a_worker_write(self):
+        for mode, change, write_event, success in (
+            ("run", "B/unrelated.txt", False, True),
+            ("review", "B/unrelated.txt", False, True),
+            ("review", "A/draft.txt", False, False),
+            ("review", "B/unrelated.txt", True, False),
+            ("review", None, True, False),
+        ):
+            with self.subTest(mode=mode, change=change, event=write_event), RetryingTemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                wd = root/"work"
+                (wd/"A").mkdir(parents=True)
+                (wd/"B").mkdir()
+                (wd/"A/draft.txt").write_text("draft", "utf8")
+                def stream(cmd, **kwargs):
+                    events = [{"type":"thread.started", "thread_id":"thread-test"}]
+                    if change:
+                        (wd/change).write_text("concurrent change", "utf8")
+                    if mode == "run":
+                        for name in ("A/draft.txt", "A/helper.py", "A/extra.txt"):
+                            (wd/name).write_text("new result", "utf8")
+                    if write_event:
+                        events.append({"type":"item.completed", "item":{"type":"file_change",
+                                       "changes":[{"path":"A/reverted.txt","kind":"update"}]}})
+                    events.append({"type":"turn.completed"})
+                    Path(cmd[cmd.index("-o")+1]).write_text(json.dumps({
+                        "summary":"checked", "ready":True, "artifacts":["A/helper.py"]}), "utf8")
+                    return 0, "\n".join(map(json.dumps, events)), "", None
+                args = cb.build_parser().parse_args([mode, "--workdir", str(wd), "--prompt", "test",
+                        "--state-dir", str(root/"state"), "--no-auto-context", "--raw-prompt",
+                        "--schema", str(SCHEMA_PATH.with_name("collaboration.schema.json"))])
+                args.workflow = {"budget_version":5, "id":"0123456789ab", "stage":"work" if mode=="run" else "review",
+                                 "round":1, "limit":2, "packet_sha256":"a"*64, "user_steps":["U1"]}
+                args.team_outputs = ["A/draft.txt"]
+                with mock.patch.object(cb,"load_user_config",return_value={"model":"gpt-6.2-astra"}), mock.patch.object(
+                        cb,"find_codex_binary",return_value="codex"), mock.patch.object(cb,"_run_codex_streaming",side_effect=stream):
+                    result = cb.execute_codex_turn(mode=mode,args=args,alias="team-0123456789ab-test",target_session_id=None)
+                self.assertEqual(result["ok"], success, result.get("error"))
+                self.assertEqual(result["files_touched"], int(write_event))
+                if change:
+                    self.assertIn(change, str(result["workspace_audit"]))
+                handoff = Path(result["handoff_path"]).read_text("utf8")
+                self.assertNotIn("B/unrelated", handoff)
+                self.assertNotIn("A/extra", handoff)
+                if mode == "run":
+                    self.assertIn("A/helper.py", handoff)
+                    self.assertIn("A/draft.txt", handoff)
+                    self.assertEqual(result["orchestrator_gate"]["changed_file_count"], 2)
 
     def test_models_catalog_reads_cache_and_config(self) -> None:
         with RetryingTemporaryDirectory() as td:

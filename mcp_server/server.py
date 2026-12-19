@@ -38,10 +38,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
 import context_sync as cs  # noqa: E402
-from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, issue_groups, round_counts, pause_notice  # noqa: E402
-from team_context import PREFLIGHT_CODES, preflight, atomic_json, artifact_path, bound_outputs, delivery_outputs, file_digests, file_stamps, tracked_files, check_shareable, digest, material_changed, private_workspace, read_json  # noqa: E402
+from team import AUDIT_LIMIT, DISCUSSION_LIMIT, REPAIR_LIMIT, NEXT, Collaboration, issue_groups, issue_label, round_counts, pause_notice  # noqa: E402
+from team_context import (PREFLIGHT_CODES, preflight, atomic_json, artifact_path, available_artifacts, bound_outputs,
+                          delivery_outputs, edition_fingerprints, file_digests, file_stamps, tracked_files, check_shareable, digest,
+                          material_changed, private_workspace, read_json)  # noqa: E402
 
-SERVER_INFO = {"name": "monitor", "version": "5.0.1"}
+SERVER_INFO = {"name": "monitor", "version": "6.0.0"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"
@@ -68,12 +70,18 @@ RESOURCES: list[dict[str, Any]] = [
 # the model list as well as in the tool schema, without sending any task data.
 REQUEST_HINT = (
     'action 放在 request_json 字符串内部。start 传 goal，按 GPT 的分工选 mode。'
-    'writing 用 draft 或 outputs 交当前稿，原始数据和固定依据放 inputs。修订原路径也可复看。building 交实施目标，可附 handoff 或 design。'
+    '共享目录优先选子项目 workdir。writing 用 draft 或 outputs 交当前稿只读审阅，固定依据放 inputs。'
+    'building 交目标和硬约束 constraints，授权内可由 GPT 优化架构、实测难例并同轮实施。'
+    'design、plan 合并为可调整设计，续轮重传替换，空串撤销。feedback、handoff 合并为本轮要求。'
     'context 可补充背景、文件及已有工作。outputs 只填确定的相对文件路径，预期效果写进 acceptance。按本轮收益、风险、可验证性与时间自主选择 '
     'models.work_model / work_effort 或 review_model / review_effort，models.reason 可说明依据。'
     '实施默认最新旗舰，至少 high。档位从可用清单中选，额外推理值得时可用 xhigh 或更高档。'
-    '收到结果后亲自核实。实质改稿或实测发现缺口时建议 iterate，带 revision 和反馈或修订稿。第三轮仅处理重大遗留、回归或关键更正。'
-    '交付用 deliver 加 revision、presentation，可附成稿 draft、实测 checks、重要未决事项 remaining。outputs 仅列成品，临时审查文件用 temporary_files 单列。'
+    '亲自用原件或成品核对一两个关键样例，缺原件说明边界。达标首轮即可交付。'
+    'iterate 带 revision 和失败现象、影响、停止标准或修订稿。第三轮仅处理重大遗留、回归或关键更正。'
+    'iterate 省略 outputs 沿用上轮成品，传 [] 重置。iterate 或 deliver 可用 outputs 提升 attachments 或 candidates。'
+    '复验 recheck_issues 后记录 checks，未解决的按编号留项。用 issue_resolutions 逐项处置，'
+    '如 [{"id":"R1-1","status":"resolved","reason":"已复算"}]，也可按编号映射，状态可用 resolved、declined、remaining。'
+    '交付用 deliver 加 revision、presentation，可附成稿 draft、实测 checks、重要未决事项 remaining。只有交付时可将未变动的固定输入显式列入 outputs，临时文件用 temporary_files 单列。'
     'reason 可说明继续或收尾的依据。无需预设轮数，最多三轮。'
 )
 
@@ -162,7 +170,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_bridge_team",
         "title": "Submit one Gemini and Codex exchange",
-        "description": "Gemini leads. For user-authorized research, public or synthetic material start with a draft for read-only feedback (writing) or a design for direct implementation (building). Decide after inspecting each result whether to iterate in the same session or deliver. Three is a ceiling, not a target. Deliver at any round with Gemini decisions, checks and important open questions. No separate approval or GPT self-review. Use cancel to end. Report a failed start immediately. See prompt_contract.md.",
+        "description": "Gemini leads as sole user contact. Choose model and effort. Use a project workdir. writing is read-only. In building GPT may refine the design and implement and test in one turn within existing permissions and constraints. Independently check representative originals or results. Reject low-value advice and deliver once adequate, even after round one. Iterate in the same session only for an observed gap, impact and stopping criterion. Respect stop and the limit of three. Use cancel to end. Report a failed start immediately. See prompt_contract.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -430,6 +438,11 @@ def _studio_summary(task: dict) -> dict:
         return {k: _summary_text(models.get(k), 160) for k in
                 ("worker", "work_effort", "reviewer", "review_effort", "reason", "effort_source")}
 
+    def resolutions(source):
+        return [{"id": _summary_text(row["id"], 40), "status": row["status"],
+                 "reason": _summary_text(row.get("reason"), 180)}
+                for row in source.get("issue_resolutions", [])[:24]]
+
     history = []
     for entry in task.get("history", [])[-3:]:
         history.append({
@@ -437,7 +450,10 @@ def _studio_summary(task: dict) -> dict:
             "summary": _summary_text(entry.get("summary"), 360), "models": selection(entry),
             "decision_reason": _summary_text(entry.get("decision_reason"), 220),
             "ready": entry.get("ready") is True, "decisions": decisions(entry),
-            **{k: strings(entry.get(k)) for k in ("important", "improvements", "optional", "checks", "important_files")},
+            "important": strings([issue_label(item) for item in entry.get("issue_items", [])] or entry.get("important")),
+            "issue_resolutions": resolutions(entry),
+            **{k: strings(entry.get(k)) for k in ("important_changes", "improvements", "optional", "checks",
+                                                 "important_files", "attachments")},
             "changes": [{"path": _summary_text(n, 180), "status": _summary_text(str(label), 35)}
                         for n, label in list((entry.get("changed") or {}).items())[:30]],
         })
@@ -448,6 +464,7 @@ def _studio_summary(task: dict) -> dict:
     changes = _delivery_changes(task)
     outputs = delivery_outputs(task)
     primary, carried = issue_groups(task)
+    labels = {item["text"]: issue_label(item) for item in task.get("open_issues", [])}
     problem = task.get("problem") or ""
     changed = bool(changes)
     if changed and not problem:
@@ -464,8 +481,9 @@ def _studio_summary(task: dict) -> dict:
         "can_stop": stage in {"working", "decide"} and not closed and task["round"] + int(running) < task["limit"],
         "summary": _summary_text(task.get("presentation") or last.get("summary"), 460),
         "problem": _summary_text(problem, 240),
-        "remaining": strings([item for item in primary if item != task.get("problem")]),
-        "review_pending": strings(carried), "additional_problems": strings(changes),
+        "remaining": strings([labels.get(item, item) for item in primary if item != task.get("problem")]),
+        "review_pending": strings([labels.get(item, item) for item in carried]), "additional_problems": strings(changes),
+        "issue_resolutions": resolutions(task), "attachments": strings(available_artifacts(task, task.get("attachments", []))),
         "monitor_warning": _summary_text(task.get("monitor_warning"), 180),
         "next_exchange": _summary_text(task.get("next_exchange"), 320) if stage == "decide" and not closed else "",
         "decisions": decisions(task), "checks": strings(task.get("checks")),
@@ -492,10 +510,24 @@ def _artifact_preview(task_id: str) -> dict:
             draft = task.get("final_draft") or selected.get("draft") or ""
             preview = _summary_text(draft, 12000) if draft else ""
             files = []
+            historical = number < len(history) and "candidate_snapshot" in selected
+            versions = edition_fingerprints(task, selected) if historical else {}
             for rel in delivery_outputs(task)[:30]:
                 try:
                     path = artifact_path(Path(task["workdir"]), rel, task.get("output_roots", []))
                     check_shareable(str(path))
+                    if historical:
+                        # Never present the latest workspace bytes as a selected older edition.
+                        stamp = versions.get(Path(rel))
+                        if not stamp or not re.fullmatch("[a-f0-9]{64}", stamp):
+                            continue
+                        if stamp != task.get("snapshot", {}).get(rel):
+                            archive = folder / "versions" / task_id / stamp
+                            if archive.resolve() != archive.absolute():
+                                continue
+                            path = artifact_path(archive, path.name)
+                            if path.stat().st_size > 8 * 1024 * 1024 or file_digests(archive, [path.name])[path.name] != stamp:
+                                continue
                     if path.is_file():
                         files.append(str(path))
                 except (OSError, ValueError):

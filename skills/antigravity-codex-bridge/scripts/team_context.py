@@ -574,6 +574,95 @@ def artifact_path(root: Path, name: str, extras=()) -> Path:
     return relative_file(root, name)
 
 
+def artifact_name(raw: str) -> str:
+    """Use one spelling for claims, audit keys and historical lookups."""
+    path = Path(raw.replace("\\", "/"))
+    if path.anchor or ":" in raw or ".." in path.parts or not path.name:
+        raise ValueError("Use relative workspace paths.")
+    return path.as_posix()
+
+
+def _location(name):
+    parts = Path(name).parts
+    tag = parts[0] if re.fullmatch(r"@[1-9]\d*", parts[0]) and len(parts) > 1 else ""
+    if tag:
+        parts = parts[1:]
+    visible = all(not part.startswith(".") for part in parts)
+    return (tag, Path(parts[0]) if visible and len(parts) > 1 else None, visible)
+
+
+class ArtifactScope:
+    """Narrow discovery by top-level directory, keeping bound roots distinct."""
+    def __init__(self, anchors):
+        self.folders = {}
+        self.whole_roots = set()
+        for name in anchors:
+            tag, top, visible = _location(name)
+            if not visible:
+                continue  # Hidden files can be owned, but cannot grant discovery.
+            if top is None:
+                self.whole_roots.add(tag)
+            else:
+                self.folders.setdefault(tag, set()).add(top)
+        for tag in self.whole_roots:
+            self.folders.pop(tag, None)
+
+    def includes(self, name):
+        tag, top, visible = _location(name)
+        return visible and (not self.folders or tag in self.whole_roots or top in self.folders.get(tag, ()))
+
+    def unrelated_sibling(self, name):
+        tag, top, _ = _location(name)
+        return top is not None and tag in self.folders and top not in self.folders[tag]
+
+
+def deleted_change(status):
+    # Git porcelain also uses D, AD, MD, etc. A reverted untracked file
+    # is separately excluded by the existence check.
+    return status == "deleted" or bool(re.fullmatch(r"[ MADRCU]*D[ MADRCU]*", status))
+
+
+def artifact_claims(root, extras, sources, declared, hints, changes, *, build):
+    """Only checked files can establish ownership. Audit observations alone never do."""
+    evidence = {artifact_path(root, n) for n in sources}
+    deleted = {Path(n) for n, status in changes.items() if deleted_change(status)}
+    seen = set()
+
+    def existing(names):
+        valid = []
+        for raw in names:
+            try:
+                name = artifact_name(raw)
+                check_shareable(name)
+                path = artifact_path(root, name, extras)
+                if path in evidence or path in seen or Path(name) in deleted or not path.is_file():
+                    continue
+            except (ValueError, OSError):
+                continue
+            seen.add(path)
+            valid.append(name)
+        return valid
+
+    outputs = existing(declared)
+    # A read-only reviewer cannot nominate additional workspace files for delivery.
+    reported = existing(hints) if build else []
+    if not declared:
+        outputs, reported = reported, []
+    owned = {Path(n) for n in [*outputs, *reported]}
+    return outputs, reported, {n: s for n, s in changes.items() if Path(n) in owned}
+
+
+def check_review_activity(changes, audit, anchors, sandbox, touched):
+    """Only a complete audit and explicit zero worker writes can excuse a sibling edit."""
+    if sandbox != "read-only" or (touched is not None and (type(touched) is not int or touched != 0)):
+        raise ValueError("Read-only review reported worker writes or invalid permissions.")
+    if changes:
+        scope = ArtifactScope(anchors)
+        if (touched != 0 or audit.get("truncated") or audit.get("mode") not in ("git", "filesystem")
+                or not all(scope.unrelated_sibling(n) for n in changes)):
+            raise ValueError("The files changed during read-only feedback.")
+
+
 def bound_outputs(task, binding):
     """Do not renumber an archived path when a folder is unbound or becomes local-only."""
     if not task.get("output_roots"):
@@ -628,9 +717,30 @@ def tracked_files(task):
                  for group in (task.get("contract", {}).get("inputs", {}), task.get("snapshot", {})))
 
 
+def edition_fingerprints(task, edition):
+    """Frozen inputs are valid across editions without duplicating them in version storage."""
+    sources = task.get("contract", {}).get("inputs", {})
+    return {Path(name): stamp for group in (edition.get("snapshot", {}), edition.get("candidate_snapshot", {}), sources)
+            for name, stamp in group.items()}
+
+
+def available_artifacts(task, names):
+    """Preserve legacy projections. New editions must not offer deleted or detached files."""
+    if "artifact_anchors" not in task:
+        return names
+    available = []
+    for name in names:
+        try:
+            if artifact_path(Path(task["workdir"]), name, task.get("output_roots", [])).is_file():
+                available.append(name)
+        except (ValueError, OSError):
+            continue
+    return available
+
+
 def delivery_outputs(task):
     ignored = temporary_files(task)
-    return [n for n in task.get("outputs", []) if n not in ignored]
+    return available_artifacts(task, [n for n in task.get("outputs", []) if n not in ignored])
 
 
 def file_stamps(task, extras):

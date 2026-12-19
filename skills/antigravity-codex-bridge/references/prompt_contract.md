@@ -1,8 +1,18 @@
-# Codex Bridge 5 · 协作指南
+# Codex Bridge 6 · 协作指南
 
 MCP 服务 codex-bridge_monitor。先读 codex_bridge_team_status 的 conversation、workdir 对应状态和用户步号。将下面单个动作作为 JSON 字符串传入 codex_bridge_team 的 request_json，外层同时传当前 conversation、workdir 绝对路径和 wait_seconds=45。若 running=true，继续用状态工具等待，勿重复提交。后续动作带最新 revision。不需要 consult、agree、audit、finish 或双审签名。
 
 ## 交接内容
+
+用户决定目标、硬要求和授权。Gemini 是唯一对话入口，自主选档、验收与取舍，仅就无法推断的目标冲突、额外授权或重大成本请用户决定。共享工作区优先把 workdir 设为具体子项目。下面字段由两边自行交接，无需用户填写。
+
+- constraints 是硬约束。design 与 plan 合并去重后成为可调整设计。续轮省略两者即沿用，传任一字段替换，传空串撤销。feedback 与 handoff 合并为本轮目标，均空时使用新传的设计，首次实施也可直接用 goal。用户最新更正优先。
+- building 的 GPT 可纠正初案，优化架构、分类或技术路线，先用代表性难例验证，再同轮实施、自测。仅在错误路线将导致大量不可逆返工时先交可用样例和建议。设计权不增加文件、目录、网络、子代理或写入权限。writing 始终只读。
+- GPT 的 summary 写完成概况，important_changes 写主要修改、方案取舍、偏离依据和复验方法，checks 记录实测与边界。important 仅列仍影响正确性、使用或结论的问题，说明依据、影响和修法，无则 []。ready 仅在无未决实质缺陷时为真。improvements 是非阻断改进，optional 是偏好。artifacts 只列本任务成品与关键脚本的相对路径。
+- building 用 outputs 列出成品，GPT 另报的文件为 attachments。iterate 省略 outputs 会沿用上轮成品，传完整列表可替换，传 [] 清除旧声明。首次未声明或清除后，采用本轮有效的 artifacts。工作区其他变化只作审计，候选按各绑定目录分别收窄，隐藏目录中的附件不扩大范围。iterate 或 deliver 可将选中的附件和候选加入完整 outputs 列表。
+- 固定 inputs 不可作为派工产物。若其中包含经理事先完成的成品，可在 deliver 的 outputs 中显式列入，插件会核对原始指纹。选旧版用 selected_round，若工作区不同，先核实 copies 或 candidate_copies 留存的版本，原件不会被自动覆盖。超过 8 MiB 的文件只有指纹，应分轮另存。
+- 逐项核对 open_issues。iterate 和 deliver 都可传 issue_resolutions，示例为 [{"id":"R1-1","status":"resolved","reason":"对照原始读数复算一致"}] 或 {"P0-2":"remaining"}。支持 resolved/fixed、declined/rejected、remaining/open。也可在 resolution、decisions.declined、remaining 明示编号。无新证据不再提出已拒项。不要用一句笼统说明消除多项风险。
+- 复查返回 ready=true 且 important=[] 时，上轮尚未处置的问题转入 recheck_issues，经理显式留项继续保留在 open_issues。独立复验通过即可带 checks 交付，不必再填一次处置表。若复验失败，可按原编号标为 remaining。选用旧版时仍按该版的问题记录验收。
 
 - start 时用 context 说明任务背景、已做的工作、关键假设和依据。写作交初稿，实施交目标，已有设计可附上。focus 最好指出一个真正会改变结果的问题，给 GPT 独立查证和提出更好做法的空间。无需填写无关字段。
 - 续做前看当前任务的 shared_brief、shared_steps 和 history。同一任务的 iterate 自动补入上次派工后新增的用户原话。话题已经切换就先结束旧任务，不要把另一项任务混进来。更早的原话和可见结论仍用 history 和 findings 选取，不复制整段对话。
@@ -40,7 +50,7 @@ MCP 服务 codex-bridge_monitor。先读 codex_bridge_team_status 的 conversati
 
 ## 续做与交付
 
-首轮后，若核心论证、证据或结构实质改写，建议交原 GPT 核对修订稿。实施时按实际使用方式换数据、操作或检查导出，发现实质缺口就带现象和目标返修。关键核查依据补齐或用户更正影响成果时也可续做。仅润色、偏好或独立验证已达标可直接交付。
+Gemini 独立抽查一两个关键样例，直接对照获授权原件或操作实际成品，避免共同沿用摘要中的错误。缺原件说明证据边界。返工写清失败现象、影响和停止标准。拒绝低价值建议无需返工，首轮达标即可交付。
 第二轮后只为重大遗留、回归或关键更正进入第三轮，聚焦原问题与相关影响。由 Gemini 决定是否采纳，跳过建议时用 reason 简述取舍，省略也不阻止交付。
 
 ```json

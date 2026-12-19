@@ -88,6 +88,53 @@ def _extract_windowsapps_root(config_path: Path) -> str | None:
     return os.path.normpath(m.group(1)) if m else None
 
 
+def _registered_windows_codex() -> str | None:
+    """Last resort when WindowsApps cannot be listed and config.toml has no usable path."""
+    import ctypes
+
+    # Do not search PATH or trust a caller-supplied shell, script, module or package name.
+    command = (
+        r"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        r"Import-Module ($PSHOME + '\Modules\Appx\Appx.psd1') -ErrorAction Stop; "
+        r"Appx\Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | "
+        r"Where-Object { $_.SignatureKind -eq 'Store' -and !$_.IsDevelopmentMode } | "
+        r"Select-Object Name,PublisherId,PackageFullName,InstallLocation | ConvertTo-Json -Compress"
+    )
+    try:
+        directory = ctypes.create_unicode_buffer(32768)
+        if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory)) < len(directory):
+            return None
+        shell = Path(directory.value) / "WindowsPowerShell/v1.0/powershell.exe"
+        env = build_codex_env()
+        env["PSModulePath"] = str(shell.parent / "Modules")
+        proc = subprocess.run(
+            [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True, cwd=shell.parent,
+            env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        package = json.loads(proc.stdout)
+        if not isinstance(package, dict) or package.get("Name") != "OpenAI.Codex" or (
+            package.get("PublisherId") != "2p2nqsd0c76g0"
+        ):
+            return None
+        full = package.get("PackageFullName")
+        root = package.get("InstallLocation")
+        if not isinstance(full, str) or not re.fullmatch(
+            r"OpenAI\.Codex_[0-9]{1,5}(?:\.[0-9]{1,5}){3}_(?:x64|arm64|x86|neutral)__2p2nqsd0c76g0", full
+        ):
+            return None
+        if not isinstance(root, str) or not re.fullmatch(
+            r"[A-Z]:\\(?:Program Files\\)?WindowsApps\\" + re.escape(full), root, re.IGNORECASE | re.ASCII
+        ):
+            return None
+        binary = Path(root) / "app/resources/codex.exe"
+        if binary.is_file() and binary.resolve(strict=True) == binary:
+            return str(binary)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def find_codex_binary(explicit: str | None = None, *, codex_home: Path | None = None) -> str:
     """Locate official OpenAI Codex CLI across Windows, macOS, and Linux (CLI + Desktop bundles)."""
     if explicit:
@@ -150,6 +197,11 @@ def find_codex_binary(explicit: str | None = None, *, codex_home: Path | None = 
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             return os.path.normpath(candidate)
+
+    if os.name == "nt":
+        registered = _registered_windows_codex()
+        if registered:
+            return registered
 
     raise FileNotFoundError(
         "Could not locate `codex` CLI in PATH or standard installation locations. "
@@ -497,7 +549,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "5.0.1"},
+                        "clientInfo": {"name": "codex-bridge", "version": "6.0.0"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -1060,8 +1112,43 @@ class BridgeTelemetryStore:
                 fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     @staticmethod
+    def _round_usage(record, previous):
+        """Codex reports session totals on team resume. Never change the raw log."""
+        usage = record.get("usage")
+        workflow = record.get("workflow")
+        if not isinstance(usage, dict) or not isinstance(workflow, dict) or workflow.get("budget_version") != 5:
+            return record
+        key = (workflow.get("owner_key"), workflow.get("id"), record.get("session_id"))
+        number = workflow.get("round")
+        if not all(isinstance(v, str) and v for v in key) or type(number) is not int or not 1 <= number <= 3:
+            return record
+        # Only compare adjacent, successful exchanges of the same bound task.
+        fields = ("input_tokens", "cached_input_tokens", "output_tokens")
+        if not record.get("ok") or not all(type(usage.get(k)) is int and usage[k] >= 0 for k in fields):
+            return record
+        prior = previous.pop(key, None)
+        if number < 3 and number != workflow.get("limit"):
+            # History is streamed. Bound the number of unfinished sessions retained.
+            if len(previous) >= 256:
+                previous.pop(next(iter(previous)))
+            previous[key] = (number, usage)
+        if record.get("mode") != "resume" or not prior or prior[0] != number - 1:
+            return record
+        before = prior[1]
+        delta = dict(usage)
+        for k in (*fields, "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens"):
+            if k in usage and k in before:
+                if type(usage[k]) is not int or type(before[k]) is not int or usage[k] < before[k]:
+                    return record
+                delta[k] = usage[k] - before[k]
+        if delta["cached_input_tokens"] > delta["input_tokens"]:
+            return record
+        return {**record, "usage": delta}
+
+    @staticmethod
     def _summarize(history, limit: int) -> tuple[list, dict]:
         recent = deque(maxlen=limit)
+        previous = {}
         total_calls = succeeded = 0
         total_input = 0
         total_cached = 0
@@ -1071,6 +1158,7 @@ class BridgeTelemetryStore:
         context_synced_calls = 0
         by_model: dict[str, int] = {}
         for r in history:
+            r = BridgeTelemetryStore._round_usage(r, previous)
             recent.appendleft(r)
             total_calls += 1
             succeeded += int(bool(r.get("ok")))

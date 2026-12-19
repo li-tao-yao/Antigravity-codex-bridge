@@ -32,7 +32,10 @@ SKILL_FILES = (
 PLUGIN_FILES = (
     "plugin.json", "README.md", "README_EN.md", "LICENSE", "hooks.json", "mcp_config.json",
     "rules/AGENTS.md", "hooks/quality_gate.py", "assets/logo.svg", "mcp_server/server.py",
-    "ui/dist/dashboard.html", "ui/dist/sidebar.html", "docs/dashboard.png", "docs/sidebar.png",
+    "ui/dist/dashboard.html", "ui/dist/sidebar.html",
+    "docs/bridge-zh.png", "docs/bridge-en.png", "docs/dashboard.png", "docs/dashboard-en.png",
+    "docs/sidebar.png", "docs/sidebar-en.png", "docs/windows.svg", "docs/macos.svg", "docs/linux.svg",
+    "docs/guide.zh-CN.md", "docs/guide.en.md",
     *(f"skills/{SKILL_NAME}/{name}" for name in SKILL_FILES),
 )
 

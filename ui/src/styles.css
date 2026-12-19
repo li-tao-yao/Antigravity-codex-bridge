@@ -385,7 +385,7 @@ td:first-child,.data-row td:nth-child(3) { white-space:nowrap; }
 .fixes ul { margin:5px 0; padding-left:20px; color:var(--ink); overflow-wrap:anywhere; }
 .fixes + div { margin-top:7px; }
 
-/* Studio v5. Keep workflow state in the mast, separate from the result below. */
+/* Studio. Keep workflow state in the mast, separate from the result below. */
 .studio-stack,.studio { min-width:0; align-self:start; }
 .studio-stack > * + * { margin-top:12px; }
 .studio-stack > .breakdown > summary { margin-bottom:10px; }

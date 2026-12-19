@@ -726,6 +726,7 @@ def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
     agent_messages: list[str] = []
     event_count = 0
     event_tail = deque(maxlen=8)
+    touched = set()
 
     # Match text-mode archive iteration. Unicode separators are JSON string data.
     for line in io.StringIO(raw_stdout, newline=None):
@@ -762,6 +763,13 @@ def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
         item = evt.get("item")
         if isinstance(item, dict):
             item_type = str(item.get("type", ""))
+            if item_type == "file_change":
+                # Independent of telemetry and workspace observations. Even a
+                # write later reverted by the worker matters in read-only mode.
+                changes = item.get("changes")
+                paths = {str(c["path"]) for c in (changes if isinstance(changes, list) else [])
+                         if isinstance(c, dict) and c.get("path")}
+                touched.update(paths or {"<unknown>"})
             if item_type in ("agent_message", "assistant_message", "message"):
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
@@ -782,6 +790,7 @@ def parse_jsonl_events(raw_stdout: str) -> dict[str, Any]:
         "errors": errors,
         "last_agent_message": agent_messages[-1] if agent_messages else None,
         "event_count": event_count,
+        "files_touched": len(touched),
         "event_tail": list(event_tail),
     }
 
@@ -1289,6 +1298,9 @@ def execute_codex_turn(
 
     # Normalize before writing conclusions, handoffs or the workspace board.
     collaboration = (getattr(args, "workflow", None) or {}).get("budget_version") == 5
+    # Normalization fills absent arrays. Preserve the distinction between
+    # legacy silence and an explicit all-clear without changing the report schema.
+    missing_important = collaboration and isinstance(report_obj, dict) and "important" not in report_obj
     report_blocked = False
     if collaboration and raw_last_message:
         from team import clean_report
@@ -1311,7 +1323,29 @@ def execute_codex_turn(
                 or (verdict == "approve") == bool(blocking) or not report_obj.get("checked_items")):
             ok = False
             error_parts.append("Incomplete or contradictory read-only review. Check evidence before retrying.")
-    if is_review_phase and workspace_audit.get("changed_files"):
+    changed_entries = workspace_audit.get("changed_files") or []
+    scope_failed = False
+    if collaboration:
+        # The legacy handoff, gate and telemetry are written before the team
+        # record. Project only checked claims here. Keep the full audit local.
+        from team import actual_changes
+        from team_context import artifact_claims, check_review_activity
+        sources = getattr(args, "team_inputs", [])
+        declared = getattr(args, "team_outputs", [])
+        try:
+            changes = actual_changes(workdir, workspace_audit)
+            if is_review_phase:
+                check_review_activity(changes, workspace_audit, [*sources, *declared],
+                                      effective_sandbox, parsed["files_touched"])
+            _, _, owned = artifact_claims(workdir, getattr(args, "add_dir", None) or [], sources, declared,
+                                          (report_obj or {}).get("artifacts", []), changes, build=not is_review_phase)
+            changed_entries = [{"path": n, "status": status} for n, status in owned.items()]
+        except (ValueError, OSError):
+            ok = False
+            scope_failed = True
+            changed_entries = []
+            error_parts.append("Workspace changes failed the task scope or read-only check.")
+    elif is_review_phase and (changed_entries or parsed["files_touched"]):
         ok = False
         error_parts.append("Workspace changed during read-only review. Reconcile changes and audit again.")
     if launch_error:
@@ -1371,7 +1405,6 @@ def execute_codex_turn(
             if isinstance(report_obj.get("key_metrics"), list):
                 key_metrics_payload = report_obj["key_metrics"][:6]
 
-    changed_entries = workspace_audit.get("changed_files") or []
     changed_paths = [
         str(item.get("path") or "") for item in changed_entries if isinstance(item, dict) and item.get("path")
     ]
@@ -1457,9 +1490,12 @@ def execute_codex_turn(
         "approval": effective_approval,
         "usage": parsed["usage"],
         "event_count": parsed["event_count"],
+        "files_touched": parsed["files_touched"],
         "pruned_generated_images": pruned_images,
         "workspace_audit": workspace_audit,
+        **({"scope_failed": True} if scope_failed else {}),
         "report": report_obj,
+        **({"missing_important": True} if missing_important else {}),
         **({"report_blocked": True} if report_blocked else {}),
         "raw_last_message": raw_last_message if report_obj is None else None,
         "error": error_str,
@@ -1511,11 +1547,14 @@ def execute_codex_turn(
         save_sessions(workdir, store, state_dir)
 
     try:
+        handoff_data = envelope
+        if collaboration:
+            handoff_data = {**envelope, "workspace_audit": {"changed_files": changed_entries}}
         handoff_file, board_file = write_handoff_and_update_board(
             workdir=workdir,
             state_dir=state_dir,
             run_dir=run_dir,
-            envelope=envelope,
+            envelope=handoff_data,
             sessions_store=store,
             context_sync_meta=context_sync_meta,
             event_tail=parsed["event_tail"],
@@ -1538,7 +1577,7 @@ def execute_codex_turn(
         duration_sec=duration_sec,
         snapshot_sec=snapshot_sec,
         usage=parsed["usage"],
-        changed_files=workspace_audit.get("changed_files") or [],
+        changed_files=changed_entries,
         conclusion=final_conclusion,
         error=error_str,
         run_dir=str(run_dir),

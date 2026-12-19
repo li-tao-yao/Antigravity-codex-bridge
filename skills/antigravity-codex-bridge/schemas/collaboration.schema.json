@@ -3,42 +3,50 @@
   "additionalProperties": false,
   "properties": {
     "summary": {
+      "description": "Summarize what was completed and what is available now.",
       "type": "string"
     },
     "ready": {
+      "description": "True only if no substantive defect remains unresolved. Gemini decides whether to deliver.",
       "type": "boolean"
     },
     "important": {
+      "description": "Only unresolved problems or delivery risks affecting correctness, use or conclusions. Give evidence, impact and remedy per item. Retain prior issue IDs. Never list completed work. Use [] if none.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "improvements": {
+      "description": "Non-blocking optional improvements with practical value. Use [] if none.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "optional": {
+      "description": "Minor preferences only. Use [] if none.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "checks": {
+      "description": "Actual checks, methods, observed results and limits of verification. Do not claim untested behavior.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "artifacts": {
+      "description": "Relative paths only to existing deliverables and key supporting scripts for this task. Exclude inputs, temporary files and unrelated changes. Use [] if none.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "important_changes": {
+      "description": "Major changes, architecture and approach choices, reasons for deviations and how to recheck them.",
       "type": "array",
       "items": {
         "type": "string"

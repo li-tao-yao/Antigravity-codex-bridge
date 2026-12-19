@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="109" height="36" viewBox="0 0 109 36">
+  <title>Windows ZIP</title>
+  <rect x=".5" y=".5" width="108" height="35" rx="8" fill="#102b3c" stroke="#315669"/>
+  <g transform="translate(-5 0)" stroke="#80efce" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M22 9v12m-5-5 5 5 5-5m-12 6v3h14v-3"/>
+  </g>
+  <text x="65.0" y="23.4" text-anchor="middle" fill="#f2faff" font-family="Segoe UI,Arial,sans-serif" font-size="14.25" font-weight="600">Windows</text>
+</svg>
