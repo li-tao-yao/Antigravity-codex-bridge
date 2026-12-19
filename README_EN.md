@@ -1,31 +1,31 @@
 <p align="center">
-  <img src="docs/bridge-en.png" width="100%" alt="Antigravity Codex Bridge 6.0.0 · Boss-Manager-Tech Lead dual-model collaboration in Google Antigravity">
+  <img src="docs/bridge-en.png" width="100%" alt="Antigravity Codex Bridge 6.0.0 · Bounded Dual-Model Collaboration in Google Antigravity">
 </p>
 
 <p align="center">
   <a href="README.md">简体中文</a> · <strong>English</strong>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#why-not-another-multi-agent-swarm">Philosophy</a> ·
-  <a href="#six-core-innovations">Innovations</a> ·
+  <a href="#design-rationale-and-three-tier-delegation">Design Model</a> ·
   <a href="#architecture-and-modes">Architecture</a> ·
-  <a href="#verifiable-showcases">Showcases</a> ·
-  <a href="#install-or-upgrade">Quick Start</a> ·
+  <a href="#core-mechanisms-and-engineering-design">Engineering</a> ·
+  <a href="#verifiable-walkthroughs">Walkthroughs</a> ·
+  <a href="#install-or-upgrade">Install</a> ·
   <a href="docs/guide.en.md">Full Guide</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0"><img src="https://img.shields.io/github/v/release/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=10B981&labelColor=0F172A" alt="GitHub Release"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0"><img src="https://img.shields.io/github/v/release/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=0D9488&labelColor=0F172A" alt="GitHub Release"></a>
   <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/stargazers"><img src="https://img.shields.io/github/stars/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=2563EB&labelColor=0F172A" alt="GitHub Stars"></a>
-  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&labelColor=0F172A" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Dependencies-Zero-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/MCP%20Apps-Offline%20Dual--View-0EA5E9?style=flat-square&labelColor=0F172A" alt="Offline Dual-View MCP Apps">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-334155?style=flat-square&labelColor=0F172A" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/Python%20Deps-Stdlib%20Only-0F766E?style=flat-square&labelColor=0F172A" alt="No Third-Party Python Packages">
+  <img src="https://img.shields.io/badge/MCP%20Apps-Offline%20Dual--View-0284C7?style=flat-square&labelColor=0F172A" alt="Offline Dual-View MCP Apps">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <strong>Bring the human Boss → Project Manager → Tech Lead workflow directly into Google Antigravity.</strong><br>
-  You stay in one chat with <strong>Gemini</strong>. <strong>Gemini</strong> dispatches <strong>Codex (GPT)</strong> for read-only review or delegated architecture &amp; build,<br>
-  handles context handoffs, independently verifies the output, and delivers within a hard 3-round ceiling.
+  In a single <strong>Google Antigravity</strong> chat, <strong>Gemini</strong> coordinates the work, verifies results, and delivers the final output.<br>
+  <strong>Codex (GPT)</strong> reviews drafts in read-only mode or designs, implements, and tests solutions within the authorized scope.<br>
+  Follow-ups reuse the same Codex session with per-round handoff records, bounded to up to three rounds per task.
 </p>
 
 <p align="center">
@@ -45,56 +45,31 @@
 
 ---
 
-## Why Not Another Multi-Agent Swarm?
+## Design Rationale and Three-Tier Delegation
 
-Using **Gemini** and **Codex (GPT)** together for research writing, data analysis, or complex engineering usually breaks down in one of two ways:
+When combining **Gemini** and **Codex (GPT)** on a research manuscript or a complex engineering task, the main bottleneck is rarely single-turn model capability—it is the collaboration structure itself:
 
-- **Manual tab-switching**: You become a human courier—copying prompts, syncing file paths, translating feedback, and mediating minor disagreements between two windows.
-- **Over-engineered agent swarms & approval theater**: Endless pre-planning committees, model-auditing-model loops, and unbounded reflection burn time and quota—yet still let both models **inherit the exact same upstream error** when they only read the same summary, or loop endlessly over cosmetic nitpicks.
+- Switching between two windows by hand splits prompts, file paths, and revision state across tools, leaving no reliable audit trail.
+- Adding multi-stage pre-planning committees and circular self-review slows delivery—and when both models rely on the same intermediate summary, an upstream calculation or framing error can still pass unnoticed by both sides, while stylistic preferences trigger unnecessary rework.
 
-**Antigravity-codex-bridge** models how effective human teams actually ship—one owner, clear delegation, independent verification, and hard stopping rules:
+**Antigravity-codex-bridge** models the delegation boundaries of an engineering team: source evidence, working drafts, and review records are tracked separately, Gemini owns coordination and original-source spot-checking, and dual-model work stays within a clear three-tier structure:
 
-| Human Role | Assigned To | Owns | Explicitly Does Not Do |
+| Tier | Role | Core Responsibilities | Explicit Boundaries |
 | :--- | :--- | :--- | :--- |
-| **Boss** | **You** | Goals, hard constraints, authorization scope, and cost boundaries; escalations only for genuine goal conflicts, scope changes, or major trade-offs | Copy-pasting prompts/files or arbitrating routine technical preferences |
-| **Project Manager** | **Gemini** | Sole user contact and final decision-maker; chooses model & reasoning effort per round, separates hard `constraints` from adjustable `design`, spot-checks originals or live outputs independently, declines low-value nitpicks, and delivers | Rubber-stamping summaries without checks, or forcing extra rounds once goals are met |
-| **Tech Lead / Reviewer** | **Codex (GPT)** | **`building`**: Empowered within scope to challenge initial plans, refine architecture, test a hard representative case, implement, and self-verify in one turn<br>**`writing`**: Strict `read-only` audit of math, data definitions, logic, and claim boundaries | Expanding file/network/directory permissions, spawning nested review cycles, or hijacking final authorship |
+| **Direction & Scope** | **User** | Sets deliverables, hard constraints, and authorization boundaries; intervenes only on genuine goal conflicts, scope changes, or major cost trade-offs | Does not shuttle prompts or files across apps or arbitrate routine technical preferences |
+| **Coordination & Verification** | **Gemini** | Sole user contact and delivery owner; selects model and reasoning effort per round, separates hard constraints from adjustable design, spot-checks originals or live outputs, and adjudicates findings | Never reports a solo check as dual-verified; avoids extra rounds for low-value stylistic preferences |
+| **Specialist Review / Tech Lead** | **Codex (GPT)** | **`writing`**: Audits calculations, definitions, logic, and claim scope in a strict `read-only` sandbox<br>**`building`**: Refines architecture within constraints, validates a representative hard case, and implements + self-tests in the same turn | Design authority never expands file, folder, network, or write permissions; no nested review loops or unilateral sign-off |
 
-### How It Compares
+### Comparison with Common Workflows
 
-| Dimension | Manual Dual-Window | Typical Multi-Agent Swarms | Antigravity-codex-bridge v6.0 |
+| Dimension | Manual Dual-Window | Typical Multi-Agent Approval Chains | Antigravity-codex-bridge v6.0 |
 | :--- | :--- | :--- | :--- |
-| **User Entry** | Constant copy-paste across apps | Noisy multi-persona chatter | **Single Antigravity chat** led by Gemini |
-| **Design Autonomy** | Manual prompt rewriting | Rigid execution or plan-only churn | **Delegated Tech Lead authority in `building`**: refine design + test hard case + build in Round 1 |
-| **Iteration Control** | Manual stop | Unbounded reflection & self-review loops | **Single warm session + hard 3-round ceiling**; Round-1 delivery allowed; one-click **End after round** |
-| **Risk Governance** | Eyeballing diffs | Coarse pass/fail or silent risk clearing | **Numbered per-issue tracking (`R1-1` / `P0-1`)**; declining a preference never wipes out a real bug |
-| **Shared Workspaces** | Manual file picking | Cross-project diffs pollute context | **4-layer artifact isolation + per-root scope**; zero cross-project contamination & SHA-256 history rollback |
-| **Runtime & Billing** | Ad-hoc scripts | Heavy dependencies & API key billing | **Zero-dependency Python 3.10+ stdlib**; strips API keys by default to use your local Codex subscription |
-
----
-
-## Six Core Innovations
-
-1. **Delegated Tech Lead Design Authority + Standing Design / Round Delta Separation**
-   - Separates immutable `constraints` from an adjustable standing `design` / `plan`. In `building`, Codex can challenge flawed initial assumptions, adopt a stronger architecture or taxonomy within constraints, validate the hardest representative case, and implement + self-test in the same turn—pausing for a sample-first check only when a wrong route risks extensive irreversible rework. Design authority never expands sandbox, folder, network, or write permissions.
-   - Combines and deduplicates `design`/`plan` separately from per-round `feedback`/`handoff` (eliminating silent field overwrite). Follow-up rounds keep, replace, or explicitly withdraw the standing design with `""` so obsolete plans never resurrect, while chronological user corrections always take highest priority.
-2. **4-Layer Shared-Workspace Artifact Isolation & Verified Rollback (New in v6.0)**
-   - When multiple projects share a root folder, the bridge strictly separates **deliverables (`outputs`)**, **supporting scripts (`attachments`)**, **task-owned diffs (`changed`)**, and **local-audit-only workspace changes (`unclaimed_changes`)** across prompts, Markdown handoffs, telemetry, and dashboard views—keeping sibling projects and scratch clutter out of model context.
-   - Structural per-root `ArtifactScope` (zero hardcoded folder names; hidden helper directories never widen discovery) preserves in-scope undeclared files as `candidates` / `candidate_copies`. Selecting an earlier round via `selected_round` verifies archived copy SHA-256 hashes before preview and never overwrites current workspace files.
-3. **Per-Issue ID Governance & Anti-False-Positive Rework Loop (New in v6.0)**
-   - Injects strict 8-field JSON Schema (`collaboration.schema.json`) descriptions directly into worker prompts as a single source of truth—cleanly separating completed work (`important_changes`), empirical checks & limits (`checks`), optional ideas (`improvements` / `optional`), and unresolved material risks (`important`, `[]` when clean).
-   - Assigns stable IDs (`R1-1`, `P0-1`, …) with structured per-item `issue_resolutions` (`resolved`, `declined`, `remaining`). Rejecting a cosmetic preference cannot silently dismiss an independent bug; declined items propagate via `declined_issues` so Codex does not re-raise them without new objective evidence.
-   - When a follow-up cleanly returns `ready=true` and `important=[]`, prior unpinned issues transition to `recheck_issues` so Gemini verifies the fix and delivers cleanly with `checks`—eliminating false "major risk still remains" alarms.
-4. **SHA-256 Frozen Evidence & Independent Spot-Checking**
-   - Immutable `inputs` are pinned by SHA-256 across the entire lifecycle; any source mutation blocks blind follow-ups and flags attention. In `writing`, drafts in `outputs` can be revised in place and re-reviewed in the same session, backed by concurrent-edit detection and independent JSONL `files_touched == 0` enforcement.
-   - Manager rules require Gemini to independently spot-check 1–2 high-impact samples directly against authorized originals or live outputs (declaring evidence limits when originals are absent) so both models never silently inherit the same summary error.
-5. **Bidirectional Markdown Handoffs + Zero-CDN Offline Dual-View MCP Apps**
-   - Every round records human-readable `1-Gemini-to-GPT.md` and `1-GPT-to-Gemini.md` handoffs plus `packet_sha256` fingerprints outside your repository in the bridge state directory.
-   - Ships two prebuilt, single-file offline HTML MCP App views (no Node.js runtime needed, zero external assets): a **Right-Pane Sidebar** for live step traces, applied/kept comparisons, issue dispositions, and one-click artifact/handoff path copy; and a **Global Dashboard** for subscription quota windows, **Requested vs. Runtime-Verified Permissions**, phase timing, and per-round delta token usage across consecutive resumed turns.
-6. **Zero-Dependency, Subscription-First, Cross-Platform Engineering**
-   - Built entirely on the **Python 3.10+ standard library** with zero third-party Python dependencies.
-   - Strips `OPENAI_API_KEY` and `CODEX_API_KEY` from child environments by default so team calls run on your signed-in local Codex subscription instead of accidental API billing.
-   - First-class Windows, macOS, and Linux support: Windows hooks support PowerShell 7, Codex-bundled PowerShell, and Windows PowerShell 5.1, plus signature- and path-verified Microsoft Store `OpenAI.Codex` discovery without touching `WindowsApps` ACLs; ships platform ZIPs, portable `python3` export, and `SHA256SUMS.txt`.
+| **User Entry** | Window switching and manual file syncing | Multi-persona chatter or repetitive checkpoints | **Single Antigravity chat**, coordinated end-to-end by Gemini |
+| **Design Autonomy** | Manual prompt rewriting per turn | Rigid step execution or plan-only iteration | **Delegated Tech Lead authority in `building`**: refine design, test a hard case, and build in Round 1 |
+| **Iteration Control** | Manual stop judgment | Open-ended reflection and circular self-review | **Single warm session + hard 3-round ceiling**; Round-1 delivery allowed; one-click **End after round** |
+| **Issue Governance** | Manual diff inspection | Coarse pass/fail verdicts that can mask open risks | **Stable per-issue IDs (`R1-1` / `P0-1`)** for material risks, separate from ordinary preferences |
+| **Shared Workspaces** | Manual file selection | Sibling-project diffs leak into model context | **Artifact ownership tracking + per-root candidate scoping**, with non-destructive historical preview |
+| **Runtime & Sign-In** | Ad-hoc local scripts | Heavy dependency chains and API-key setup | **Python 3.10+ stdlib only**; strips API-key env vars by default to reuse local Codex sign-in |
 
 ---
 
@@ -102,48 +77,84 @@ Using **Gemini** and **Codex (GPT)** together for research writing, data analysi
 
 ```mermaid
 flowchart LR
-    U["Boss (You)<br/>Goal · Hard Constraints · Scope"] --> G["Project Manager (Gemini · Sole Contact)<br/>Select Model & Effort · Constraints vs Adjustable Design"]
-    G -->|"Quick edit / single-model fit"| D["Gemini completes & delivers directly"]
-    G -->|"writing · Read-Only Review"| W["Codex Reviewer<br/>read-only · no sandbox net · SHA-256 inputs<br/>Graded output: important / improvements / optional"]
-    G -->|"building · Design & Build"| B["Codex Tech Lead<br/>Refine architecture · test hard case · build & self-test<br/>4-layer isolation: outputs / attachments / candidates"]
-    W --> V{"Gemini Independent Verification<br/>Spot-check originals/outputs · Per-ID disposition<br/>Same Codex session · Max 3 rounds"}
+    U["User<br/>Goal · Hard Constraints · Scope"] --> G["Gemini (Lead Coordinator · Sole Contact)<br/>Model & Effort Selection · Constraints vs Adjustable Design"]
+    G -->|"Single-model fit"| D["Gemini completes and delivers directly"]
+    G -->|"writing · Read-Only Review"| W["Codex Read-Only Review<br/>read-only · no sandbox net · SHA-256 input checks<br/>Graded schema: important / improvements / optional"]
+    G -->|"building · Design & Build"| B["Codex Tech Lead<br/>Refine design · validate hard case · build & self-test<br/>Separate outputs / attachments / candidates"]
+    W --> V{"Gemini Independent Verification<br/>Spot-check originals/outputs · Per-ID risk disposition<br/>Reuse same Codex session · Max 3 rounds"}
     B --> V
-    V -->|"Observed gap / user correction<br/>Failure + impact + stop criterion"| G
-    V -->|"Goal met · nitpicks declined · cap/stop"| OUT["Verified Delivery<br/>Paths · Empirical checks · Open limits<br/>Markdown handoffs & Offline Dual-View UI"]
+    V -->|"Substantive gap or user correction<br/>Observed failure + impact + stop criterion"| G
+    V -->|"Goal met · non-blocking items declined · cap/stop"| OUT["Verified Delivery<br/>File paths · Empirical checks · Open boundaries<br/>Bidirectional Markdown Records & Offline Dual-View UI"]
 ```
 
 | Scenario | Mode | Division of Labor | Sandbox & Permission Boundary |
 | :--- | :--- | :--- | :--- |
-| Quick Q&A, minor copy edit | **Direct** | Gemini completes independently | No external Codex call |
-| Papers, peer-review rebuttals, patent disclosures, reports, slide copy | **`writing` (Read-Only Review)** | Gemini drafts, edits, and finalizes; Codex audits read-only with graded evidence; Gemini decides per item | Enforced `read-only` sandbox, command networking disabled, no extra writable roots, independent `files_touched == 0` check |
-| Scientific computing, web workbenches, data pipelines, coded animations, scripts | **`building` (Design & Implementation)** | Gemini defines goal, hard constraints, and acceptance criteria; Codex acts as Tech Lead to optimize design, test hard cases, build, and self-test; Gemini verifies live outputs | Defaults to `workspace-write` + `network_access: false`; configurable per project/user/env; design authority never escalates permissions |
+| Direct Q&A, minor copy edits, quick local fixes | **Direct** | Handled solely by Gemini | No external Codex call |
+| Research papers, peer-review rebuttals, patent disclosures, analytical reports | **`writing` (Read-Only Review)** | Gemini drafts, revises, and finalizes; Codex audits read-only with graded evidence; Gemini adjudicates findings | Enforced `read-only` sandbox, command networking disabled, no extra writable roots, post-run `files_touched == 0` check |
+| Scientific computing, web workbenches, data pipelines, coded animations, engineering scripts | **`building` (Design & Build)** | Gemini defines goals, hard constraints, and acceptance cases; Codex may refine architecture, test hard cases, build, and self-test; Gemini verifies live outputs | Built-in defaults `workspace-write` + `network_access: false` (configurable); design authority never escalates permissions |
 
-### Ready-to-Use Prompt Recipes
+### Prompt Examples
 
-Start a chat in Antigravity with `/antigravity-codex-bridge` (or `/codex-bridge`) and state the deliverable, files, and acceptance check:
+Invoke `/antigravity-codex-bridge` (or `/codex-bridge`) in Antigravity with the deliverable, source files, and verification criteria:
 
 ```text
-# 1. Paper / Peer-Review Rebuttal (writing · read-only review)
-/antigravity-codex-bridge Revise reply.md using data.csv. You own structure, wording, and final sign-off; ask Codex to audit numerical definitions, statistical claims, and boundary conditions read-only. Keep data.csv immutable and choose the model effort yourself.
+# 1. Research Manuscript / Rebuttal (writing · read-only review)
+/antigravity-codex-bridge Revise reply.md against data.csv. You own structure, phrasing, and final sign-off; ask Codex to audit numerical definitions, statistical inference, and claim scope read-only. Leave data.csv untouched and select model effort autonomously.
 ```
 
 ```text
-# 2. Engineering Feature / Interactive Tool (building · delegated Tech Lead design)
-/antigravity-codex-bridge Add batch export to the workbench while preserving directory structure and never overwriting duplicate filenames. Codex may refine the implementation architecture and self-test with duplicate-name fixtures; verify the exported archive yourself before delivering.
+# 2. Engineering Feature / Workbench (building · delegated design & implementation)
+/antigravity-codex-bridge Add batch export to the workbench while preserving directory hierarchy and preventing duplicate-filename overwrites. Codex may refine the implementation architecture and self-test with duplicate-name fixtures; verify the live output before delivering.
 ```
 
 ```text
-# 3. Complex Synthesis / Verified Scripts (building · hybrid task)
-/antigravity-codex-bridge Build a verified technical guide and Python validation script from the source notes in this folder. Set the hard constraints and sample checks, authorize Codex to refine the taxonomy and verify the hardest edge case in Round 1, then spot-check originals and outputs before deciding whether a second pass is needed.
+# 3. Technical Specification & Validator (building · hybrid deliverable)
+/antigravity-codex-bridge Produce a verifiable technical specification and Python validation script from the source materials in this folder. Define hard constraints and sample checks, authorize Codex to refine module structure and test the hardest edge case in Round 1, then spot-check originals and outputs before deciding whether a second pass is needed.
 ```
 
 ---
 
-## Verifiable Showcases
+## Core Mechanisms and Engineering Design
 
-### Showcase A · `writing` Read-Only Numerical & Logic Audit (Verifiable in 30 Seconds)
+### 1. Delegated Tech Lead Authority and Design/Feedback Separation
 
-Fixed immutable input `data.csv` (100% synthetic 4-point dataset):
+- **Hard constraints vs. adjustable baseline**: Handoffs separate immutable requirements (`constraints`) from an adjustable reference plan (`design` / `plan`). In `building` mode, Codex can improve architecture or edge-case handling within constraints, validate a representative hard case, and implement + self-test in the same turn—documenting trade-offs and verification commands in `important_changes`, and pausing for a sample-first check only when a wrong route risks extensive irreversible rework. Design authority never expands sandbox, folder, network, or write permissions.
+- **No silent overwrites across turns**: Standing `design` and per-round `feedback`/`handoff` are merged and deduplicated independently. Follow-up turns can inherit, replace, or explicitly withdraw an obsolete design by passing `""`, while chronological user corrections always take highest precedence.
+
+### 2. Artifact Ownership and Change Tracking in Shared Workspaces (v6.0)
+
+- **Clear separation of deliverables and workspace changes**: When multiple projects share a workspace root, prompts, local records, telemetry, and dashboard views distinguish **declared deliverables (`outputs`)**, **supporting helpers (`attachments`—additional files reported by Codex when `outputs` is explicitly declared; if `outputs` is omitted, valid reported `artifacts` become `outputs`)**, **task-owned file change records (`changed`)**, and **local-audit-only workspace diffs (`unclaimed_changes`)**.
+- **Per-root candidate scoping and non-destructive historical preview**: Structural per-root `ArtifactScope` governs candidate discovery for undeclared new files without hardcoded folder names (hidden helper directories do not widen discovery; `ArtifactScope` governs ownership discovery and does not replace OS filesystem access controls). Selecting an earlier round (`selected_round`) never overwrites current files on disk; when current disk contents differ at delivery, preview validates the SHA-256 of any available archived copy. Files larger than **8 MiB** retain fingerprints only and should be saved separately across rounds.
+
+### 3. Strict-Schema Per-Issue Governance (v6.0)
+
+- **Single semantic contract**: Descriptions from the strict 8-field JSON Schema (`collaboration.schema.json`, `additionalProperties: false`) are injected directly into worker prompts to separate completed work (`important_changes`), empirical checks and limits (`checks`), optional ideas (`improvements` / `optional`), and unresolved material risks (`important`, strictly `[]` when none remain).
+- **Numbered risks vs. ordinary preferences**: Material risks receive stable identifiers (`R1-1`, `P0-1`, …) adjudicated individually via `issue_resolutions` (`resolved`, `declined`, `remaining`), so declining one item cannot clear an unrelated defect. Ordinary stylistic preferences do not receive risk IDs and are recorded via `decisions.declined` without triggering extra review turns.
+- **Clean re-verification handoff**: When a follow-up review returns `ready=true` with `important=[]`, previously unaddressed issue IDs transition to `recheck_issues` so Gemini empirically verifies the fix, while items explicitly marked `remaining` by Gemini stay in `open_issues` until resolved. Once verified with recorded `checks`, delivery completes cleanly.
+
+### 4. SHA-256 Evidence Verification and Independent Spot-Checking
+
+- **Checkpoint fingerprint verification**: The plugin fingerprints fixed reference files (`inputs`) with SHA-256 and verifies them before dispatch, after worker return, and at delivery (application-level drift detection, not OS write protection). Unexpected source changes block blind follow-ups or surface a re-verification prompt. In `writing`, drafts in `outputs` can be revised in place and re-reviewed in the same session, paired with concurrent-modification checks and JSONL `files_touched == 0` verification.
+- **Original-source spot-checking**: Coordinator rules require Gemini to inspect 1–2 high-impact samples directly against authorized originals or live outputs (declaring evidence limits when originals are absent) rather than relying solely on intermediate summaries.
+
+### 5. Per-Round Bidirectional Handoff Records and Offline Dual-View MCP Apps
+
+- **Out-of-repo local handoff records**: Each turn writes human-readable `1-Gemini-to-GPT.md` and `1-GPT-to-Gemini.md` records in the bridge state directory alongside a `packet_sha256` fingerprint of the structured handoff packet, keeping project repositories clean.
+- **Prebuilt single-file offline views**: Ships two zero-CDN HTML MCP App views (no Node.js runtime needed). The **Right-Pane Sidebar** tracks live progress, applied/kept decisions, and per-issue dispositions; the **Global Dashboard** displays subscription quota windows, phase timing, **Requested vs. Runtime-Verified Permissions**, and per-round token deltas calculated between comparable cumulative totals of adjacent successful resumed turns in the same task and session.
+
+### 6. Python Standard Library Only, Local Codex Sign-In and Cross-Platform Runtime
+
+- **No third-party Python packages required**: Core scripts run purely on the **Python 3.10+ standard library** (requiring Google Antigravity and local Codex CLI).
+- **Local Codex sign-in by default**: Team calls strip `OPENAI_API_KEY` and `CODEX_API_KEY` from child environments by default so execution uses your local Codex login; actual quota and billing depend on your signed-in account and provider terms.
+- **Cross-platform compatibility**: Supports Windows, macOS, and Linux. Windows hooks support PowerShell 7, Codex-bundled PowerShell, and Windows PowerShell 5.1, with signature- and path-verified Microsoft Store `OpenAI.Codex` package discovery requiring no `WindowsApps` ACL changes. Shipped as platform ZIPs, portable `python3` exports, and `SHA256SUMS.txt` manifests.
+
+---
+
+## Verifiable Walkthroughs
+
+### Walkthrough 1: `writing` Read-Only Numerical & Logical Audit (Verifiable in 30 Seconds)
+
+Given a synthetic 4-point reference table `data.csv` listed in `inputs`:
 
 | Specimen | Point | Baseline Error (mm) | New Method Error (mm) | Delta (mm) |
 | :---: | :---: | :---: | :---: | :---: |
@@ -152,25 +163,27 @@ Fixed immutable input `data.csv` (100% synthetic 4-point dataset):
 | A | 3 | 6 | 1 | -5 (better) |
 | B | 1 | 4 | 5 | +1 (worse) |
 
-- **Initial Draft (plausible-sounding, yet hides 4 substantive errors)**:
+> **Key contrast**: Pooled across all 4 points, mean error drops from `3.25 mm` to `2.75 mm` (**15.38%** reduction); equal-weighted by specimen, however, baseline and new method are identical at **3.50 mm**—because only point A3 improved while the other three points degraded.
+
+- **Initial draft (in `outputs`, fluent on the surface yet hiding four substantive errors)**:
   > We verified stability across four specimens. The new method improved every specimen, reducing mean error from 3.25 mm to 2.75 mm (an 18.18% reduction), significantly outperforming baseline and supporting cross-specimen generalization.
-- **What Codex Catches in Round 1 Read-Only Audit** (`data.csv` pinned in `inputs`, draft in `outputs`):
-  1. **`R1-1` Unit-of-analysis error**: Only two specimens (A with 3 points, B with 1 point) exist—multiple points on one specimen cannot be presented as four independent specimens.
-  2. **`R1-2` Wrong denominator**: Relative reduction vs. baseline is `(3.25 - 2.75) / 3.25 = 15.38%`; `18.18%` mistakenly divided by the new-method mean (`2.75`).
-  3. **`R1-3` Simpson-like weighting reversal & single-point skew**: Specimen A improved (`3 → 2 mm`), while Specimen B degraded (`4 → 5 mm`), contradicting "improved every specimen." Equal-weighted by specimen, baseline `(3+4)/2 = 3.50 mm` equals new method `(2+5)/2 = 3.50 mm`. Net gain comes solely from A point 3.
-  4. **`R1-4` Unsupported generalization**: No statistical test is provided, and the two specimens move in opposite directions.
-- **Same-Session Convergence**: Gemini verifies `data.csv`, rewrites the draft cleanly, and re-submits in the same session. Codex confirms `ready=true, important=[]`, moving prior IDs to `recheck_issues`, and Gemini delivers the calibrated result with recorded `checks` in 2 rounds.
+- **Numbered findings caught by Codex in Round 1 (read-only)**:
+  1. **`R1-1` Unit-of-analysis mismatch**: Only two specimens exist (A with 3 points, B with 1 point); repeated points on Specimen A cannot be counted as four independent specimens.
+  2. **`R1-2` Denominator error**: Relative reduction against baseline is `(3.25 - 2.75) / 3.25 = 15.38%`; `18.18%` erroneously divided by the new-method mean (`2.75`).
+  3. **`R1-3` Weighting basis alters the conclusion & single-point dominance**: Specimen A improved (`3.00 → 2.00 mm`), while Specimen B degraded (`4.00 → 5.00 mm`), refuting "improved every specimen." Equal-weighted by specimen, both sit at `3.50 mm`, with all net improvement coming from A3 alone.
+  4. **`R1-4` Unsupported generalization**: No statistical significance test is presented and the two specimens move in opposite directions.
+- **Same-session convergence**: Gemini verifies `data.csv`, rewrites the draft in place, and re-submits to the same Codex session. Codex returns `ready=true, important=[]`, moving unaddressed IDs into `recheck_issues`, and Gemini delivers the calibrated text with recorded `checks` in Round 2.
 
-### Showcase B · `building` Delegated Architecture + Independent Verification
+### Walkthrough 2: `building` Delegated Architecture and Live Verification
 
-1. **Design & Build in One Turn**: Gemini defines the user's goal, immutable `constraints`, acceptance criteria, and an adjustable `design`. Codex spots a cleaner modular split for tricky edge cases, tests a hard representative fixture, implements the full solution, and self-verifies in Round 1—recording its trade-offs in `important_changes` and placing helper validators in `attachments` without cluttering `outputs`.
-2. **Evidence-Based Verification, Zero Nitpick Loops**: Gemini inspects live outputs against original requirements rather than trusting summaries alone. Real defects trigger a surgical Round 2 carrying exact failure observations, impact, and stop conditions; low-value style suggestions are declined per item without masking real bugs, and adequate work delivers immediately.
+1. **Single-turn design refinement and implementation**: Gemini specifies the goal, immutable `constraints`, acceptance cases, and an adjustable `design`, with primary deliverables declared in `outputs`. Codex identifies a cleaner modular split, validates the hardest duplicate-name edge case, builds the implementation, and runs automated tests in Round 1—documenting its rationale in `important_changes`. Because primary outputs are pre-declared, helper validator scripts reported by Codex are routed to `attachments` rather than `outputs`.
+2. **Empirical verification and targeted convergence**: Gemini tests live outputs against the original requirements. Substantive defects trigger a focused Round 2 with exact failure observations, impact, and stop conditions; non-blocking stylistic preferences are logged via `decisions.declined` without adding review rounds, and verified deliverables ship cleanly.
 
 ---
 
 ## Install or Upgrade
 
-Prerequisites: **Google Antigravity**, **Python 3.10+**, and a signed-in local **Codex** (`codex login status`). The plugin reuses your local Codex login and bundles prebuilt offline views—**no Node.js or third-party Python packages are required to run it**.
+Prerequisites: **Google Antigravity**, **Python 3.10+**, and a signed-in local **Codex** (`codex login status`). The plugin uses only the Python standard library and bundles prebuilt offline views—**no Node.js or third-party Python packages are required to run it**.
 
 ### Option 1: First-Time Install via Platform ZIP (Recommended)
 
@@ -188,17 +201,17 @@ Extract the [v6.0.0 source bundle](https://github.com/li-tao-yao/Antigravity-cod
 - **Windows**: `python scripts/install_global.py --mode plugin --force`
 - **macOS / Linux**: `python3 scripts/install_global.py --mode plugin --force`
 
-**Quit and reopen Antigravity completely**, confirm **Antigravity-codex-bridge** is enabled in Plugins, and start a fresh chat with `/antigravity-codex-bridge`.
+**Quit and reopen Antigravity completely**, confirm **Antigravity-codex-bridge** is enabled under Plugins, and start a fresh chat with `/antigravity-codex-bridge`.
 
-> Need environment diagnostics or custom settings? See the [Full Installation, Settings & Troubleshooting Guide](docs/guide.en.md#installation-checks) and [v6.0.0 Release Notes & SHA-256 Checksums](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0).
+> For environment diagnostics, configuration precedence, or troubleshooting, see the [Full Installation, Settings & Troubleshooting Guide](docs/guide.en.md#installation-checks) and [v6.0.0 Release Notes & SHA-256 Checksums](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0).
 
 ---
 
-## Security, Boundaries & Verification
+## Permissions, Security Boundaries and Verification
 
-- **Model Services vs. Sandbox Networking**: **Share only material approved for the model services involved.** Both modes communicate with their respective model services; `writing` enforces `read-only` with sandbox command networking disabled; `building` defaults to `workspace-write` + `network_access: false` unless explicitly enabled in user/workspace/env settings (see [Permissions & Folders](docs/guide.en.md#permissions-and-folders)).
-- **Shared Roots & Local-Only Opt-Out**: In multi-project roots, point Gemini at the specific subproject `workdir`; exclude sensitive folders with an empty `.codex-bridge-local-only` file. Application-level artifact scoping and credential checks reduce accidental leaks but **do not replace OS-level access controls**.
-- **Test Footprint & Compatibility**: Verified by **256 automated Python unit tests** (covering shared-root concurrency isolation, read-only write detection, per-issue dispositions, Windows Store & PowerShell host discovery, secret redaction, and installer safety), **43 UI bundle renderer tests**, and `agy plugin validate --strict .`. Version `6.0.0` retains `budget_version: 5` for read-only compatibility with existing task history.
+- **Model services vs. sandbox command networking**: **Only include material approved for the model services involved.** Both modes communicate with their respective model providers; `writing` enforces a `read-only` sandbox with command networking disabled; `building` defaults to `workspace-write` with `network_access: false` unless explicitly configured otherwise (see [Permissions and Folders](docs/guide.en.md#permissions-and-folders)).
+- **Shared roots and local-only exclusions**: In multi-project roots, point Gemini at the target subproject `workdir`; exclude sensitive folders by placing an empty `.codex-bridge-local-only` file inside them. Application-layer scoping and secret filtering reduce accidental exposure but **do not replace OS-level access controls**.
+- **Test coverage and compatibility**: Verified by **256 automated Python unit tests** (covering shared-root artifact ownership, read-only write verification, per-issue governance, Windows Store and PowerShell host discovery, redaction, and installer safety), **43 single-file UI renderer tests**, and `agy plugin validate --strict .`. Version `6.0.0` retains `budget_version: 5` for read-only compatibility with existing task history.
 
 ---
 
