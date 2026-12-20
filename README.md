@@ -5,6 +5,7 @@
 <p align="center">
   <strong>简体中文</strong> · <a href="README_EN.md">English</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#视频演示">视频演示</a> ·
   <a href="#设计背景与三层协作分工">设计理念</a> ·
   <a href="#协作架构与工作模式">协作架构</a> ·
   <a href="#核心机制与工程实现">工程实现</a> ·
@@ -23,7 +24,7 @@
 </p>
 
 <p align="center">
-  在 <strong>Google Antigravity</strong> 的同一个对话中，<strong>Gemini</strong> 负责组织任务、独立核验并最终交付；<br>
+  在 <strong>Google Antigravity</strong> 的同一个对话中，<strong>Antigravity (Gemini)</strong> 负责组织任务、独立核验并最终交付；<br>
   <strong>Codex (GPT)</strong> 按任务分工承担只读审阅，或在授权范围内完成架构设计、实现与自测。<br>
   需要复核时，双方沿用同一 Codex 会话并留存双向交接记录，每个任务最多三轮。
 </p>
@@ -36,6 +37,12 @@
   <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-Linux.zip"><img src="docs/linux.svg" height="36" alt="下载 Linux 版"></a>
 </p>
 
+## 视频演示
+
+> 78 秒全代码宣传片（含配乐与音效）—— 本片本身由 **Antigravity (Gemini)** 与 **Codex (GPT)** 通过本插件从零协作制作，完整呈现三层分工、结构化双向交接引擎、真实制作复盘、三轮机制与离线双看板。
+
+https://github.com/user-attachments/assets/2ffd9537-6b50-4c10-825a-8a9d50bb9bdb
+
 <p align="center">
   <a href="docs/dashboard.png"><img src="docs/dashboard.png" width="70%" alt="全局协作看板展示本轮成果、实际权限、逐项处置、累计用量与阶段耗时"></a>
   <a href="docs/sidebar.png"><img src="docs/sidebar.png" width="28.3%" alt="深色右侧状态栏展示审阅进度、采纳与保留对照及逐项问题处置"></a>
@@ -47,7 +54,7 @@
 
 ## 设计背景与三层协作分工
 
-审阅一份研究报告或推进一项复杂工程时，联合使用 **Gemini** 与 **Codex (GPT)** 的难点往往不在单次模型能力，而在协作方式本身：
+审阅一份研究报告或推进一项复杂工程时，联合使用 **Antigravity (Gemini)** 与 **Codex (GPT)** 的难点往往不在单次模型能力，而在协作方式本身：
 
 - 如果靠人手工在两个窗口之间切换，提示词、文件路径和版本修订会迅速割裂，过程难以追溯；
 - 如果堆砌多轮会前讨论和模型互相复审，不仅拉长等待时间，更隐蔽的风险在于——当两个模型看到的都是同一份中间摘要时，摘要里的计算或理解错误仍会被双方共同沿用，或者在非实质性的风格细节上反复返工。
@@ -57,7 +64,7 @@
 | 协作层级 | 承担角色 | 核心职责 | 明确边界 |
 | :--- | :--- | :--- | :--- |
 | **目标与边界设定** | **用户** | 确定交付目标、硬约束与授权范围；仅在目标冲突无法推断、超出授权或涉及重大成本取舍时介入决策 | 无需在多窗口间搬运上下文、同步文件路径或逐条调解细节分歧 |
-| **主控调度与独立验收** | **Gemini** | 唯一用户对话入口与最终交付负责人；每轮自主选择模型与推理强度、区分硬约束与可调初案、对照授权原件或实际成品抽查并逐项裁决 | 不把单方检查声明为双模型复核；不为无实质收益的风格偏好发起额外返工 |
+| **主控调度与独立验收** | **Antigravity (Gemini)** | 唯一用户对话入口与最终交付负责人；每轮自主选择模型与推理强度、区分硬约束与可调初案、对照授权原件或实际成品抽查并逐项裁决 | 不把单方检查声明为双模型复核；不为无实质收益的风格偏好发起额外返工 |
 | **独立审阅 / 技术负责人** | **Codex (GPT)** | **`writing`**：在严格只读环境下核查公式、数据口径、推理链与结论边界<br>**`building`**：在授权与硬约束内优化架构路线，先用代表性难例验证，再同轮完成实现与自测 | 设计权不扩大文件、目录、网络或写入权限；不另开嵌套评审，不越权定稿 |
 
 ### 与常见协作方式的对照
@@ -77,11 +84,11 @@
 
 ```mermaid
 flowchart LR
-    U["用户<br/>目标 · 硬约束 · 授权边界"] --> G["Gemini（主控 · 唯一入口）<br/>按轮选模型与档位 · 拆分硬约束与可调设计"]
-    G -->|"单模型可独立完成"| D["Gemini 直接完成并交付"]
-    G -->|"writing · 只读审阅"| W["Codex 只读审阅<br/>read-only · 禁沙箱联网 · inputs 校验 SHA-256<br/>结构化输出：important / improvements / optional"]
-    G -->|"building · 设计与实现"| B["Codex 技术负责人<br/>授权内优化设计 · 先验难例 · 同轮实现与自测<br/>区分 outputs / attachments / candidates"]
-    W --> V{"Gemini 独立验收与逐项裁决<br/>对照原件或成品抽查 · 按编号处置实质风险<br/>复用同一 Codex 会话 · 最多 3 轮"}
+    U["用户<br/>目标 · 硬约束 · 授权边界"] --> G["Antigravity (Gemini)（主控 · 唯一入口）<br/>按轮选模型与档位 · 拆分硬约束与可调设计"]
+    G -->|"单模型可独立完成"| D["Antigravity (Gemini) 直接完成并交付"]
+    G -->|"writing · 只读审阅"| W["Codex (GPT) 只读审阅<br/>read-only · 禁沙箱联网 · inputs 校验 SHA-256<br/>结构化输出：important / improvements / optional"]
+    G -->|"building · 设计与实现"| B["Codex (GPT) 技术负责人<br/>授权内优化设计 · 先验难例 · 同轮实现与自测<br/>区分 outputs / attachments / candidates"]
+    W --> V{"Antigravity (Gemini) 独立验收与逐项裁决<br/>对照原件或成品抽查 · 按编号处置实质风险<br/>复用同一 Codex 会话 · 最多 3 轮"}
     B --> V
     V -->|"观察到实质缺口或用户更正<br/>附失败现象、影响范围与停止标准"| G
     V -->|"验收达标 · 拒绝非必要建议 · 达上限或手动结束"| OUT["正式交付<br/>可打开路径 · 实测核验 · 未决边界<br/>双向 Markdown 交接记录 & 离线双视图看板"]
@@ -89,9 +96,9 @@ flowchart LR
 
 | 适用场景 | 工作模式 | 分工方式 | 权限与运行边界 |
 | :--- | :--- | :--- | :--- |
-| 常规问答、局部润色与小型修改 | **直接处理** | Gemini 独立完成 | 不发起 Codex 调用 |
-| 学术论文、审稿回复、专利交底、研究报告、演讲文案 | **`writing`（只读审阅）** | Gemini 起草、修订并定稿；Codex 只读审阅并给出带证据的分级意见；Gemini 逐项取舍 | 强制 `read-only` 沙箱、禁用沙箱命令联网、不附加可写目录，运行后核查 `files_touched == 0` |
-| 科学计算、交互式工作台、数据处理流水线、代码动画、工程脚本 | **`building`（设计与实现）** | Gemini 设定目标、硬约束与验收样例；Codex 可优化架构、验证难例并同轮实现自测；Gemini 实际试运行验看后交付 | 内置默认 `workspace-write` 与 `network_access: false`（可按配置覆写）；设计授权不扩大权限 |
+| 常规问答、局部润色与小型修改 | **直接处理** | Antigravity (Gemini) 独立完成 | 不发起 Codex 调用 |
+| 学术论文、审稿回复、专利交底、研究报告、演讲文案 | **`writing`（只读审阅）** | Antigravity (Gemini) 起草、修订并定稿；Codex (GPT) 只读审阅并给出带证据的分级意见；Gemini 逐项取舍 | 强制 `read-only` 沙箱、禁用沙箱命令联网、不附加可写目录，运行后核查 `files_touched == 0` |
+| 科学计算、交互式工作台、数据处理流水线、代码动画、工程脚本 | **`building`（设计与实现）** | Antigravity (Gemini) 设定目标、硬约束与验收样例；Codex (GPT) 可优化架构、验证难例并同轮实现自测；Gemini 实际试运行验看后交付 | 内置默认 `workspace-write` 与 `network_access: false`（可按配置覆写）；设计授权不扩大权限 |
 
 ### 典型调用示例
 

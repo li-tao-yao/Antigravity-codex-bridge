@@ -5,6 +5,7 @@
 <p align="center">
   <a href="README.md">简体中文</a> · <strong>English</strong>
   &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#demo-video">Video</a> ·
   <a href="#design-rationale-and-three-tier-delegation">Design Model</a> ·
   <a href="#architecture-and-modes">Architecture</a> ·
   <a href="#core-mechanisms-and-engineering-design">Engineering</a> ·
@@ -23,7 +24,7 @@
 </p>
 
 <p align="center">
-  In a single <strong>Google Antigravity</strong> chat, <strong>Gemini</strong> coordinates the work, verifies results, and delivers the final output.<br>
+  In a single <strong>Google Antigravity</strong> chat, <strong>Antigravity (Gemini)</strong> coordinates the work, verifies results, and delivers the final output.<br>
   <strong>Codex (GPT)</strong> reviews drafts in read-only mode or designs, implements, and tests solutions within the authorized scope.<br>
   Follow-ups reuse the same Codex session with per-round handoff records, bounded to up to three rounds per task.
 </p>
@@ -36,6 +37,12 @@
   <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-Linux.zip"><img src="docs/linux.svg" height="36" alt="Download for Linux"></a>
 </p>
 
+## Demo Video
+
+> 78-second code-driven promo video (with sound) — created collaboratively by **Antigravity (Gemini)** and **Codex (GPT)** using this plugin, showcasing the three-tier delegation model, structured bidirectional handoff engine, a real multi-round build walkthrough, the 3-round cap rationale, and the offline dual-view dashboards.
+
+https://github.com/user-attachments/assets/2ffd9537-6b50-4c10-825a-8a9d50bb9bdb
+
 <p align="center">
   <a href="docs/dashboard-en.png"><img src="docs/dashboard-en.png" width="70%" alt="Global dashboard showing delivered build, verified access, per-issue decisions, usage and time by phase"></a>
   <a href="docs/sidebar-en.png"><img src="docs/sidebar-en.png" width="28.3%" alt="Dark right-pane sidebar showing read-only review progress, applied vs kept decisions and issue dispositions"></a>
@@ -47,7 +54,7 @@
 
 ## Design Rationale and Three-Tier Delegation
 
-When combining **Gemini** and **Codex (GPT)** on a research manuscript or a complex engineering task, the main bottleneck is rarely single-turn model capability—it is the collaboration structure itself:
+When combining **Antigravity (Gemini)** and **Codex (GPT)** on a research manuscript or a complex engineering task, the main bottleneck is rarely single-turn model capability—it is the collaboration structure itself:
 
 - Switching between two windows by hand splits prompts, file paths, and revision state across tools, leaving no reliable audit trail.
 - Adding multi-stage pre-planning committees and circular self-review slows delivery—and when both models rely on the same intermediate summary, an upstream calculation or framing error can still pass unnoticed by both sides, while stylistic preferences trigger unnecessary rework.
@@ -57,7 +64,7 @@ When combining **Gemini** and **Codex (GPT)** on a research manuscript or a comp
 | Tier | Role | Core Responsibilities | Explicit Boundaries |
 | :--- | :--- | :--- | :--- |
 | **Direction & Scope** | **User** | Sets deliverables, hard constraints, and authorization boundaries; intervenes only on genuine goal conflicts, scope changes, or major cost trade-offs | Does not shuttle prompts or files across apps or arbitrate routine technical preferences |
-| **Coordination & Verification** | **Gemini** | Sole user contact and delivery owner; selects model and reasoning effort per round, separates hard constraints from adjustable design, spot-checks originals or live outputs, and adjudicates findings | Never reports a solo check as dual-verified; avoids extra rounds for low-value stylistic preferences |
+| **Coordination & Verification** | **Antigravity (Gemini)** | Sole user contact and delivery owner; selects model and reasoning effort per round, separates hard constraints from adjustable design, spot-checks originals or live outputs, and adjudicates findings | Never reports a solo check as dual-verified; avoids extra rounds for low-value stylistic preferences |
 | **Specialist Review / Tech Lead** | **Codex (GPT)** | **`writing`**: Audits calculations, definitions, logic, and claim scope in a strict `read-only` sandbox<br>**`building`**: Refines architecture within constraints, validates a representative hard case, and implements + self-tests in the same turn | Design authority never expands file, folder, network, or write permissions; no nested review loops or unilateral sign-off |
 
 ### Comparison with Common Workflows
@@ -77,11 +84,11 @@ When combining **Gemini** and **Codex (GPT)** on a research manuscript or a comp
 
 ```mermaid
 flowchart LR
-    U["User<br/>Goal · Hard Constraints · Scope"] --> G["Gemini (Lead Coordinator · Sole Contact)<br/>Model & Effort Selection · Constraints vs Adjustable Design"]
-    G -->|"Single-model fit"| D["Gemini completes and delivers directly"]
-    G -->|"writing · Read-Only Review"| W["Codex Read-Only Review<br/>read-only · no sandbox net · SHA-256 input checks<br/>Graded schema: important / improvements / optional"]
-    G -->|"building · Design & Build"| B["Codex Tech Lead<br/>Refine design · validate hard case · build & self-test<br/>Separate outputs / attachments / candidates"]
-    W --> V{"Gemini Independent Verification<br/>Spot-check originals/outputs · Per-ID risk disposition<br/>Reuse same Codex session · Max 3 rounds"}
+    U["User<br/>Goal · Hard Constraints · Scope"] --> G["Antigravity (Gemini) (Lead Coordinator · Sole Contact)<br/>Model & Effort Selection · Constraints vs Adjustable Design"]
+    G -->|"Single-model fit"| D["Antigravity (Gemini) completes and delivers directly"]
+    G -->|"writing · Read-Only Review"| W["Codex (GPT) Read-Only Review<br/>read-only · no sandbox net · SHA-256 input checks<br/>Graded schema: important / improvements / optional"]
+    G -->|"building · Design & Build"| B["Codex (GPT) Tech Lead<br/>Refine design · validate hard case · build & self-test<br/>Separate outputs / attachments / candidates"]
+    W --> V{"Antigravity (Gemini) Independent Verification<br/>Spot-check originals/outputs · Per-ID risk disposition<br/>Reuse same Codex session · Max 3 rounds"}
     B --> V
     V -->|"Substantive gap or user correction<br/>Observed failure + impact + stop criterion"| G
     V -->|"Goal met · non-blocking items declined · cap/stop"| OUT["Verified Delivery<br/>File paths · Empirical checks · Open boundaries<br/>Bidirectional Markdown Records & Offline Dual-View UI"]
@@ -89,9 +96,9 @@ flowchart LR
 
 | Scenario | Mode | Division of Labor | Sandbox & Permission Boundary |
 | :--- | :--- | :--- | :--- |
-| Direct Q&A, minor copy edits, quick local fixes | **Direct** | Handled solely by Gemini | No external Codex call |
-| Research papers, peer-review rebuttals, patent disclosures, analytical reports | **`writing` (Read-Only Review)** | Gemini drafts, revises, and finalizes; Codex audits read-only with graded evidence; Gemini adjudicates findings | Enforced `read-only` sandbox, command networking disabled, no extra writable roots, post-run `files_touched == 0` check |
-| Scientific computing, web workbenches, data pipelines, coded animations, engineering scripts | **`building` (Design & Build)** | Gemini defines goals, hard constraints, and acceptance cases; Codex may refine architecture, test hard cases, build, and self-test; Gemini verifies live outputs | Built-in defaults `workspace-write` + `network_access: false` (configurable); design authority never escalates permissions |
+| Direct Q&A, minor copy edits, quick local fixes | **Direct** | Handled solely by Antigravity (Gemini) | No external Codex call |
+| Research papers, peer-review rebuttals, patent disclosures, analytical reports | **`writing` (Read-Only Review)** | Antigravity (Gemini) drafts, revises, and finalizes; Codex (GPT) audits read-only with graded evidence; Gemini adjudicates findings | Enforced `read-only` sandbox, command networking disabled, no extra writable roots, post-run `files_touched == 0` check |
+| Scientific computing, web workbenches, data pipelines, coded animations, engineering scripts | **`building` (Design & Build)** | Antigravity (Gemini) defines goals, hard constraints, and acceptance cases; Codex (GPT) may refine architecture, test hard cases, build, and self-test; Gemini verifies live outputs | Built-in defaults `workspace-write` + `network_access: false` (configurable); design authority never escalates permissions |
 
 ### Prompt Examples
 
