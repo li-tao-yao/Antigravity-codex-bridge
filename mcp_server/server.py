@@ -43,7 +43,7 @@ from team_context import (PREFLIGHT_CODES, preflight, atomic_json, artifact_path
                           delivery_outputs, edition_fingerprints, file_digests, file_stamps, tracked_files, check_shareable, digest,
                           material_changed, private_workspace, read_json)  # noqa: E402
 
-SERVER_INFO = {"name": "monitor", "version": "6.0.0"}
+SERVER_INFO = {"name": "monitor", "version": "6.0.1"}
 MIME_MCP_APP = "text/html;profile=mcp-app"
 SIDEBAR_URI = "ui://codex-bridge/sidebar.html"
 DASHBOARD_URI = "ui://codex-bridge/dashboard.html"

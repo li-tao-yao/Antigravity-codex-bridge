@@ -2,7 +2,7 @@
   "name": "codex-bridge",
   "displayName": "Antigravity-codex-bridge",
   "description": "在 Antigravity 里由 Gemini 分派任务、验收成果。Codex 可只读审阅，也可设计、实现并自测。每轮保留双向交接记录。 Gemini delegates and verifies. Codex reviews or builds, with a record of each handoff.",
-  "version": "6.0.0",
+  "version": "6.0.1",
   "logo": "assets/logo.svg",
   "author": {
     "name": "li-tao-yao",

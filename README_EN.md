@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/bridge-en.png" width="100%" alt="Antigravity Codex Bridge 6.0.0 · Bounded Dual-Model Collaboration in Google Antigravity">
+  <img src="docs/bridge-en.png" width="100%" alt="Antigravity Codex Bridge 6.0.1 · Bounded Dual-Model Collaboration in Google Antigravity">
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0"><img src="https://img.shields.io/github/v/release/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=0D9488&labelColor=0F172A" alt="GitHub Release"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.1"><img src="https://img.shields.io/github/v/release/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=0D9488&labelColor=0F172A" alt="GitHub Release"></a>
   <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/stargazers"><img src="https://img.shields.io/github/stars/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=2563EB&labelColor=0F172A" alt="GitHub Stars"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-334155?style=flat-square&labelColor=0F172A" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/Python%20Deps-Stdlib%20Only-0F766E?style=flat-square&labelColor=0F172A" alt="No Third-Party Python Packages">
@@ -30,11 +30,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-Windows.zip"><img src="docs/windows.svg" height="36" alt="Download for Windows"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/codex-bridge-6.0.1-Windows.zip"><img src="docs/windows.svg" height="36" alt="Download for Windows"></a>
   &nbsp;
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-macOS.zip"><img src="docs/macos.svg" height="36" alt="Download for macOS"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/codex-bridge-6.0.1-macOS.zip"><img src="docs/macos.svg" height="36" alt="Download for macOS"></a>
   &nbsp;
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-Linux.zip"><img src="docs/linux.svg" height="36" alt="Download for Linux"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/codex-bridge-6.0.1-Linux.zip"><img src="docs/linux.svg" height="36" alt="Download for Linux"></a>
 </p>
 
 ## Demo Video
@@ -203,14 +203,14 @@ agy plugin install ./codex-bridge
 
 ### Option 2: Upgrade or Install Without `agy`
 
-Extract the [v6.0.0 source bundle](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/Antigravity-codex-bridge-v6.0.0.zip) (or clone tag `v6.0.0`) and run from the directory containing `scripts`:
+Extract the [v6.0.1 source bundle](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/Antigravity-codex-bridge-v6.0.1.zip) (or clone tag `v6.0.1`) and run from the directory containing `scripts`:
 
 - **Windows**: `python scripts/install_global.py --mode plugin --force`
 - **macOS / Linux**: `python3 scripts/install_global.py --mode plugin --force`
 
 **Quit and reopen Antigravity completely**, confirm **Antigravity-codex-bridge** is enabled under Plugins, and start a fresh chat with `/antigravity-codex-bridge`.
 
-> For environment diagnostics, configuration precedence, or troubleshooting, see the [Full Installation, Settings & Troubleshooting Guide](docs/guide.en.md#installation-checks) and [v6.0.0 Release Notes & SHA-256 Checksums](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0).
+> For environment diagnostics, configuration precedence, or troubleshooting, see the [Full Installation, Settings & Troubleshooting Guide](docs/guide.en.md#installation-checks) and [v6.0.1 Release Notes & SHA-256 Checksums](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.1).
 
 ---
 
@@ -218,7 +218,7 @@ Extract the [v6.0.0 source bundle](https://github.com/li-tao-yao/Antigravity-cod
 
 - **Model services vs. sandbox command networking**: **Only include material approved for the model services involved.** Both modes communicate with their respective model providers; `writing` enforces a `read-only` sandbox with command networking disabled; `building` defaults to `workspace-write` with `network_access: false` unless explicitly configured otherwise (see [Permissions and Folders](docs/guide.en.md#permissions-and-folders)).
 - **Shared roots and local-only exclusions**: In multi-project roots, point Gemini at the target subproject `workdir`; exclude sensitive folders by placing an empty `.codex-bridge-local-only` file inside them. Application-layer scoping and secret filtering reduce accidental exposure but **do not replace OS-level access controls**.
-- **Test coverage and compatibility**: Verified by **256 automated Python unit tests** (covering shared-root artifact ownership, read-only write verification, per-issue governance, Windows Store and PowerShell host discovery, redaction, and installer safety), **43 single-file UI renderer tests**, and `agy plugin validate --strict .`. Version `6.0.0` retains `budget_version: 5` for read-only compatibility with existing task history.
+- **Test coverage and compatibility**: Verified by **273 automated Python unit tests** (covering shared-root artifact ownership, read-only write verification, per-issue governance, Windows Store and PowerShell host discovery, redaction, and installer safety), **43 single-file UI renderer tests**, and `agy plugin validate --strict .`. Version `6.0.1` retains `budget_version: 5` for read-only compatibility with existing task history.
 
 ---
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/bridge-zh.png" width="100%" alt="Antigravity Codex Bridge 6.0.0 · 在 Google Antigravity 中构建受控的双模型协作流程">
+  <img src="docs/bridge-zh.png" width="100%" alt="Antigravity Codex Bridge 6.0.1 · 在 Google Antigravity 中构建受控的双模型协作流程">
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0"><img src="https://img.shields.io/github/v/release/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=0D9488&labelColor=0F172A" alt="GitHub Release"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.1"><img src="https://img.shields.io/github/v/release/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=0D9488&labelColor=0F172A" alt="GitHub Release"></a>
   <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/stargazers"><img src="https://img.shields.io/github/stars/li-tao-yao/Antigravity-codex-bridge?style=flat-square&color=2563EB&labelColor=0F172A" alt="GitHub Stars"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-334155?style=flat-square&labelColor=0F172A" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/Python%20Deps-Stdlib%20Only-0F766E?style=flat-square&labelColor=0F172A" alt="Python Standard Library Only">
@@ -30,11 +30,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-Windows.zip"><img src="docs/windows.svg" height="36" alt="下载 Windows 版"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/codex-bridge-6.0.1-Windows.zip"><img src="docs/windows.svg" height="36" alt="下载 Windows 版"></a>
   &nbsp;
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-macOS.zip"><img src="docs/macos.svg" height="36" alt="下载 macOS 版"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/codex-bridge-6.0.1-macOS.zip"><img src="docs/macos.svg" height="36" alt="下载 macOS 版"></a>
   &nbsp;
-  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/codex-bridge-6.0.0-Linux.zip"><img src="docs/linux.svg" height="36" alt="下载 Linux 版"></a>
+  <a href="https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/codex-bridge-6.0.1-Linux.zip"><img src="docs/linux.svg" height="36" alt="下载 Linux 版"></a>
 </p>
 
 ## 视频演示
@@ -203,14 +203,14 @@ agy plugin install ./codex-bridge
 
 ### 方式二：旧版升级，或未配置 `agy` CLI 时安装
 
-下载 [v6.0.0 完整源码包](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.0/Antigravity-codex-bridge-v6.0.0.zip)（或克隆 `v6.0.0` 标签），解压后在包含 `scripts` 的根目录执行：
+下载 [v6.0.1 完整源码包](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/download/v6.0.1/Antigravity-codex-bridge-v6.0.1.zip)（或克隆 `v6.0.1` 标签），解压后在包含 `scripts` 的根目录执行：
 
 - **Windows**：`python scripts/install_global.py --mode plugin --force`
 - **macOS / Linux**：`python3 scripts/install_global.py --mode plugin --force`
 
 安装或升级完成后请**完全退出并重新打开 Antigravity**，在插件管理页确认 **Antigravity-codex-bridge** 已启用，新开对话即可通过 `/antigravity-codex-bridge` 启动协作。
 
-> 需要环境诊断、环境变量优先级或排错说明？请参阅 [完整安装、配置与排错指南](docs/guide.zh-CN.md#安装检查) 及 [v6.0.0 发布说明与 SHA-256 校验](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0)。
+> 需要环境诊断、环境变量优先级或排错说明？请参阅 [完整安装、配置与排错指南](docs/guide.zh-CN.md#安装检查) 及 [v6.0.1 发布说明与 SHA-256 校验](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.1)。
 
 ---
 
@@ -218,7 +218,7 @@ agy plugin install ./codex-bridge
 
 - **模型服务通信与沙箱命令联网的区别**：**请仅将获准交由相应模型处理的材料纳入协作。** 两种模式均会与对应模型服务通信；`writing` 强制 Codex 运行于 `read-only` 沙箱并禁用沙箱命令联网；`building` 内置默认 `workspace-write` 与 `network_access: false`，仅在显式配置时放开联网（详见 [权限与目录说明](docs/guide.zh-CN.md#权限与目录)）。
 - **目录范围与本地排除**：多项目共用根目录时优先指定具体子项目作为 `workdir`；对不希望参与协作的目录放置空文件 `.codex-bridge-local-only`。插件内置常见凭据与本地限制拦截，但文件归属与规则检查属于应用层防护，**不能替代操作系统级访问控制**。
-- **自动化测试与兼容保证**：仓库内置 **256 项 Python 自动化单元测试**（覆盖共享目录成果归属、只读写入核查、逐项问题处置、Windows Store 与多宿主 PowerShell 发现、敏感信息脱敏及安装器安全）、**43 项单文件看板渲染测试** 及 `agy plugin validate --strict .` 严格插件校验；v6.0.0 保留协作记录 `budget_version: 5` 以兼容既有历史任务记录。
+- **自动化测试与兼容保证**：仓库内置 **273 项 Python 自动化单元测试**（覆盖共享目录成果归属、只读写入核查、逐项问题处置、Windows Store 与多宿主 PowerShell 发现、敏感信息脱敏及安装器安全）、**43 项单文件看板渲染测试** 及 `agy plugin validate --strict .` 严格插件校验；v6.0.1 保留协作记录 `budget_version: 5` 以兼容既有历史任务记录。
 
 ---
 

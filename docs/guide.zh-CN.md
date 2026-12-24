@@ -6,7 +6,7 @@
 
 完整插件包括协作技能、生命周期钩子、MCP 服务和两个看板。插件列表显示 `Antigravity-codex-bridge`，安装目录和插件 ID 为 `codex-bridge`，对话命令为 `/antigravity-codex-bridge`。
 
-1. 在[发布页](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0)选择系统包或完整源码包。系统包解压后有 `codex-bridge/plugin.json`。源码包含 `scripts/install_global.py`、前端源码和测试。两种安装方式任选一种。
+1. 在[发布页](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.1)选择系统包或完整源码包。系统包解压后有 `codex-bridge/plugin.json`。源码包含 `scripts/install_global.py`、前端源码和测试。两种安装方式任选一种。
 2. 关闭桌面端，按[首页说明](../README.md#安装与升级)安装。Windows 系统包使用 `python`，macOS 和 Linux 系统包使用 `python3`。终端和桌面端都要能找到对应命令。若桌面端看不到虚拟环境，用稳定的 Python 3.10+ 解释器运行源码安装脚本。它在 macOS 和 Linux 上把解释器的绝对路径写入钩子和 MCP 配置。移动解释器后需要重新安装。
 3. 默认完整插件目录为 `~/.gemini/config/plugins/codex-bridge`。已有同名安装时，先备份自己改过的文件。源码安装器的 `--force` 会更新受管文件。只有 `--mode skill` 的安装缺少钩子、会话绑定和看板，无法独立运行完整协作流程。
 4. 完全退出并重新打开 Antigravity。检查插件是否启用，再开一个新对话。使用 CLI 时，`agy plugin list --json` 应能找到 `codex-bridge`，且 `enabled` 为 `true`。
@@ -16,7 +16,7 @@
 也可以用 Git 获取指定版本。
 
 ```sh
-git clone --branch v6.0.0 --depth 1 https://github.com/li-tao-yao/Antigravity-codex-bridge.git
+git clone --branch v6.0.1 --depth 1 https://github.com/li-tao-yao/Antigravity-codex-bridge.git
 cd Antigravity-codex-bridge
 ```
 
@@ -106,4 +106,4 @@ python -m unittest discover -s tests -v
 agy plugin validate --strict .
 ```
 
-制作使用 `python3` 启动器的便携目录时运行 `python3 scripts/install_global.py --portable-python3 --target ../codex-bridge`。完整插件的开发说明见[协作技能](../skills/antigravity-codex-bridge/SKILL.md)和[交接协议](../skills/antigravity-codex-bridge/references/prompt_contract.md)。6.0.0 保留现有协作记录的 `budget_version: 5` 以兼容历史任务。
+制作使用 `python3` 启动器的便携目录时运行 `python3 scripts/install_global.py --portable-python3 --target ../codex-bridge`。完整插件的开发说明见[协作技能](../skills/antigravity-codex-bridge/SKILL.md)和[交接协议](../skills/antigravity-codex-bridge/references/prompt_contract.md)。6.0.1 保留现有协作记录的 `budget_version: 5` 以兼容历史任务。

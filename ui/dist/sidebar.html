@@ -809,7 +809,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       <details class="breakdown" data-key="history-${y(e.task_id)}">
         <summary>${s?"\u4E0A\u6B21\u4EFB\u52A1":"Previous task"} \xB7 ${y(u)} \xB7 ${c}${W("chevron")}</summary>${r}
       </details></div>`}return o!==5||i||e?.budget_version===5||e?.running?r:`<div class="studio-stack"><section class="studio" data-state="ready">
-    <header><div class="studio-status"><b>${W("bridge")}${s?"\u534F\u4F5C\u5DF2\u5C31\u7EEA":"Ready"}</b><span class="studio-round">Bridge 6.0.0</span></div>
+    <header><div class="studio-status"><b>${W("bridge")}${s?"\u534F\u4F5C\u5DF2\u5C31\u7EEA":"Ready"}</b><span class="studio-round">Bridge 6.0.1</span></div>
       <h2>${s?"\u63A5\u4E0B\u6765\u60F3\u505A\u4EC0\u4E48\uFF1F":"What are you making?"}</h2>
       <div class="studio-meta">${s?"\u5728\u5BF9\u8BDD\u4E2D\u8F93\u5165 /antigravity-codex-bridge\uFF0C\u518D\u8BF4\u51FA\u60F3\u8981\u7684\u6210\u679C\u3002":"Start with /antigravity-codex-bridge and describe the result."}</div>
     </header>
@@ -972,7 +972,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       </div>
       ${Df(e,n,o,t,r)}
     </div>
-  `}var vt=new Xs({name:"Codex Status",version:"6.0.0"},{}),le="zh",ze=null,Me="",Ef=Date.now(),Rt=null,cc=!1,uc=!1,Nf=null,Af=null,_n=new Set,gr=new Set,ES={zh:{title:"Codex \u72B6\u6001",refresh:"\u5237\u65B0",idleHint:"\u5F53\u524D\u7A7A\u95F2 \xB7 \u6D3E\u53D1 Codex \u4EFB\u52A1\u540E\u5C06\u5728\u6B64\u5B9E\u65F6\u663E\u793A\u8FDB\u5C55",latest:"\u6700\u8FD1\u8C03\u7528",earlier:"\u66F4\u65E9\u7684\u8C03\u7528"},en:{title:"Codex Status",refresh:"Refresh",idleHint:"Idle \xB7 Live progress will appear here once a Codex task runs",latest:"Latest Run",earlier:"History"}};function Cb(e){let n=Math.max(0,(Date.now()-Ef)/1e3);return Math.round(((e||0)+n)*10)/10}function tt(){let e=document.getElementById("root");if(!e)return;let n=ES[le],i=ze?.workflows||[];Me&&!i.some(c=>c.task_id===Me)&&(Me="");let o=(ze?.active_calls||[]).filter(c=>!Me||c.workflow?.id===Me),t=(ze?.recent_calls||[]).filter(c=>!Me||c.workflow?.id===Me),r=i.find(c=>c.task_id===Me)||wf(ze),a=!Me&&(ze?.preflight||r?.budget_version===5&&sc(r)),s=a?null:t[0]||null,u=a?t:t.slice(1);db(e,`
+  `}var vt=new Xs({name:"Codex Status",version:"6.0.1"},{}),le="zh",ze=null,Me="",Ef=Date.now(),Rt=null,cc=!1,uc=!1,Nf=null,Af=null,_n=new Set,gr=new Set,ES={zh:{title:"Codex \u72B6\u6001",refresh:"\u5237\u65B0",idleHint:"\u5F53\u524D\u7A7A\u95F2 \xB7 \u6D3E\u53D1 Codex \u4EFB\u52A1\u540E\u5C06\u5728\u6B64\u5B9E\u65F6\u663E\u793A\u8FDB\u5C55",latest:"\u6700\u8FD1\u8C03\u7528",earlier:"\u66F4\u65E9\u7684\u8C03\u7528"},en:{title:"Codex Status",refresh:"Refresh",idleHint:"Idle \xB7 Live progress will appear here once a Codex task runs",latest:"Latest Run",earlier:"History"}};function Cb(e){let n=Math.max(0,(Date.now()-Ef)/1e3);return Math.round(((e||0)+n)*10)/10}function tt(){let e=document.getElementById("root");if(!e)return;let n=ES[le],i=ze?.workflows||[];Me&&!i.some(c=>c.task_id===Me)&&(Me="");let o=(ze?.active_calls||[]).filter(c=>!Me||c.workflow?.id===Me),t=(ze?.recent_calls||[]).filter(c=>!Me||c.workflow?.id===Me),r=i.find(c=>c.task_id===Me)||wf(ze),a=!Me&&(ze?.preflight||r?.budget_version===5&&sc(r)),s=a?null:t[0]||null,u=a?t:t.slice(1);db(e,`
     <div class="wrap narrow">
       ${Ib(le,!1,cc)}
       ${Ab(i,Me,le)}

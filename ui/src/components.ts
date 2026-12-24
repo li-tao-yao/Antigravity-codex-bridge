@@ -350,7 +350,7 @@ export function projectOverview(task: WorkflowSummary | undefined, lang: Lang, p
   }
   if (version !== 5 || pinned || task?.budget_version === 5 || task?.running) return detail;
   return `<div class="studio-stack"><section class="studio" data-state="ready">
-    <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 6.0.0</span></div>
+    <header><div class="studio-status"><b>${icon("bridge")}${zh?"协作已就绪":"Ready"}</b><span class="studio-round">Bridge 6.0.1</span></div>
       <h2>${zh?"接下来想做什么？":"What are you making?"}</h2>
       <div class="studio-meta">${zh?"在对话中输入 /antigravity-codex-bridge，再说出想要的成果。":"Start with /antigravity-codex-bridge and describe the result."}</div>
     </header>

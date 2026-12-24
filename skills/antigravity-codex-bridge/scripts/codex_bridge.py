@@ -1228,8 +1228,16 @@ def execute_codex_turn(
         workflow=getattr(args, "workflow", None),
     )
 
+    collaboration = (getattr(args, "workflow", None) or {}).get("budget_version") == 5
+    sources = getattr(args, "team_inputs", [])
+    declared = getattr(args, "team_outputs", [])
+    review_anchors = [*sources, *declared] if collaboration and is_review_phase else None
+    priority_dirs = None
+    if review_anchors is not None:
+        from team_context import ArtifactScope
+        priority_dirs = ArtifactScope(review_anchors).priority_dirs()
     snapshot_start = time.monotonic()
-    before_snap = snapshot_workspace(workdir)
+    before_snap = snapshot_workspace(workdir, priority_dirs=priority_dirs, review_anchors=review_anchors or ())
     snapshot_sec = round(time.monotonic() - snapshot_start, 3)
 
     retry_progress_at = 0.0
@@ -1297,7 +1305,6 @@ def execute_codex_turn(
             parse_warning = f"Could not parse last message as JSON: {exc}"
 
     # Normalize before writing conclusions, handoffs or the workspace board.
-    collaboration = (getattr(args, "workflow", None) or {}).get("budget_version") == 5
     # Normalization fills absent arrays. Preserve the distinction between
     # legacy silence and an explicit all-clear without changing the report schema.
     missing_important = collaboration and isinstance(report_obj, dict) and "important" not in report_obj
@@ -1329,14 +1336,10 @@ def execute_codex_turn(
         # The legacy handoff, gate and telemetry are written before the team
         # record. Project only checked claims here. Keep the full audit local.
         from team import actual_changes
-        from team_context import artifact_claims, check_review_activity
-        sources = getattr(args, "team_inputs", [])
-        declared = getattr(args, "team_outputs", [])
+        from team_context import artifact_claims
         try:
-            changes = actual_changes(workdir, workspace_audit)
-            if is_review_phase:
-                check_review_activity(changes, workspace_audit, [*sources, *declared],
-                                      effective_sandbox, parsed["files_touched"])
+            changes = actual_changes(workdir, workspace_audit, review_anchors=review_anchors,
+                                     sandbox=effective_sandbox, touched=parsed["files_touched"])
             _, _, owned = artifact_claims(workdir, getattr(args, "add_dir", None) or [], sources, declared,
                                           (report_obj or {}).get("artifacts", []), changes, build=not is_review_phase)
             changed_entries = [{"path": n, "status": status} for n, status in owned.items()]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -19,6 +20,8 @@ PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
 sys.path.insert(0, str(SCRIPTS_DIR))
 import bridge_core as bc  # noqa: E402
 import codex_bridge as cb  # noqa: E402
+import team  # noqa: E402
+import team_context as tc  # noqa: E402
 
 
 def assert_strict_schema(testcase: unittest.TestCase, node: dict, path: str = "$") -> None:
@@ -291,6 +294,295 @@ class CodexBridgeUnitTests(unittest.TestCase):
                     self.assertIn("A/helper.py", handoff)
                     self.assertIn("A/draft.txt", handoff)
                     self.assertEqual(result["orchestrator_gate"]["changed_file_count"], 2)
+
+    def _review_with_edit(self, wd, state, edit, outputs=("A/draft.txt",)):
+        def stream(cmd, **kwargs):
+            edit()
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps({"summary":"reviewed", "ready":True}), "utf8")
+            return 0, '{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed"}\n', "", None
+
+        args = cb.build_parser().parse_args(["review", "--workdir", str(wd), "--prompt", "check",
+            "--state-dir", str(state), "--no-auto-context", "--raw-prompt",
+            "--schema", str(SCHEMA_PATH.with_name("collaboration.schema.json"))])
+        args.workflow = {"budget_version":5, "id":"0123456789ab", "stage":"review", "round":1,
+                         "limit":2, "packet_sha256":"a"*64, "user_steps":["U1"]}
+        args.team_outputs = list(outputs)
+        with (mock.patch.object(cb, "load_user_config", return_value={"model":"gpt-6.2-astra"}),
+              mock.patch.object(cb, "find_codex_binary", return_value="offline"),
+              mock.patch.object(cb, "_run_codex_streaming", side_effect=stream)):
+            return cb.execute_codex_turn(mode="review", args=args, alias="team-0123456789ab-reviewer",
+                                         target_session_id=None)
+
+    def test_parent_git_siblings_are_isolated_but_root_and_ignored_changes_fail(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            repo = root/"repo"
+            wd = repo/"papers/work"
+            (wd/"A").mkdir(parents=True)
+            (wd/"A/draft.txt").write_text("draft", "utf8")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            (repo/".gitignore").write_text("*.cache\n", "utf8")
+            sibling = repo/"private-project/.mplcache/notes"
+            nearby = repo/"papers/another-project/result"
+            locked = wd/"restricted-project"
+            for folder in (sibling.parent, nearby.parent, locked):
+                folder.mkdir(parents=True)
+            (locked/".codex-bridge-local-only").touch()
+
+            def concurrent():
+                for path in (sibling, nearby, locked/"private.txt", wd/"B/.env"):
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_text("fixture", "utf8")
+
+            with mock.patch.object(bc, "_file_fingerprint", wraps=bc._file_fingerprint) as fingerprint:
+                result = self._review_with_edit(wd, root/"state", concurrent)
+            self.assertEqual({call.args[0] for call in fingerprint.call_args_list}, {wd/"A/draft.txt"})
+            self.assertTrue(result["ok"], result["error"])
+            audit = result["workspace_audit"]
+            self.assertEqual(audit["mode"], "git")
+            self.assertEqual(audit["isolated_changes"], 4)
+            self.assertEqual(audit["changed_files"], [])
+            self.assertFalse(audit["diff_stat"])
+            for projection in (str(result), Path(result["handoff_path"]).read_text("utf8"),
+                               (Path(result["run_dir"])/"result.json").read_text("utf8")):
+                for name in ("private-project", "another-project", "restricted-project", "B/.env"):
+                    self.assertNotIn(name, projection)
+            for path in (repo/"top.txt", repo/"papers/.settings/file", wd/"A/.ignored.cache",
+                         wd/".cache/cache.cache", wd/"A/nested/.hidden/state", wd/"root.txt"):
+                with self.subTest(path=path):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    result = self._review_with_edit(wd, root/"state", path.touch)
+                    self.assertFalse(result["ok"])
+                    self.assertTrue(result["scope_failed"])
+            with self.assertRaises(ValueError):
+                team.actual_changes(wd, {"mode":"git", "root":str(repo),
+                                        "changed_files":[{"path":"private-project/elsewhere.txt"}]})
+
+    def test_review_git_excludes_infrastructure_but_checks_ignored_and_nested_worktrees(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            wd = root/"repo"
+            nested = wd/"A/nested"
+            nested.mkdir(parents=True)
+            for repo in (wd, nested):
+                subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            (wd/"A/draft.txt").write_text("draft", "utf8")
+            (wd/".gitignore").write_text(
+                "__pycache__/\n.codex-bridge/\nnode_modules/\n.venv/\nvenv/\n.pytest_cache/\n"
+                "A/nested/\n*.cache\n.cache/\n", "utf8")
+            noise = [".git/FETCH_HEAD", "A/__pycache__/mod.cpython-312.pyc", ".codex-bridge/run.json",
+                     "A/node_modules/package/index.js", "node_modules/other.js", "A/.pytest_cache/state",
+                     "A/venv/lib/module.py", "A/.venv/lib/module.py", "A/nested/.git/FETCH_HEAD"]
+            for name in noise:
+                (wd/name).parent.mkdir(parents=True, exist_ok=True)
+                (wd/name).write_text("before", "utf8")
+            for priority in ({"A"}, set()):
+                with self.subTest(priority=priority):
+                    before = bc.snapshot_workspace(wd, priority_dirs=priority)
+                    self.assertEqual(before["mode"], "git")
+                    self.assertEqual(set(before["protected"]), {".gitignore", "A/draft.txt"})
+                    for name in noise:
+                        (wd/name).write_text("updated" * (1 + len(priority)), "utf8")
+                    audit = bc.diff_workspace_snapshot(wd, before)
+                    self.assertFalse(audit["protected_changed"] or audit["scope_truncated"] or audit["changed_files"])
+                    anchors = ["A/draft.txt"] if priority else [".gitignore"]
+                    self.assertFalse(team.actual_changes(wd, audit, review_anchors=anchors, sandbox="read-only", touched=0))
+            for name in ("A/.ignored.cache", ".cache/state", "A/nested/ordinary.txt", "A/nested/.hidden/state"):
+                with self.subTest(protected=name):
+                    path = wd/name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    result = self._review_with_edit(wd, root/"state", path.touch)
+                    self.assertTrue(result["workspace_audit"]["protected_changed"])
+                    self.assertTrue(result["scope_failed"])
+            # A real coverage gap in the supplemental Git walk must fail closed.
+            with mock.patch.object(bc, "_MAX_NON_GIT_SCAN_FILES", 2):
+                before = bc.snapshot_workspace(wd, priority_dirs={"A"})
+                self.assertEqual(len(before["protected"]), 2)
+                self.assertTrue(before["scope_truncated"])
+                result = self._review_with_edit(wd, root/"state", lambda:None)
+                self.assertTrue(result["scope_failed"])
+
+    def test_explicit_anchor_inside_excluded_directory_is_still_protected(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            wd = root/"work"
+            (wd/"A").mkdir(parents=True)
+            (wd/"A/draft.txt").touch()
+            hidden = "B/.pytest_cache/.reviewed"
+            path = wd/hidden
+            path.parent.mkdir(parents=True)
+            for git in (False, True):
+                with self.subTest(git=git):
+                    if git:
+                        subprocess.run(["git", "init", "-q", str(wd)], check=True, capture_output=True)
+                        (wd/".gitignore").write_text(".pytest_cache/\n", "utf8")
+                    path.write_text("before", "utf8")
+                    anchors = ["A/draft.txt", hidden]
+                    result = self._review_with_edit(wd, root/"state", lambda:(path.parent/"other").touch(), anchors)
+                    self.assertTrue(result["ok"], result["error"])
+                    result = self._review_with_edit(wd, root/"state", lambda:path.write_text("edited", "utf8"), anchors)
+                    self.assertTrue(result["workspace_audit"]["protected_changed"])
+                    self.assertTrue(result["scope_failed"])
+
+    def test_review_large_virtual_environment_does_not_spend_scan_budget(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            wd = root/"work"
+            packages = wd/"A/.venv/lib"
+            packages.mkdir(parents=True)
+            for i in range(2601):
+                (packages/str(i)).touch()
+            (wd/"A/draft.txt").touch()
+            (wd/"root.txt").touch()
+            for anchor in ("A/draft.txt", "root.txt"):
+                with self.subTest(anchor=anchor):
+                    result = self._review_with_edit(wd, root/"state", lambda:None, [anchor])
+                    self.assertTrue(result["ok"], result["error"])
+                    audit = result["workspace_audit"]
+                    self.assertEqual(audit["mode"], "filesystem")
+                    self.assertFalse(audit["scope_truncated"] or audit["truncated"] or audit["changed_files"])
+
+    def test_review_scan_budget_is_reserved_for_protected_files(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            wd = root/"work"
+            sibling = wd/"000-cache"
+            sibling.mkdir(parents=True)
+            for i in range(2501):
+                (sibling/str(i)).touch()
+            for name in ("A/draft.txt", ".hidden/state", "B/.check/input"):
+                (wd/name).parent.mkdir(parents=True)
+                (wd/name).write_text("start", "utf8")
+            anchors = ["A/draft.txt", "B/.check/input"]
+            result = self._review_with_edit(wd, root/"state", lambda:(sibling/"-new").touch(), anchors)
+            self.assertTrue(result["ok"], result.get("error"))
+            self.assertTrue(result["workspace_audit"]["truncated"])
+            self.assertIs(result["workspace_audit"]["scope_truncated"], False)
+            for name in ("A/.cache/file", "A/nested/.hidden/state", ".hidden/state", "top.txt", "B/.check/input"):
+                with self.subTest(name=name):
+                    path = wd/name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    result = self._review_with_edit(wd, root/"state", lambda:path.write_text("different", "utf8"), anchors)
+                    self.assertTrue(result["scope_failed"])
+            # The same incomplete coverage in a protected tree fails even without a diff.
+            with mock.patch.object(bc, "_MAX_NON_GIT_SCAN_FILES", 1):
+                result = self._review_with_edit(wd, root/"state", lambda:None, anchors)
+                self.assertTrue(result["workspace_audit"]["scope_truncated"])
+                self.assertTrue(result["scope_failed"])
+
+    def test_review_git_root_preserves_dirty_file_fingerprint_and_rejects_lost_audit(self):
+        with RetryingTemporaryDirectory() as temp:
+            wd = Path(temp).resolve()
+            subprocess.run(["git", "init", "-q", str(wd)], check=True, capture_output=True)
+            (wd/"A").mkdir()
+            path = wd/"A/draft.txt"
+            path.write_text("before", "utf8")
+            stamp = path.stat()
+            before = bc.snapshot_workspace(wd, priority_dirs={"A"})
+            (wd/"B/.cache").mkdir(parents=True)
+            (wd/"B/.cache/font").touch()
+            audit = bc.diff_workspace_snapshot(wd, before)
+            self.assertEqual(audit["mode"], "git")
+            self.assertFalse(team.actual_changes(wd, audit, review_anchors=["A/draft.txt"],
+                                                 sandbox="read-only", touched=0))
+            path.write_text("edited", "utf8")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            audit = bc.diff_workspace_snapshot(wd, before)
+            self.assertIn("A/draft.txt", [entry["path"] for entry in audit["changed_files"]])
+            with self.assertRaises(ValueError):
+                team.actual_changes(wd, audit, review_anchors=["A/draft.txt"], sandbox="read-only", touched=0)
+            with mock.patch.object(bc, "_git_root", return_value=None):
+                audit = bc.diff_workspace_snapshot(wd, before)
+            with self.assertRaises(ValueError):
+                team.actual_changes(wd, audit, review_anchors=["A/draft.txt"], sandbox="read-only", touched=0)
+
+    def test_review_rename_both_sides_and_deleted_siblings(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            wd = root/"work"
+            (wd/"A").mkdir(parents=True)
+            (wd/"A/draft.txt").touch()
+            (wd/"other/.nested").mkdir(parents=True)
+            (wd/"other/.nested/old.json").touch()
+            result = self._review_with_edit(wd, root/"state", lambda:(wd/"other").rename(wd/"renamed"))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["workspace_audit"]["isolated_changes"], 2)
+            result = self._review_with_edit(wd, root/"state", lambda:(wd/"renamed").rename(root/"archived"))
+            self.assertTrue(result["ok"])
+            self.assertNotIn("renamed/", str(result))
+            result = self._review_with_edit(wd, root/"state", lambda:(wd/"A").rename(wd/"unrelated"))
+            self.assertTrue(result["scope_failed"])
+
+    def test_review_scandir_failure_is_local_to_the_affected_tree(self):
+        with RetryingTemporaryDirectory() as temp:
+            wd = Path(temp).resolve()
+            for name in ("A", "B", ".hidden"):
+                (wd/name).mkdir()
+                (wd/name/"file").touch()
+            scan = os.scandir
+            for blocked in ("B", "A", ".hidden"):
+                def deny(path):
+                    if path == wd/blocked:
+                        raise PermissionError("busy")
+                    return scan(path)
+                for before_only in (True, False):
+                    with self.subTest(blocked=blocked, before=before_only):
+                        with mock.patch.object(os, "scandir", side_effect=deny if before_only else scan):
+                            before = bc._snapshot_filesystem(wd, priority_dirs={"A"})
+                        with mock.patch.object(os, "scandir", side_effect=scan if before_only else deny):
+                            audit = bc.diff_workspace_snapshot(wd, before)
+                        self.assertTrue(audit["truncated"])
+                        self.assertEqual(audit["scope_truncated"], blocked != "B")
+                        if blocked == "B":
+                            self.assertFalse(team.actual_changes(wd, audit, review_anchors=["A/file"],
+                                                                 sandbox="read-only", touched=0))
+                        else:
+                            with self.assertRaises(ValueError):
+                                team.actual_changes(wd, audit, review_anchors=["A/file"], sandbox="read-only", touched=0)
+
+    def test_review_does_not_enumerate_a_private_sibling_or_publish_it_after_unmarking(self):
+        with RetryingTemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            wd = root/"work"
+            (wd/"A").mkdir(parents=True)
+            (wd/"A/draft.txt").touch()
+            locked = wd/"private-neighbor"
+            locked.mkdir()
+            marker = locked/".codex-bridge-local-only"
+            marker.touch()
+            (locked/"unrelated.txt").touch()
+            scan = os.scandir
+            def guard(path):
+                if path == locked and marker.exists():
+                    self.fail("Enumerated a local-only sibling")
+                return scan(path)
+            with mock.patch.object(os, "scandir", side_effect=guard):
+                result = self._review_with_edit(wd, root/"state", lambda:marker.rename(root/"retired"))
+            self.assertTrue(result["ok"])
+            self.assertNotIn(locked.name, str(result))
+            self.assertFalse(result["workspace_audit"]["changed_files"])
+
+    def test_incomplete_or_ambiguous_reviews_fail_closed(self):
+        with RetryingTemporaryDirectory() as temp:
+            wd = Path(temp).resolve()
+            def check(audit):
+                return team.actual_changes(wd, audit, review_anchors=["A/draft"], sandbox="read-only", touched=0)
+            for extra in ({"mode":"none"}, {"mode":"git", "is_git_repo":False},
+                          {"truncated":True}, {"scope_truncated":True},
+                          {"changed_files":[{"path":"B/removed", "linked":True}]},
+                          {"changed_files":[{"path":str(wd/"B/file")}]},
+                          {"changed_files":[{"path":"B/.hidden"}, {"path":"A/also-changed"}]}):
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    check({"mode":"filesystem", "changed_files":[], **extra})
+            linked = wd/"B/.hidden"
+            resolve = Path.resolve
+            with mock.patch.object(Path, "resolve", lambda p: wd/"A" if p == linked else resolve(p)):
+                with self.assertRaises(ValueError):
+                    check({"mode":"filesystem", "changed_files":[{"path":"B/.hidden"}]})
+            if os.name == "nt":
+                with self.assertRaises(ValueError):
+                    check({"mode":"filesystem", "changed_files":[{"path":"a/.hidden"}]})
+                self.assertFalse(tc.ArtifactScope(["A/draft", "B/.Hidden"]).unrelated_sibling("b/.hidden"))
 
     def test_models_catalog_reads_cache_and_config(self) -> None:
         with RetryingTemporaryDirectory() as td:

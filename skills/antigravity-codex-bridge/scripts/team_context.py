@@ -549,6 +549,10 @@ def selected_requests(turns: dict[int, str], requested: list, *, has_source: boo
     return result
 
 
+class RestrictedPath(ValueError):
+    """A private name or local-only subtree, distinct from an unsafe path or link."""
+
+
 def relative_file(root: Path, raw: str) -> Path:
     if not isinstance(raw, str) or not raw.strip() or Path(raw).is_absolute() or ".." in Path(raw).parts:
         raise ValueError("Use a workspace-relative file path without '..'.")
@@ -557,9 +561,9 @@ def relative_file(root: Path, raw: str) -> Path:
         raise ValueError("Linked files and files outside this workspace cannot be shared.")
     if any(p.casefold() in {".git", ".aws", ".ssh", ".codex-bridge", ".gemini", ".codex", ".engramory-memory"}
            or p.casefold().startswith(".env") for p in Path(raw).parts):
-        raise ValueError("This path is reserved for private state.")
+        raise RestrictedPath("This path is reserved for private state.")
     if private_workspace(path.parent) or re.search(r"\.(?:pem|pfx|key|p12)$|(?:auth|credentials)\.json$", raw, re.I):
-        raise ValueError("Private inputs cannot be delegated.")
+        raise RestrictedPath("Private inputs cannot be delegated.")
     return path
 
 
@@ -588,7 +592,8 @@ def _location(name):
     if tag:
         parts = parts[1:]
     visible = all(not part.startswith(".") for part in parts)
-    return (tag, Path(parts[0]) if visible and len(parts) > 1 else None, visible)
+    top = Path(parts[0]) if len(parts) > 1 and not parts[0].startswith(".") else None
+    return tag, top, visible
 
 
 class ArtifactScope:
@@ -596,7 +601,9 @@ class ArtifactScope:
     def __init__(self, anchors):
         self.folders = {}
         self.whole_roots = set()
+        self.anchors = set()
         for name in anchors:
+            self.anchors.add(Path(name))
             tag, top, visible = _location(name)
             if not visible:
                 continue  # Hidden files can be owned, but cannot grant discovery.
@@ -613,7 +620,14 @@ class ArtifactScope:
 
     def unrelated_sibling(self, name):
         tag, top, _ = _location(name)
-        return top is not None and tag in self.folders and top not in self.folders[tag]
+        return (top is not None and tag in self.folders and top not in self.folders[tag]
+                and Path(name) not in self.anchors)
+
+    def priority_dirs(self, tag=""):
+        """An empty set requires full coverage. Hidden anchors never widen discovery."""
+        if tag not in self.folders:
+            return set()
+        return {top for root, top, _ in map(_location, self.anchors) if root == tag and top is not None}
 
 
 def deleted_change(status):
@@ -653,14 +667,17 @@ def artifact_claims(root, extras, sources, declared, hints, changes, *, build):
 
 
 def check_review_activity(changes, audit, anchors, sandbox, touched):
-    """Only a complete audit and explicit zero worker writes can excuse a sibling edit."""
-    if sandbox != "read-only" or (touched is not None and (type(touched) is not int or touched != 0)):
+    """Require a complete protected scope before classifying any edits as concurrent."""
+    if sandbox != "read-only" or type(touched) is not int or touched != 0:
         raise ValueError("Read-only review reported worker writes or invalid permissions.")
-    if changes:
-        scope = ArtifactScope(anchors)
-        if (touched != 0 or audit.get("truncated") or audit.get("mode") not in ("git", "filesystem")
-                or not all(scope.unrelated_sibling(n) for n in changes)):
-            raise ValueError("The files changed during read-only feedback.")
+    scope = ArtifactScope(anchors)
+    if (audit.get("mode") not in ("git", "filesystem")
+            or (audit["mode"] == "git" and audit.get("is_git_repo") is False)
+            or audit.get("scope_truncated")
+            or (audit.get("truncated") and (audit.get("scope_truncated") is not False or not scope.priority_dirs()))):
+        raise ValueError("Incomplete read-only workspace audit.")
+    if audit.get("protected_changed") or not all(scope.unrelated_sibling(n) for n in changes):
+        raise ValueError("The files changed during read-only feedback.")
 
 
 def bound_outputs(task, binding):

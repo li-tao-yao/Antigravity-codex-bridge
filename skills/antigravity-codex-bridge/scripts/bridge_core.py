@@ -549,7 +549,7 @@ def query_codex_quota(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "clientInfo": {"name": "codex-bridge", "version": "6.0.0"},
+                        "clientInfo": {"name": "codex-bridge", "version": "6.0.1"},
                         "capabilities": {"experimentalApi": True},
                     },
                 }
@@ -695,14 +695,40 @@ def _git_root(cwd: Path) -> Path | None:
     return None
 
 
-def _snapshot_git(cwd: Path) -> dict[str, Any] | None:
+def _review_fingerprint(cwd: Path, path: Path, priority_dirs, info: os.stat_result):
+    """Hash dirty task files as before, without opening private or sibling files."""
+    from team_context import relative_file
+
+    metadata = _metadata(info)
+    if not stat.S_ISREG(info.st_mode) or _is_link(info) or not path.is_relative_to(cwd):
+        return metadata
+    local = path.relative_to(cwd)
+    if len(local.parts) > 1 and not _protected_top(local.parts[0], priority_dirs):
+        return metadata
+    try:
+        checked = relative_file(cwd, local.as_posix())
+    except ValueError:
+        return metadata
+    return metadata, _file_fingerprint(checked)
+
+
+def _snapshot_git(cwd: Path, *, priority_dirs=None) -> dict[str, Any] | None:
     root = _git_root(cwd)
     if root is None:
         return None
-    proc = _run_git(root, ["status", "--porcelain", "-uall", "-z"])
+    review = priority_dirs is not None
+    # A move out of the protected tree must keep its source-side deletion.
+    args = ["status", "--porcelain", "-uall", "-z"]
+    if review:
+        priority_dirs = frozenset(map(Path, priority_dirs))
+        args = ["--no-optional-locks", *args, "--no-renames"]
+    proc = _run_git(root, args)
     if proc is None or proc.returncode != 0:
+        if review:
+            raise ValueError("Cannot audit the Git workspace.")
         return None
-    status_map: dict[str, tuple[str, tuple[int, int, str | None] | None]] = {}
+    status_map = {}
+    links = set()
     entries = iter(proc.stdout.split("\0"))
     for line in entries:
         if len(line) < 4:
@@ -711,39 +737,125 @@ def _snapshot_git(cwd: Path) -> dict[str, Any] | None:
         rel = line[3:]
         if "R" in code or "C" in code:
             next(entries, None)
-        status_map[rel] = (code, _file_fingerprint(root / rel))
-    return {"mode": "git", "root": str(root), "entries": status_map}
-
-
-def _snapshot_filesystem(cwd: Path) -> dict[str, Any]:
-    entries: dict[str, tuple[int, int]] = {}
-    truncated = False
-    count = 0
-    for dirpath, dirnames, filenames in os.walk(cwd):
-        dirnames[:] = [d for d in dirnames if d not in _IGNORED_SCAN_DIRS]
-        for fname in filenames:
-            count += 1
-            if count > _MAX_NON_GIT_SCAN_FILES:
-                truncated = True
-                break
-            full = Path(dirpath) / fname
+        path = root / rel
+        if review:
             try:
-                st = full.stat()
-                rel = full.relative_to(cwd).as_posix()
-                entries[rel] = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                pass
-        if truncated:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if info and _is_link(info):
+                links.add(rel)
+            status_map[rel] = (code, _review_fingerprint(cwd, path, priority_dirs, info) if info else None)
+        else:
+            status_map[rel] = (code, _file_fingerprint(path))
+    result = {"mode": "git", "root": str(root), "entries": status_map}
+    if review:
+        # Porcelain omits ignored files and may collapse nested repositories.
+        # Check the protected working tree independently of Git's index.
+        protected = _snapshot_filesystem(cwd, priority_dirs=priority_dirs, protected_only=True)
+        result.update(priority_dirs=priority_dirs, links=links, protected=protected["entries"],
+                      scope_truncated=protected["scope_truncated"])
+    return result
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def _metadata(info: os.stat_result):
+    return info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_ino, info.st_mode
+
+
+def _protected_top(name, priority_dirs) -> bool:
+    return (not priority_dirs or name.startswith(".") or Path(name) in priority_dirs
+            or re.fullmatch(r"@[1-9]\d*", name) is not None)
+
+
+def _snapshot_filesystem(cwd: Path, *, priority_dirs=None, protected_only=False) -> dict[str, Any]:
+    """For reviews, exhaust the protected tree before spending any budget on siblings."""
+    review = priority_dirs is not None
+    if review:
+        priority_dirs = frozenset(map(Path, priority_dirs))
+    entries = {}
+    links = set()
+    truncated = False
+    scope_truncated = False
+    pending = [(cwd, True)]
+    while pending:
+        folder, protected = pending.pop()
+        children = []
+        try:
+            if folder != cwd and _is_link(folder.lstat()):
+                # Directory replaced after its parent was enumerated.
+                scope_truncated = truncated = True
+                break
+            if not protected and (folder / ".codex-bridge-local-only").exists():
+                # Do not enumerate a private sibling. In particular, an old
+                # private tree must not become a list of additions on unmarking.
+                truncated = True
+                continue
+            with os.scandir(folder) as items:
+                for item in items:
+                    try:
+                        info = item.stat(follow_symlinks=False)
+                    except OSError:
+                        truncated = True
+                        scope_truncated |= protected
+                        continue
+                    if stat.S_ISDIR(info.st_mode) and not _is_link(info):
+                        # Skip only known infrastructure directories, never
+                        # arbitrary dotted names, Git-ignored files or links.
+                        if os.path.normcase(item.name) in _IGNORED_SCAN_DIRS:
+                            continue
+                        required = protected if folder != cwd else _protected_top(item.name, priority_dirs)
+                        if required or not protected_only:
+                            children.append((Path(item.path), required))
+                        continue
+                    # The supplemental Git walk has the same file budget.
+                    # protected_only limits traversal, not the scan cost.
+                    if len(entries) >= _MAX_NON_GIT_SCAN_FILES:
+                        truncated = True
+                        scope_truncated |= protected
+                        break
+                    rel = Path(item.path).relative_to(cwd).as_posix()
+                    entries[rel] = _metadata(info)
+                    if _is_link(info):
+                        links.add(rel)
+        except OSError:
+            truncated = True
+            scope_truncated |= protected
+        if truncated and len(entries) >= _MAX_NON_GIT_SCAN_FILES:
             break
-    return {"mode": "filesystem", "root": str(cwd), "entries": entries, "truncated": truncated}
+        if folder == cwd and review:
+            children.sort(key=lambda child: not child[1])
+        pending.extend(reversed(children))
+    result = {"mode": "filesystem", "root": str(cwd), "entries": entries, "truncated": truncated}
+    if review:
+        result.update(priority_dirs=priority_dirs, scope_truncated=scope_truncated, links=links)
+    return result
 
 
-def snapshot_workspace(cwd: Path) -> dict[str, Any]:
+def _excluded_anchors(cwd: Path, names):
+    """Pin only explicitly selected files inside directories omitted by the walk."""
+    from team_context import file_digests
+
+    digests = file_digests(cwd, list(names), allow_missing=True)
+    return {name: (_metadata((cwd / name).lstat()), digest) if digest else None
+            for name, digest in digests.items()}
+
+
+def snapshot_workspace(cwd: Path, *, priority_dirs=None, review_anchors=()) -> dict[str, Any]:
     """Capture workspace fingerprint before Codex runs (Git-aware, with non-Git fallback)."""
-    git_snap = _snapshot_git(cwd)
-    if git_snap is not None:
-        return git_snap
-    return _snapshot_filesystem(cwd)
+    snapshot = _snapshot_git(cwd, priority_dirs=priority_dirs)
+    if snapshot is None:
+        snapshot = _snapshot_filesystem(cwd, priority_dirs=priority_dirs)
+    if priority_dirs is not None:
+        excluded = [n for n in review_anchors
+                    if any(os.path.normcase(part) in _IGNORED_SCAN_DIRS for part in Path(n).parts[:-1])]
+        if excluded:
+            snapshot["excluded_anchors"] = _excluded_anchors(cwd, excluded)
+    return snapshot
 
 
 def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[str, Any]:
@@ -751,10 +863,17 @@ def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[st
     if not before:
         return {"mode": "none", "is_git_repo": False, "changed_files": [], "diff_stat": ""}
 
+    priority_dirs = before.get("priority_dirs")
+    pinned = before.get("excluded_anchors")
+    try:
+        pinned_changed = bool(pinned and _excluded_anchors(cwd, pinned) != pinned)
+    except (OSError, ValueError):
+        # An explicit input that became inaccessible or linked cannot be cleared.
+        pinned_changed = True
     if before.get("mode") == "git":
-        after = _snapshot_git(cwd)
-        if after is None:
-            return {"mode": "git", "is_git_repo": False, "changed_files": [], "diff_stat": ""}
+        after = _snapshot_git(cwd, priority_dirs=priority_dirs)
+        if after is None or Path(after["root"]) != Path(before["root"]):
+            return {"mode": "none", "is_git_repo": False, "truncated": True, "changed_files": [], "diff_stat": ""}
         b_map = before["entries"]
         a_map = after["entries"]
         changed: list[dict[str, str]] = []
@@ -766,6 +885,16 @@ def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[st
             if path not in a_map:
                 changed.append({"path": path, "status": "reverted_or_committed"})
 
+        if priority_dirs is not None:
+            linked = before["links"] | after["links"]
+            for entry in changed:
+                if entry["path"] in linked:
+                    entry["linked"] = True
+            return {"mode": "git", "root": after["root"], "is_git_repo": True,
+                    "changed_files": changed, "diff_stat": "",
+                    "scope_truncated": before["scope_truncated"] or after["scope_truncated"],
+                    "protected_changed": pinned_changed or before["protected"] != after["protected"]}
+
         tracked_paths = [c["path"] for c in changed if c["status"] != "??"]
         diff_stat = ""
         if tracked_paths:
@@ -776,7 +905,7 @@ def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[st
         return {"mode": "git", "root": after["root"], "is_git_repo": True, "changed_files": changed, "diff_stat": diff_stat}
 
     # Non-Git filesystem diff
-    after_fs = _snapshot_filesystem(cwd)
+    after_fs = _snapshot_filesystem(cwd, priority_dirs=priority_dirs)
     b_entries: dict[str, tuple[int, int]] = before.get("entries") or {}
     a_entries: dict[str, tuple[int, int]] = after_fs.get("entries") or {}
     changed_fs: list[dict[str, str]] = []
@@ -788,13 +917,22 @@ def diff_workspace_snapshot(cwd: Path, before: dict[str, Any] | None) -> dict[st
     for path in sorted(b_entries):
         if path not in a_entries:
             changed_fs.append({"path": path, "status": "deleted"})
-    return {
+    result = {
         "mode": "filesystem",
         "is_git_repo": False,
         "truncated": bool(before.get("truncated") or after_fs.get("truncated")),
         "changed_files": changed_fs,
         "diff_stat": "",
     }
+    if priority_dirs is not None:
+        result["scope_truncated"] = before["scope_truncated"] or after_fs["scope_truncated"]
+        if pinned_changed:
+            result["protected_changed"] = True
+        linked = before["links"] | after_fs["links"]
+        for entry in changed_fs:
+            if entry["path"] in linked:
+                entry["linked"] = True
+    return result
 
 
 # ---------------------------------------------------------------------------

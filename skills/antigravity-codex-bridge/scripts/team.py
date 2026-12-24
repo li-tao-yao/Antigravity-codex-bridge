@@ -13,7 +13,7 @@ from pathlib import Path
 from bridge_core import (CatalogUnavailable, FLAGSHIP_POLICIES, diff_workspace_snapshot, worker_efforts, get_codex_home, now_iso,
                          read_codex_models_catalog, select_model, snapshot_workspace)
 from context_sync import acknowledge_board_actions
-from team_context import (ArtifactScope, PrivateMaterial, additional_roots, artifact_claims, artifact_name, artifact_path,
+from team_context import (ArtifactScope, PrivateMaterial, RestrictedPath, additional_roots, artifact_claims, artifact_name, artifact_path,
                           atomic_json, available_artifacts, available_notes, check_review_activity, deleted_change,
                           edition_fingerprints,
                           bound_outputs, check_shareable, delivery_outputs, file_stamps, mask_report_text, temporary_files, tracked_files,
@@ -683,19 +683,75 @@ def record_paths(root: Path, names, *, missing=False, extras=()):
     return file_digests(root, paths, allow_missing=missing, extras=extras)
 
 
-def actual_changes(root: Path, audit: dict):
+def _git_sibling(root: Path, target: Path) -> bool:
+    """At the point of divergence only a visible sibling *directory* is independent."""
+    for ancestor in root.parents:
+        if target.is_relative_to(ancestor):
+            parts = target.relative_to(ancestor).parts
+            return len(parts) > 1 and not parts[0].startswith(".")
+    return False
+
+
+def actual_changes(root: Path, audit: dict, *, review_anchors=None, sandbox=None, touched=None):
+    """Use the same read-only boundaries in the CLI projection and the final team record."""
+    review = review_anchors is not None
+    if review:
+        if not isinstance(audit.get("changed_files"), list):
+            raise ValueError("Missing read-only workspace changes.")
+        isolated = audit.get("isolated_changes", 0)
+        if type(isolated) is not int or isolated < 0:
+            raise ValueError("Invalid isolated change count.")
     parent = Path(audit.get("root") or root).resolve()
-    changes = {}
+    if parent != root and (audit.get("mode") != "git" or not root.is_relative_to(parent)):
+        raise ValueError("Unexpected workspace audit root.")
+    local = {}
+    private_tops = set()
     for entry in audit.get("changed_files") or []:
-        target = parent / entry["path"]
-        if not target.is_relative_to(root) or target.resolve() != target.absolute():
+        raw = entry["path"]
+        path = Path(raw)
+        if not path.parts or path.anchor or ".." in path.parts or ":" in raw:
+            raise ValueError("Invalid workspace change path.")
+        target = parent / path
+        if entry.get("linked") or target.is_symlink() or target.resolve() != target.absolute():
+            raise ValueError("Linked workspace change.")
+        if not target.is_relative_to(root):
+            if review and _git_sibling(root, target):
+                continue
             raise ValueError("Change outside the task directory.")
-        name = target.relative_to(root).as_posix()
-        if re.match(r"^@[1-9]\d*/", name):
+        relative = target.relative_to(root)
+        name = relative.as_posix()
+        if not relative.parts or re.match(r"^@[1-9]\d*/", name):
             raise ValueError("Ambiguous workspace path with a reserved root prefix.")
-        relative_file(root, name)
-        check_shareable(name)
-        changes[name] = entry.get("status") or "modified"
+        local[name] = entry
+        if relative.name.casefold() == ".codex-bridge-local-only":
+            private_tops.add(Path(relative.parts[0]))
+
+    if review:
+        # Check every local name, including names that must never reach the record.
+        check_review_activity(local, audit, review_anchors, sandbox, touched)
+
+    changes = {}
+    for name, entry in local.items():
+        status = entry.get("status") or "modified"
+        if review:
+            # A vanished sibling may have lost its local-only marker. A partial
+            # sibling listing can also manufacture apparent additions/deletions.
+            parts = Path(name).parts
+            if (audit.get("truncated") or deleted_change(status) or status == "reverted_or_committed"
+                    or Path(parts[0]) in private_tops or any(part.startswith(".") for part in parts)):
+                continue
+        try:
+            relative_file(root, name)
+            check_shareable(name)
+        except (RestrictedPath, PrivateMaterial):
+            if not review:
+                raise
+            continue
+        changes[name] = status
+    if review and len(audit["changed_files"]) != len(changes):
+        audit["isolated_changes"] = isolated + len(audit["changed_files"]) - len(changes)
+        audit["changed_files"] = [local[n] for n in changes]
+        audit["diff_stat"] = ""
     return changes
 
 
@@ -1183,26 +1239,36 @@ class Collaboration:
                                         "feedback" if result.get("exit_code") == 0 else "worker")
                 raise RuntimeError("The requested call did not finish.")
             audit = result.get("workspace_audit") or {}
-            changes = actual_changes(self.root, audit)
-            for number, (folder, prior) in enumerate(zip(extra, before), 1):
-                secondary = diff_workspace_snapshot(Path(folder), prior)
-                if secondary.get("truncated") or secondary.get("mode") == "none":
-                    audit["truncated"] = True
-                for name, status in actual_changes(Path(folder), secondary).items():
-                    changes[f"@{number}/{name}"] = status
-            if not build:
+            if build:
+                changes = actual_changes(self.root, audit)
+                for number, (folder, prior) in enumerate(zip(extra, before), 1):
+                    secondary = diff_workspace_snapshot(Path(folder), prior)
+                    if secondary.get("truncated") or secondary.get("mode") == "none":
+                        audit["truncated"] = True
+                    for name, status in actual_changes(Path(folder), secondary).items():
+                        changes[f"@{number}/{name}"] = status
+            else:
                 task["failure_type"] = "scope"
-                metric = (result.get("metrics") or {}).get("files_touched")
-                touches = metric or result.get("files_touched", metric)
-                check_review_activity(changes, audit, [*sources, *reviewed], result.get("sandbox"), touches)
-                # The CLI envelope echoes requested settings. Without a runtime
-                # receipt, a concurrent edit cannot safely be attributed elsewhere.
-                if changes and not task["permissions"].get("confirmed"):
-                    raise ValueError("Cannot confirm read-only runtime during concurrent changes.")
+                metrics = result.get("metrics") or {}
+                if not isinstance(metrics, dict):
+                    raise ValueError("Invalid review write metrics.")
+                touches = result.get("files_touched", metrics.get("files_touched"))
+                if "files_touched" in metrics and (type(metrics["files_touched"]) is not int
+                                                   or metrics["files_touched"] != 0):
+                    raise ValueError("Invalid review write count.")
+                # The CLI may already have removed private names. Preserve evidence
+                # from both sides of the local projection before allowing fallback.
+                had_changes = bool(audit.get("changed_files"))
+                changes = actual_changes(self.root, audit, review_anchors=[*sources, *reviewed],
+                                         sandbox=result.get("sandbox"), touched=touches)
+                if (task["permissions"].get("confirmed") is not True
+                        and (had_changes or changes or audit["changed_files"]
+                             or audit.get("isolated_changes") or audit.get("truncated"))):
+                    raise ValueError("Concurrent activity requires a confirmed read-only runtime.")
                 task.pop("failure_type")
             report = clean_report(result.get("report"))
             files = self._round_files(task, report, names, changes, extra)
-            if audit.get("truncated") or audit.get("mode") == "none":
+            if build and (audit.get("truncated") or audit.get("mode") == "none"):
                 report["important"].append("文件改动清单可能不完整，需在工作区确认实际产物。")
             if material_changed(self.root, sources):
                 report["important"].append("原始依据有改动，交付前请检查。")
@@ -1341,7 +1407,8 @@ class Collaboration:
             observed = runtime_metadata(task["session"], self.root, task["inflight"]["at"])
             if observed:
                 expected = {"model": model, "effort": effort, **access}
-                mismatch = any(expected.get(k) != v for k, v in observed.items())
+                mismatch = (any(expected.get(k) != v for k, v in observed.items())
+                            or observed.get("sandbox") != sandbox)
                 access.update({k: observed[k] for k in ("sandbox", "network_access", "approval") if k in observed})
                 access["confirmed"] = True
                 if mismatch:

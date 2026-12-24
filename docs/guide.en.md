@@ -6,7 +6,7 @@
 
 The full plugin includes a skill, lifecycle hooks, an MCP server and two views. Look for **Antigravity-codex-bridge** in Plugins. The plugin ID and directory name are `codex-bridge`. The chat command is `/antigravity-codex-bridge`.
 
-1. Choose one package on the [release page](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.0). A platform ZIP contains `codex-bridge/plugin.json`. The source bundle includes `scripts/install_global.py`, UI sources and tests.
+1. Choose one package on the [release page](https://github.com/li-tao-yao/Antigravity-codex-bridge/releases/tag/v6.0.1). A platform ZIP contains `codex-bridge/plugin.json`. The source bundle includes `scripts/install_global.py`, UI sources and tests.
 2. Close the desktop app and follow the [installation steps](../README_EN.md#install-or-upgrade). The Windows ZIP calls `python`. The macOS and Linux ZIPs call `python3`. The desktop app must be able to find the relevant command. For a custom environment on macOS or Linux, run the source installer with a stable Python 3.10+ interpreter. It records the interpreter's absolute path for both hooks and MCP. Reinstall if you move that interpreter.
 3. The default destination is `~/.gemini/config/plugins/codex-bridge`. Back up any local edits before updating. The source installer's `--force` option updates managed files. A standalone `--mode skill` installation lacks the hooks, conversation binding and monitor required for full collaboration.
 4. Quit and reopen Antigravity. Confirm the plugin is enabled, then start a new conversation. For CLI users, `agy plugin list --json` should include `codex-bridge` with `enabled` set to `true`.
@@ -16,7 +16,7 @@ In hosts with MCP UI support, `codex_bridge_status` opens the sidebar for the cu
 You can also obtain the source from the release tag.
 
 ```sh
-git clone --branch v6.0.0 --depth 1 https://github.com/li-tao-yao/Antigravity-codex-bridge.git
+git clone --branch v6.0.1 --depth 1 https://github.com/li-tao-yao/Antigravity-codex-bridge.git
 cd Antigravity-codex-bridge
 ```
 
@@ -106,4 +106,4 @@ python -m unittest discover -s tests -v
 agy plugin validate --strict .
 ```
 
-To export a portable folder with `python3` launchers, run `python3 scripts/install_global.py --portable-python3 --target ../codex-bridge`. See the [collaboration skill](../skills/antigravity-codex-bridge/SKILL.md) and [handoff protocol](../skills/antigravity-codex-bridge/references/prompt_contract.md) for the full contract in Chinese. Version 6.0.0 retains `budget_version: 5` for compatibility with existing task records.
+To export a portable folder with `python3` launchers, run `python3 scripts/install_global.py --portable-python3 --target ../codex-bridge`. See the [collaboration skill](../skills/antigravity-codex-bridge/SKILL.md) and [handoff protocol](../skills/antigravity-codex-bridge/references/prompt_contract.md) for the full contract in Chinese. Version 6.0.1 retains `budget_version: 5` for compatibility with existing task records.

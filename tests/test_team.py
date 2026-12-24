@@ -111,7 +111,8 @@ class TeamTests(unittest.TestCase):
                    "checks":["checked sum"], "optional":["try blue"], "important":[], "artifacts":[]}
         return dict(ok=True, model=args.model, effort=args.effort, sandbox=args.sandbox,
                     session_alias=alias, session_id=target_session_id or "sample-thread", report=report,
-                    call_id="call-"+str(len(self.calls)), workspace_audit={"mode":"filesystem","changed_files":[]})
+                    call_id="call-"+str(len(self.calls)), files_touched=0,
+                    workspace_audit={"mode":"filesystem","changed_files":[]})
 
     def send(self, action, **kwargs):
         current = tc.read_json(self.team.path)
@@ -743,6 +744,11 @@ class TeamTests(unittest.TestCase):
                 self.assertTrue(scope.includes(narrow+"A/notes.md"))
                 self.assertFalse(scope.includes(narrow+"B/notes.md"))
                 self.assertTrue(scope.unrelated_sibling(narrow+"B/notes.md"))
+                self.assertFalse(scope.unrelated_sibling(narrow+"B/.temp/verify.py"))
+                self.assertTrue(scope.unrelated_sibling(narrow+"C/.hidden/cache.json"))
+                self.assertFalse(scope.includes(narrow+"A/.hidden/cache.json"))
+                self.assertEqual(scope.priority_dirs(narrow.rstrip("/")), {Path("A"), Path("B")})
+                self.assertEqual(scope.priority_dirs(wide.rstrip("/")), set())
                 self.assertFalse(scope.includes(narrow+"root.txt"))
                 self.assertTrue(scope.includes(wide+"C/notes.md"))
                 self.assertFalse(scope.unrelated_sibling(wide+"C/notes.md"))
@@ -857,6 +863,50 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(view["history"][0]["snapshot"], {})
         self.assertEqual(self.send("deliver", presentation="no file")["outputs"], [])
 
+    def test_writing_retains_full_review_during_parallel_font_cache_write(self):
+        # Use real snapshots, both gates, a session-scoped runtime receipt and both handoffs.
+        source = "elsevier-desk-reject-guard/SKILL.md"
+        draft = "elsevier_01_ndte_zh_work/draft.md"
+        sibling = "paper06_elsevier_zh"
+        for name in (source, draft):
+            (self.root/name).parent.mkdir()
+            (self.root/name).write_text("original", "utf8")
+        cache = self.root/sibling/".mplcache/fontlist-v3.11.0.json"
+        cache.parent.mkdir(parents=True)
+        sid = "00000000-0000-4000-8000-000000000123"
+        home = self.base/"runtime"
+        issues = [f"finding {i}" for i in range(9)]
+
+        def stream(cmd, **kwargs):
+            when = datetime.now().astimezone()
+            log = home/"sessions"/when.strftime("%Y/%m/%d")/f"rollout-fixture-{sid}.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text(json.dumps({"timestamp": when.isoformat(), "type": "turn_context",
+                "payload": {"cwd": str(self.root), "model": "gpt-6.2-sol", "effort": "medium",
+                            "sandbox_policy": {"type": "read-only", "network_access": False}}})+"\n", "utf8")
+            writer = threading.Thread(target=cache.write_text, args=("{}", "utf8"))
+            writer.start()
+            report = dict(summary="full review", ready=False, important=issues, checks=["checked both files"])
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps(report), "utf8")
+            writer.join()
+            return 0, json.dumps({"type":"thread.started", "thread_id":sid})+'\n{"type":"turn.completed"}\n', "", None
+
+        with (patch.object(team, "get_codex_home", return_value=home),
+              patch.object(cb, "load_user_config", return_value={}),
+              patch.object(cb, "find_codex_binary", return_value="offline"),
+              patch.object(cb, "_run_codex_streaming", side_effect=stream) as worker,
+              patch.object(cb, "execute_codex_turn", self.real_execute),
+              patch.object(cb, "resolve_defaults", self.real_defaults)):
+            view = self.team.handle(dict(self.brief("write"), inputs=[source], outputs=[draft]))
+        self.assertEqual(worker.call_count, 1)
+        self.assertTrue(cache.is_file())
+        self.assertEqual(view["stage"], "decide", view.get("problem"))
+        self.assertIs(view["permissions"]["confirmed"], True)
+        self.assertEqual(view["last_result"]["important"], issues)
+        self.assertEqual(view["history"][0]["important"], issues)
+        self.assertNotIn(sibling, str(view))
+        self.assertIn(issues[-1], Path(view["handoffs"]["1"]["from_gpt"]).read_text("utf8"))
+
     def test_writing_only_ignores_proven_sibling_activity(self):
         (self.root/"A").mkdir()
         for n in ("A/data.txt", "A/draft.md"):
@@ -865,13 +915,24 @@ class TeamTests(unittest.TestCase):
             ("B/report.docx", 0, "read-only", "decide"),
             ("B/report.docx", None, "read-only", "interrupted"),
             ("B/report.docx", 1, "read-only", "interrupted"),
+            ("B/.cache/file", False, "read-only", "interrupted"),
+            ("B/.cache/file", 0.0, "read-only", "interrupted"),
+            ("B/.env", 1, "read-only", "interrupted"),
+            ("B/credentials.json", None, "read-only", "interrupted"),
             ("B/report.docx", 0, "workspace-write", "interrupted"),
             ("A/data.txt", 0, "read-only", "interrupted"),
             ("A/draft.md", 0, "read-only", "interrupted"),
             ("A/new.txt", 0, "read-only", "interrupted"),
+            ("A/.hidden", 0, "read-only", "interrupted"),
+            ("A/.cache/sub/file", 0, "read-only", "interrupted"),
+            ("A/.env", 0, "read-only", "interrupted"),
             ("top.txt", 0, "read-only", "interrupted"),
+            (".top", 0, "read-only", "interrupted"),
             (".tmp/new.txt", 0, "read-only", "interrupted"),
+            ("@1/B/entry.txt", 0, "read-only", "interrupted"),
+            ("B/../A/draft.md", 0, "read-only", "interrupted"),
             (None, 1, "read-only", "interrupted"),
+            (None, None, "read-only", "interrupted"),
         ):
             def review(**kwargs):
                 result = self.fake_codex(**kwargs)
@@ -892,12 +953,116 @@ class TeamTests(unittest.TestCase):
                     self.assertIn(path, row["unclaimed_changes"])
                     self.assertFalse(row["candidate_copies"] or row["changed"] or row["important_files"])
                 self.send("cancel")
-        # The requested sandbox alone is insufficient evidence for the exception.
-        path, touches, sandbox = "B/report.docx", 0, "read-only"
-        self.append("USER_INPUT", "review without confirmation")
-        with patch.object(cb, "execute_codex_turn", side_effect=review):
-            view = self.team.handle(dict(self.brief("write"), outputs=["A/draft.md"]))
-        self.assertEqual(view["stage"], "interrupted")
+
+    def test_clean_review_without_receipt_preserves_unconfirmed_handoff(self):
+        (self.root/"A").mkdir()
+        (self.root/"A/draft").write_text("draft", "utf8")
+        with patch.object(team, "runtime_metadata", return_value=None):
+            view = self.team.handle(dict(self.brief("write"), outputs=["A/draft"]))
+        self.assertEqual((view["stage"], view["round"]), ("decide", 1))
+        self.assertIs(view["permissions"]["confirmed"], False)
+        self.assertIs(view["history"][0]["permissions"]["confirmed"], False)
+        self.assertIn("派工设置（未取得独立运行记录）", Path(view["handoffs"]["1"]["from_gpt"]).read_text("utf8"))
+
+    def test_review_receipt_required_for_any_concurrent_activity_or_partial_scan(self):
+        (self.root/"A").mkdir()
+        (self.root/"A/draft").write_text("draft", "utf8")
+        receipt = dict(model="gpt-6.2-sol", effort="medium", sandbox="read-only")
+        for audit in (dict(changed_files=[{"path":"B/report.docx"}]), dict(changed_files=[{"path":"B/.env"}]),
+                      dict(isolated_changes=1), dict(isolated_changes=2, changed_files=[{"path":"B/.cache/font"}]),
+                      dict(truncated=True, scope_truncated=False)):
+            def review(**kwargs):
+                result = self.fake_codex(**kwargs)
+                result["workspace_audit"].update(audit)
+                return result
+            for observed in (None, receipt):
+                with (self.subTest(audit=audit, confirmed=bool(observed)),
+                      patch.object(cb, "execute_codex_turn", side_effect=review),
+                      patch.object(team, "runtime_metadata", return_value=observed)):
+                    self.append("USER_INPUT", f"check receipt {len(self.calls)}")
+                    view = self.team.handle(dict(self.brief("write"), outputs=["A/draft"]))
+                    expected = ("decide", 1) if observed else ("interrupted", 0)
+                    self.assertEqual((view["stage"], view["round"]), expected)
+                    self.assertIs(view["permissions"]["confirmed"], bool(observed))
+                    if not observed:
+                        self.assertEqual(tc.read_json(self.team.path)["failure_type"], "scope")
+                    self.send("cancel")
+
+    def test_review_rejects_invalid_isolation_count_before_redaction(self):
+        for count in (-1, False, True, 0.0, None, "0"):
+            for entries in ([], [{"path":"B/.env"}]):
+                audit = {"mode":"filesystem", "changed_files":entries, "isolated_changes":count}
+                with self.subTest(count=count, entries=entries), self.assertRaises(ValueError):
+                    team.actual_changes(self.root, audit, review_anchors=["A/file"], sandbox="read-only", touched=0)
+        audit = {"mode":"filesystem", "changed_files":[{"path":"B/.env"}], "isolated_changes":0}
+        self.assertFalse(team.actual_changes(self.root, audit, review_anchors=["A/file"], sandbox="read-only", touched=0))
+        self.assertEqual(audit["isolated_changes"], 1)
+
+    def test_unconfirmed_clean_fallback_still_requires_complete_audit_and_zero_writes(self):
+        for flags, touches in (({"scope_truncated":True}, 0), ({"protected_changed":True}, 0),
+                               ({"isolated_changes":False}, 0), ({"mode":"none"}, 0),
+                               ({}, 1), ({}, None), ({}, False)):
+            def review(**kwargs):
+                result = self.fake_codex(**kwargs)
+                result["workspace_audit"].update(flags)
+                result["files_touched"] = touches
+                return result
+            with (self.subTest(flags=flags, touches=touches),
+                  patch.object(cb, "execute_codex_turn", side_effect=review),
+                  patch.object(team, "runtime_metadata", return_value=None)):
+                self.append("USER_INPUT", f"empty audit {len(self.calls)}")
+                view = self.team.handle(self.brief("write"))
+                self.assertEqual((view["stage"], view["round"]), ("interrupted", 0))
+                self.assertEqual(tc.read_json(self.team.path)["failure_type"], "scope")
+                self.send("cancel")
+
+    def test_review_blocks_hidden_anchor_and_conflicting_worker_metrics(self):
+        for name in ("A/draft", "B/.evidence/source"):
+            (self.root/name).parent.mkdir(parents=True)
+            (self.root/name).write_text("fixed", "utf8")
+        for name, touched, metric in (("B/.evidence/source", 0, 0), ("C/.cache/font", 1, 0),
+                                      ("C/.cache/font", 0, 1), ("C/.cache/font", 0, False)):
+            def review(**kwargs):
+                result = self.fake_codex(**kwargs)
+                result.update(metrics={"files_touched":metric}, files_touched=touched)
+                result["workspace_audit"]["changed_files"] = [{"path":name}]
+                return result
+            receipt = dict(model="gpt-6.2-sol", effort="medium", sandbox="read-only")
+            with (self.subTest(name=name, touched=touched, metric=metric),
+                  patch.object(cb, "execute_codex_turn", side_effect=review),
+                  patch.object(team, "runtime_metadata", return_value=receipt)):
+                self.append("USER_INPUT", f"check {len(self.calls)}")
+                view = self.team.handle(dict(self.brief("write"), inputs=["B/.evidence/source"], outputs=["A/draft"]))
+                self.assertEqual(view["stage"], "interrupted")
+                self.assertIs(view["permissions"]["confirmed"], True)
+                self.send("cancel")
+
+    def test_review_quarantines_private_siblings_without_recording_paths(self):
+        (self.root/"A").mkdir()
+        (self.root/"A/draft").write_text("review me", "utf8")
+        (self.root/"locked-other").mkdir()
+        (self.root/"locked-other/.codex-bridge-local-only").touch()
+        names = ["private-other/.env", "private-other/credentials.json", "private-other/.ssh/config",
+                 "locked-other/sub/notes.txt", "cache-other/plots/.cache/list.json",
+                 "removed-other/old.txt", "private-other/key.pem"]
+        audit = {"mode":"filesystem", "changed_files":[
+            {"path":n, "status":"deleted" if n.startswith("removed") else "added"} for n in names]}
+        def review(**kwargs):
+            return dict(self.fake_codex(**kwargs), workspace_audit=audit)
+        receipt = dict(model="gpt-6.2-sol", effort="medium", sandbox="read-only")
+        with patch.object(cb, "execute_codex_turn", side_effect=review), patch.object(team, "runtime_metadata", return_value=receipt):
+            view = self.team.handle(dict(self.brief("write"), outputs=["A/draft"]))
+        self.assertEqual(view["stage"], "decide")
+        self.assertEqual(audit["isolated_changes"], len(names))
+        active = tc.read_json(self.team.path)
+        self.assertEqual(active["history"][0]["unclaimed_changes"], {})
+        for projection in (active, view, self.team.status(), audit, server.recent_workflows(Path(self.state)),
+                           *(Path(path).read_text("utf8") for path in view["handoffs"]["1"].values())):
+            for name in names:
+                self.assertNotIn(name.split("/")[0], str(projection))
+        for name in (names[0], names[1], names[3], names[-1]):
+            with self.subTest(build=name), self.assertRaises(ValueError):
+                team.actual_changes(self.root, {"mode":"filesystem", "changed_files":[{"path":name}]})
 
     def test_scope_must_not_escape_or_mutate_inputs(self):
         (self.root/"ref.txt").write_text("immutable","utf8")
